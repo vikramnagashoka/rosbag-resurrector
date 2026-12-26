@@ -30,6 +30,29 @@ def each_clash_once() -> Iterator[None]:
         _said.reset(token)
 
 
+def topic_list(topics: Iterable[str] | None, name: str = "topics", may_be_empty: bool = False) -> list[str] | None:
+    """What a caller gave as ``topics``, as a list, or None for every topic. Any collection of names is
+    fine: a set, a dict's keys, a NumPy array, a Polars column, a generator.
+
+    Raises:
+        TypeError: It is one name, which would be read as its letters, or holds something else than names.
+        ValueError: It is empty: only None is every topic.
+    """
+    if topics is None:
+        return None
+    if isinstance(topics, str):
+        raise TypeError(f"{name} must be a list of topic names, not one string: pass [{topics!r}].")
+    try:
+        names = list(topics)
+    except TypeError:
+        names = [None]
+    if not all(isinstance(t, str) for t in names):
+        raise TypeError(f"{name} must be a list of topic names, not {topics!r}.")
+    if not names and not may_be_empty:
+        raise ValueError("No topics selected. Name at least one, or leave topics out for all of them.")
+    return [str(t) for t in names]  # not NumPy's text, which json can't write
+
+
 def safe_name(topic: str) -> str:
     """``/imu/data`` -> ``imu_data``. For one topic on its own; use
     :func:`safe_names` when several topics share a table or a folder."""

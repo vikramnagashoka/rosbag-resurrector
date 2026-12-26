@@ -3,6 +3,7 @@ was left as a complete recording: "100/100, No issues detected"."""
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import shutil
@@ -14,7 +15,9 @@ from typer.testing import CliRunner
 from resurrector import BagFrame
 from resurrector.agent import tools
 from resurrector.cli.main import app
+from resurrector.core import copilot
 from resurrector.core.exceptions import ConversionError, NotABagError
+from resurrector.core.report import generate_incident_report
 from resurrector.ingest import convert, scanner
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 
@@ -169,3 +172,20 @@ def test_a_db3_folder_names_it_before_anything_runs(tmp_path, monkeypatch, ros2)
         BagFrame(folder)
     assert "lists trip_1.db3, which isn't in the folder" in str(e.value)
     assert f"ros2 bag reindex -s sqlite3 {folder}" in str(e.value) and not e.value.missing
+
+
+@pytest.mark.parametrize("cut", [None, "The summary was cut short."])
+def test_an_ai_summary_comes_with_it_too(trip, tmp_path, monkeypatch, cut):
+    # Would catch: a note only the rule-based summary had, so a report with an
+    # AI summary read half a recording as a whole one.
+    bag = trip / "trip_0.mcap"
+    monkeypatch.setattr(copilot, "_llm_narrative", lambda *a, **kw: ("The robot stood still.", cut))
+    result = copilot.explain_time_range(bag, 0, 1, use_llm=True)
+    assert result.narrative == "The robot stood still." and SAYS in result.note
+    assert result.note.startswith(cut or "")
+    for name in ("r.md", "r.html"):
+        generate_incident_report(bag, 0, 1, output_path=tmp_path / name, fmt=name[2:], use_llm=True)
+        assert SAYS in html.unescape((tmp_path / name).read_text(encoding="utf-8")), name
+    said = " ".join(CliRunner().invoke(app, ["report", str(bag), "--start", "0", "--end", "1", "--llm",
+                                             "-o", str(tmp_path / "cli.md")], env={"COLUMNS": "400"}).output.split())
+    assert SAYS in said and "rule-based" not in said, said

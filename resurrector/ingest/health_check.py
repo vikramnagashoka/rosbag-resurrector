@@ -35,7 +35,7 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
-from resurrector.core.bag_text import length_text, rate_text
+from resurrector.core.bag_text import length_text, rate_text, time_text
 from resurrector.core.units import at_most, ms_to_ns, number, sec_to_ns
 
 
@@ -837,12 +837,11 @@ def _uneven(state: TopicHealthState) -> str | None:
 
 
 def _ms(ns: float | None) -> str:
-    ms = (ns or 0) / 1e6
-    return f"{ms:.1f}ms" if ms >= 0.1 or not ms else f"{ms:.3f}ms"
+    return f"{rate_text((ns or 0) / 1e6)}ms"  # its digits suit any small number
 
 
 def _length(ms: float) -> str:
-    return f"{ms:.0f}ms" if ms < 1000 else f"{ms / 1000:.1f}s"
+    return f"{ms / 1000:.1f}s" if ms >= 1000 else f"{ms:.0f}ms" if ms >= 1 else _ms(ms * 1e6)
 
 
 def _percent(part: float, whole: float) -> str:
@@ -1025,7 +1024,7 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
         issues.append(HealthIssue(
             check_name=check,
             severity=Severity.ERROR if severe else Severity.WARNING,
-            message=f"Gap of {length / 1e6:.1f}ms detected ({told})",
+            message=f"Gap of {_ms(length)} detected ({told})",
             topic=topic,
             **_span_of(start, end),
             details={"gap_duration_ms": length / 1e6, "estimated_missing": missing},
@@ -1070,7 +1069,7 @@ def _order_result(
     issues = [HealthIssue(
         check_name=check,
         severity=Severity.ERROR if jump >= severe_ns else Severity.WARNING,
-        message=f"Out-of-order timestamp: jumped backwards by {jump / 1e6:.1f}ms",
+        message=f"Out-of-order timestamp: jumped backwards by {_ms(jump)}",
         topic=topic,
         **_span_of(start, end),
         details={"jump_ms": -jump / 1e6},
@@ -1086,7 +1085,7 @@ def _order_result(
     n = state.stamp_back.count
     if n:
         largest = max(jump for jump, _, _ in state.stamp_back.listed())
-        message = f"header.stamp went backwards {'once' if n == 1 else f'{n} times'}, by up to {largest / 1e6:.1f}ms"
+        message = f"header.stamp went backwards {'once' if n == 1 else f'{n} times'}, by up to {_ms(largest)}"
         many = state.stamp_count >= 20 and n > _MANY_PUBLISHERS * state.stamp_count
         if many:
             message += ". This often, it usually means several nodes publish on the topic"
@@ -1191,7 +1190,7 @@ def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
     message = "; ".join(i.message for i in issues)
 
     def at() -> str:
-        return f"at {shown.start_time_sec - bag_start_sec:.2f}s"
+        return f"at {time_text(shown.start_time_sec - bag_start_sec)}"
 
     if result.check_name == "time_gaps":
         where = []
@@ -1222,7 +1221,7 @@ def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
         shown = max((i for i in log if "jump_ms" in i.details), key=lambda i: -i.details["jump_ms"])
         message = "".join(f"{i.message}; " for i in wrong) + (
                    f"Log time jumped backwards {'once, by' if n == 1 else f'{n} times, by up to'} "
-                   f"{-shown.details['jump_ms']:.1f}ms {at()}" + (f"; {stamp.message}" if stamp else ""))
+                   f"{_ms(-1e6 * shown.details['jump_ms'])} {at()}" + (f"; {stamp.message}" if stamp else ""))
     elif result.check_name == "message_size_anomalies":
         message += f", first {at()}"
     return HealthIssue(result.check_name, worst.severity, message, topic=worst.topic,
@@ -1252,7 +1251,7 @@ def _shared_silences(states: dict[str, TopicHealthState], config: HealthConfig) 
             issues.append(HealthIssue(
                 check_name="timestamp_ordering",
                 severity=Severity.WARNING,
-                message=(f"Clock jump of {length / 1e9:.2f}s, or a pause in the recording: "
+                message=(f"Clock jump of {time_text(length / 1e9)}, or a pause in the recording: "
                          f"every topic is silent for that long"),
                 **_span_of(start, end),
                 details={"jump_sec": length / 1e9},

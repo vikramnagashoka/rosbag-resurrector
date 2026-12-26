@@ -211,7 +211,7 @@ class TestHowToAllowAFolder:
             validate_path(bag)
         hint = tools.call("bag_summary", {"bag": str(bag)}, tools.make_context(tmp_path / "out"))["error"]["hint"]
         for text in (str(e.value), hint, _leads_outside(link)):
-            assert "has ':' in its name" in text and "RESURRECTOR_ALLOWED_ROOTS=" not in text, text
+            assert "has ':' in it" in text and "RESURRECTOR_ALLOWED_ROOTS=" not in text, text
 
     def test_names_each_folder_once_and_no_more_than_needed(self, elsewhere, monkeypatch):
         inside = elsewhere / "user" / "bags"
@@ -255,3 +255,15 @@ class TestOutputBase:
         # The macOS app: "./export" was /export, which is refused and can't be written.
         monkeypatch.chdir("/")
         assert paths.output_base() == (elsewhere / "user").resolve()
+
+
+def test_a_bag_with_a_colon_in_its_own_name_gets_the_steps_for_its_folder(tmp_path, monkeypatch):
+    # Would catch: "rename it" for a file whose folder can be allowed as it is.
+    from resurrector.agent import tools
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path / "in"))
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "10:30.mcap").touch()
+    hint = tools.call("bag_summary", {"bag": str(out / "10:30.mcap")})["error"]["hint"]
+    assert "Rename" not in hint and "RESURRECTOR_ALLOWED_ROOTS" in hint, hint

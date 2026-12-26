@@ -77,9 +77,9 @@ def main(argv: list[str] | None = None) -> int:
     start = 0.0 if args.start is None else args.start
     end = dur if args.end is None else args.end
     if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end < 0:
-        return fail(f"start and end are finite seconds from the bag's first message (0 to {dur:.3f} s).")
+        return fail(f"start and end are finite seconds from the bag's first message (0 to {dur:.9g} s).")
     if start > dur:
-        return fail(f"start ({start} s) is after the bag ends ({dur:.3f} s).")
+        return fail(f"start ({start} s) is after the bag ends ({dur:.9g} s).")
     if end < start:
         return fail(f"end ({end}) is before start ({start}).")
     end = min(end, dur)
@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         return fail(f"{e}\nLoad the topic's .msg definitions first (resurrector.load_decoders(path)).")
     # Only now: a list that fills up late has no column before.
     if count and (missing := [f for f in fields if f not in stats]):
-        return fail(f"No numeric field(s) {missing} on {args.topic} from {start:.3f} to {end:.3f} s. "
+        return fail(f"No numeric field(s) {missing} on {args.topic} from {start:.9g} to {end:.9g} s. "
                     f"Numeric fields include: {', '.join(list(columns)[:30])}")
 
     print(json.dumps({

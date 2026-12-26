@@ -39,6 +39,7 @@ from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
 from resurrector.core.export import refuse_to_overwrite_source
 from resurrector.core.output_folder import output_file, refuse_to_replace_file
 from resurrector.core.paths import user_path
+from resurrector.core.topic_names import topic_list
 from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.latched import is_latched
@@ -175,9 +176,7 @@ def trim_to_mcap(
     """
     from mcap.writer import Writer
 
-    from resurrector.core.export import check_topic_list
-
-    check_topic_list(topics)
+    topics = topic_list(topics)
     start_sec, end_sec = _checked_range(start_sec, end_sec)
 
     source = user_path(source_path)
@@ -320,6 +319,7 @@ def trim_to_format(
             f"Supported: {sorted(SUPPORTED_FORMATS)}"
         )
     start_sec, end_sec = _checked_range(start_sec, end_sec)
+    topics = topic_list(topics)
 
     if format == "mcap":
         return trim_to_mcap(source_path, output_path, start_sec, end_sec, topics, overwrite)
@@ -328,6 +328,7 @@ def trim_to_format(
 
     bf = BagFrame(source_path)
     sliced = bf.time_slice(start_sec, end_sec)
+    topics = topics or bf.topic_names
 
     if format == "mp4":
         # Video export takes a single image topic.

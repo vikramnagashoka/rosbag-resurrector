@@ -4,7 +4,7 @@
 // timestamp doesn't fit a JavaScript number.
 
 import type { SeriesLine, TopicSeriesResponse, TransformPreviewResponse } from '../api'
-import { count, fmtValue, justAfter } from './format'
+import { count, fmtValue, justAfter, secText } from './format'
 
 export interface Line extends SeriesLine {
   label: string
@@ -154,7 +154,7 @@ export function leftOutLine(leftOut: Record<string, string> | undefined, what = 
 // Where the lines break because the bag is damaged there, or null.
 export function damagedLine(damaged: TopicSeriesResponse['damaged']): string | null {
   if (!damaged.length) return null
-  const parts = damaged.slice(0, 3).map(d => `${d.start_sec.toFixed(3)} s to ${d.end_sec.toFixed(3)} s`).join(', ')
+  const parts = damaged.slice(0, 3).map(d => `${secText(d.start_sec, 3)} s to ${secText(d.end_sec, 3)} s`).join(', ')
   return `The bag's data from ${parts}${damaged.length > 3 ? ` and in ${damaged.length - 3} more places` : ''} is damaged and not shown.`
 }
 

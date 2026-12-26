@@ -78,14 +78,23 @@ class _Command(TyperCommand):
         arguments = [p for p in params if not p.opts[0].startswith("-")]
         paths = files_named(self.fn)
         empty = "it's empty. A variable in the command may not be set."
-        words = iter(args)
+        words, only_arguments, place = iter(args), False, 0
         for word in words:
+            if only_arguments or not word.startswith("-") or word == "-":
+                if not word and place < len(arguments) and arguments[place].name in paths:
+                    raise typer.BadParameter(empty, ctx=ctx, param_hint=arguments[place].name.upper())
+                if place < len(arguments) and arguments[place].nargs == 1:
+                    place += 1
+                continue
             if word == "--":
-                break
+                only_arguments = True
+                continue
             name, given, value = word.partition("=")
-            if (option := options.get(name if given else word)) is None or option.is_flag or option.count:
-                if not word and arguments and all(p.name in paths for p in arguments):
-                    raise typer.BadParameter(empty, ctx=ctx, param_hint=arguments[0].name.upper())
+            if (option := options.get(name if given else word)) is None:
+                if word.startswith("--"):
+                    break  # no such option, which Click says
+                continue  # -fparquet
+            if option.is_flag or option.count:
                 continue
             if not given:
                 value = next(words, None)

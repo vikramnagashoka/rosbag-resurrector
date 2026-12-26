@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from resurrector.core.bag_text import sec_text
 from resurrector.core.capabilities import load_extra
 from resurrector.core.exceptions import ClipModelError, UnsupportedImageEncodingError
 from resurrector.core.paths import user_path
@@ -644,8 +645,8 @@ def save_search_results(
 def _saved_name(rank: int, r: FrameSearchResult | ClipSearchResult) -> str:
     stem = f"{rank:02d}_{Path(r.bag_path).stem}"
     if isinstance(r, ClipSearchResult):
-        return f"{stem}_{r.start_offset_sec:.1f}s-{r.end_offset_sec:.1f}s.mp4"
-    return f"{stem}_{r.offset_sec:.1f}s.jpg"
+        return f"{stem}_{sec_text(r.start_offset_sec, 1)}s-{sec_text(r.end_offset_sec, 1)}s.mp4"
+    return f"{stem}_{sec_text(r.offset_sec, 1)}s.jpg"
 
 
 def _write_search_results(results: list, query: str, save_dir: Path, extract_clips: bool) -> None:
@@ -711,7 +712,7 @@ def _save_frame(r: FrameSearchResult, path: Path) -> None:
     BagFrame(r.bag_path)  # says so when the bag isn't there any more
     arr, _ = read_single_frame(r.bag_path, r.topic, r.timestamp_ns)
     if arr is None:
-        raise ValueError(f"{Path(r.bag_path).name} has no frame on {r.topic} at {r.offset_sec:.2f} s. "
+        raise ValueError(f"{Path(r.bag_path).name} has no frame on {r.topic} at {sec_text(r.offset_sec)} s. "
                          f"If the bag changed, scan it and run index-frames again.")
     PILImage.fromarray(to_display(arr)).save(path, quality=90)
 

@@ -56,7 +56,7 @@ class ExplainResult:
     start_sec: float
     end_sec: float
     evidence: dict[str, Any] = field(default_factory=dict)
-    note: str | None = None  # why there's no AI narrative although one was due, or that it's cut short
+    note: str | None = None  # why there's no AI narrative although one was due, or what the AI one doesn't say
 
     __repr__ = short_repr
 
@@ -106,7 +106,7 @@ def gather_evidence(
     for t in topic_activity:
         for key in ("starts_sec", "ends_sec", "silent_from_sec", "silent_for_sec"):
             if key in t:
-                t[key] = round(t[key], 3)
+                t[key] = round(t[key], 6)
         for key in ("rate_in_window_hz", "overall_rate_hz"):
             if t[key] is not None:
                 t[key] = float(f"{t[key]:.6g}")
@@ -141,7 +141,7 @@ def gather_evidence(
                     ),
                     "topic": issue.topic,
                     "message": issue.message,
-                    **({} if s is None else {"start_sec": round(s - meta.start_time_ns / 1e9, 3)}),
+                    **({} if s is None else {"start_sec": round(s - meta.start_time_ns / 1e9, 6)}),
                 })
         rank = {"critical": 0, "error": 1, "warning": 2}
         overlapping.sort(key=lambda i: rank.get(i["severity"], 3))
@@ -286,7 +286,7 @@ def issue_text(issue: dict[str, Any]) -> str:
     about a whole topic, and how late it starts, say so themselves."""
     timed = issue["check"] in ("time_gaps", "timestamp_ordering", "message_rate_stability", "message_size_anomalies")
     at = issue.get("start_sec")
-    return issue["message"] + (f", at {at:.2f}s" if timed and at is not None and ", from " not in issue["message"] else "")
+    return issue["message"] + (f", at {time_text(at)}" if timed and at is not None and ", from " not in issue["message"] else "")
 
 
 def _in_this_window(topics: list[dict[str, Any]], window: dict[str, float]) -> list[str]:
@@ -305,11 +305,11 @@ def _in_this_window(topics: list[dict[str, Any]], window: dict[str, float]) -> l
 
     silent = sorted((t for t in topics if "silent_for_sec" in t), key=lambda t: -t["silent_for_sec"])
     kinds = [
-        ([f"{t['topic']} starts at {t['starts_sec']:.2f}s; it has no messages before that."
+        ([f"{t['topic']} starts at {time_text(t['starts_sec'])}; it has no messages before that."
           for t in topics if "starts_sec" in t and well_inside(t, t["starts_sec"] - window["start_sec"])], "start in this window"),
-        ([f"⚠ {t['topic']} ends at {t['ends_sec']:.2f}s; it has no messages after that."
+        ([f"⚠ {t['topic']} ends at {time_text(t['ends_sec'])}; it has no messages after that."
           for t in topics if "ends_sec" in t and well_inside(t, window["end_sec"] - t["ends_sec"])], "end in this window"),
-        ([f"⚠ {t['topic']} was silent for {t['silent_for_sec']:.2f}s, from {t['silent_from_sec']:.2f}s."
+        ([f"⚠ {t['topic']} was silent for {time_text(t['silent_for_sec'])}, from {time_text(t['silent_from_sec'])}."
           for t in silent], "went silent for a second or more"),
         (["⚠ {} ran at {} Hz here vs {} Hz overall".format(
             t['topic'], *rates_apart(t['rate_in_window_hz'], t['overall_rate_hz'])) + " — a slowdown in this window."
@@ -488,6 +488,8 @@ def explain_time_range(
 
     Whenever the model was due and the narrative is rule-based all the same
     (not set up, no connection, a rejected key, a refusal), ``note`` says why.
+    Beside the model's narrative it says what the evidence lacks: health that
+    couldn't be checked, a file the recording is missing.
 
     Raises:
         InvalidTimeWindowError: the window ends at or before its start, or
@@ -513,6 +515,9 @@ def explain_time_range(
         except Exception as e:
             note = f"No AI summary: {_llm_problem(e, model)}"
             logger.warning(note)
+
+    if source == "llm":  # the rule-based summary has these in it
+        note = " ".join(filter(None, (note, evidence.get("health_note"), evidence.get("bag_note")))) or None
 
     return ExplainResult(
         narrative=summarize_rule_based(evidence) if narrative is None else narrative,

@@ -22,13 +22,14 @@ from typing import Any, Callable, Iterator
 import numpy as np
 import polars as pl
 
-from resurrector.core.bag_text import length_text, rate_text
+from resurrector.core.bag_text import length_text, rate_text, sec_text
 from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError,
     UnreadableBagError,
 )
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
+from resurrector.core.topic_names import topic_list
 from resurrector.core.units import FOREVER_NS, sec_to_ns
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
@@ -949,7 +950,7 @@ class BagFrame:
         hi = duration if end_sec is None else end_sec
         what = f"time_slice({_seconds(start_sec)}, {_seconds(end_sec)})"
         part = "slice" if isinstance(self, TimeslicedBagFrame) else "bag"
-        bag = f"This {part} runs from 0 to {duration:.3f} s"
+        bag = f"This {part} runs from 0 to {sec_text(duration, 3)} s"
         if max(lo, hi) >= _LOOKS_LIKE_EPOCH > duration:
             bag += ("; times are seconds from its start, and these look like clock times, "
                     "so subtract bf.metadata.start_time_sec")
@@ -1279,12 +1280,12 @@ class BagFrame:
             # Writes ./splits/train/, ./splits/val/, ./splits/test/
         """
         from resurrector.core.export import (
-            Exporter, apply_topic_filter, check_topic_list, check_topics, resolve_preset, warn_unused,
+            Exporter, apply_topic_filter, check_topics, resolve_preset, warn_unused,
         )
         from resurrector.core.splits import check_strategy, split_export
         from resurrector.core.sync import SYNC_METHODS
 
-        check_topic_list(topics)
+        topics, action_topics = topic_list(topics), topic_list(action_topics, "action_topics", may_be_empty=True)
         resolved = resolve_preset(
             preset_name=preset,
             format=format,

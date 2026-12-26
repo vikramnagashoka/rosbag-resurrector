@@ -7,6 +7,7 @@ import React, { useEffect, useState } from 'react'
 import { api } from '../api'
 import AllOrNone from './AllOrNone'
 import { hoverDigits, timeDigits } from '../lib/format'
+import { NO_FOLDER } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
 import { useSystemPaths } from '../lib/useSystemPaths'
@@ -53,7 +54,7 @@ function fitPath(path: string, ending: string | null): string {
 }
 
 function pathProblem(path: string, format: FormatStr, oneFile: boolean): string | null {
-  if (!path.trim()) return oneFile ? 'Enter a file name.' : 'Enter an output folder.'
+  if (!path.trim()) return oneFile ? 'Enter a file name.' : NO_FOLDER
   const isFolder = /[/\\]\s*$/.test(path)
   return isFolder && (format === 'mcap' || format === 'mp4') ? 'That’s a folder. Add a file name.' : null
 }

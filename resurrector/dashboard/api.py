@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import os
@@ -33,6 +34,8 @@ from starlette.responses import Response, StreamingResponse
 
 from resurrector import __version__
 from resurrector.core import invocation
+from resurrector.core.bag_text import sec_text
+from resurrector.core.topic_names import topic_list
 from resurrector.core.exceptions import (
     BagNotFoundError,
     ClipModelError,
@@ -58,7 +61,7 @@ from resurrector.core.paths import (
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.docs_page import add_docs
-from resurrector.dashboard.known_names import fields, only_known_names, only_these, text as text_field
+from resurrector.dashboard.known_names import fields, only_known_names, only_these, text as text_field, unknown_name
 from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.dashboard.same_index import SameIndex, check_index
 from resurrector.dashboard.series import (
@@ -212,10 +215,11 @@ def _validate_path(path_str: str, validate=validate_path) -> Path:
 
     See :func:`~resurrector.core.paths.resolve_allowed_roots` for the roots.
     """
-    if not str(path_str).strip():
+    path = _typed_path(path_str)
+    if not path:
         raise HTTPException(400, "Enter a path.")  # it would be the folder the dashboard runs in
     try:
-        return validate(_typed_path(path_str))
+        return validate(path)
     except PathNotAllowedError as e:
         # The message echoes the allowed roots so users don't have to
         # reverse-engineer them from the env var name.
@@ -272,6 +276,19 @@ def _flag(payload: dict[str, Any], name: str) -> bool:
     if value is not None and not isinstance(value, bool):
         raise HTTPException(400, f"'{name}' must be true or false.")
     return bool(value)
+
+
+def _made_from(kind: type, value: Any, name: str) -> Any:
+    """An object of a request's body as the dataclass ``kind``, or a 400 that names what's wrong with it."""
+    takes = [f.name for f in dataclasses.fields(kind)]
+    if not isinstance(value, dict):
+        raise HTTPException(400, f"'{name}' takes {', '.join(takes)}, not {value!r}.")
+    if problem := unknown_name(value, takes, f"request's '{name}'"):
+        raise HTTPException(400, problem)
+    try:
+        return kind(**value)
+    except TypeError:  # the path, the only one without a default
+        raise HTTPException(400, f"Each bag in '{name}' needs a 'path'.") from None
 
 
 def _folder_setting(variable: str, default: Path) -> Path:
@@ -2442,7 +2459,7 @@ def create_annotation_api(
         if field == "t_sec":
             ts += start
             if ts > end + _ROUNDED_NS:
-                raise HTTPException(400, f"This recording ends at {bag_seconds(end, start):.3f} s.")
+                raise HTTPException(400, f"This recording ends at {sec_text(bag_seconds(end, start), 3)} s.")
         if not 0 <= ts <= _INT64_MAX:
             raise HTTPException(400, f"'{field}' is outside any time a recording can have.")
         aid = index.add_annotation(
@@ -2606,9 +2623,9 @@ def create_dataset_version_api(
 
     Returns 404 for an unknown dataset, 400 for no bags, a bag that isn't
     there or can't be read, a topic a bag lacks, an anchor that isn't one of
-    the topics, metadata of the wrong type, an unknown (or null) format or
-    sync method, a negative tolerance or a version name that can't be a
-    folder, and 409 for a version the dataset already has.
+    the topics, a value of the wrong type, an unknown format or sync method,
+    a negative tolerance or a version name that can't be a folder, and 409
+    for a version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
 
@@ -2619,20 +2636,11 @@ def create_dataset_version_api(
         raise HTTPException(400, "'version' is required")
     if "bag_refs" not in payload:
         raise HTTPException(400, "'bag_refs' is required")
-
-    try:
-        bag_refs = [BagRef(**b) for b in payload["bag_refs"]]
-    except TypeError as e:
-        raise HTTPException(400, f"Invalid bag_refs: {e}")
-
-    try:
-        sync_cfg = SyncConfig(**payload["sync_config"]) if payload.get("sync_config") else None
-    except TypeError as e:
-        raise HTTPException(400, f"Invalid sync_config: {e}")
-    try:
-        metadata = DatasetMetadata(**(payload.get("metadata") or {}))
-    except TypeError as e:
-        raise HTTPException(400, f"Invalid metadata: {e}")
+    if not isinstance(payload["bag_refs"], list):
+        raise HTTPException(400, "'bag_refs' must be a list, with a 'path' for each bag.")
+    bag_refs = [_made_from(BagRef, b, "bag_refs") for b in payload["bag_refs"]]
+    sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if payload.get("sync_config") else None
+    metadata = _made_from(DatasetMetadata, payload.get("metadata", {}), "metadata")
 
     mgr = _get_dataset_manager()
     try:
@@ -2934,9 +2942,10 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
     except (TypeError, ValueError):
         raise HTTPException(400, "Give a playback speed from 0.1 to 20, e.g. 2.")
 
-    topics = payload.get("topics") or []
-    if not isinstance(topics, list) or not all(isinstance(t, str) for t in topics):
-        raise HTTPException(400, "'topics' must be a list of topic names")
+    try:
+        topics = topic_list(payload.get("topics")) or []
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, str(e))
     loop = _flag(payload, "loop")
 
     state = _get_bridge_state()
@@ -2945,9 +2954,6 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
             f"A bridge is starting on port {state['port']} already. Wait for it, or stop it first."
             if state.get("starting") is state["process"] else
             f"Bridge already running in mode '{state['mode']}' on port {state['port']}. Stop it first."))
-
-    if problem := port_problem("127.0.0.1", port):
-        raise HTTPException(409, problem)
 
     cmd = _bridge_command(mode)
     if mode == "playback":
@@ -2975,6 +2981,8 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
     for t in topics:
         cmd.append(f"--topic={t}")
 
+    if problem := port_problem("127.0.0.1", port):  # after what's wrong with the request
+        raise HTTPException(409, problem)
     cmd.extend(["--host", "127.0.0.1", "--port", str(port)])
     cmd.append("--no-browser")  # don't open a viewer; the dashboard IS the viewer
 
@@ -3128,7 +3136,8 @@ async def bridge_proxy(rest_path: str, request: Request) -> Any:
         try:
             resp = await client.request(
                 method, url, content=body, params=params,
-                headers={"Accept": "application/json"},
+                headers={"Accept": "application/json", **{
+                    h: request.headers[h] for h in ["Content-Type"] if h in request.headers}},
             )
         except httpx.TimeoutException:
             raise HTTPException(
@@ -3286,7 +3295,7 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         raise  # 422, see _undecodable_handler
     except DamagedBagError as e:
         raise HTTPException(400, (
-            f"The bag's data from {e.start_sec:.3f} s to {e.end_sec:.3f} s is damaged. "
+            f"The bag's data from {sec_text(e.start_sec, 3)} s to {sec_text(e.end_sec, 3)} s is damaged. "
             f"Choose a start and end that leave it out." if e.before or e.after else _bag_error_text(e)))
     except ValueError as e:
         raise HTTPException(400, str(e))

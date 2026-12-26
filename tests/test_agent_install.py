@@ -203,11 +203,16 @@ class TestInstallProject:
         odd.mkdir()
         for option in ("allow", "bags", "decoders"):
             plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"], **{option: [odd]}))
-            assert any(f"--{option}" in r and "has ':' in its name" in r for r in plan.refusals), (option, plan.refusals)
+            assert any(f"--{option}" in r and "has ':' in it" in r for r in plan.refusals), (option, plan.refusals)
+        assert f"give the folder above it, {tmp_path}." in plan.refusals[0]
         inside = env["ws"] / "c:d"  # a project in a folder that is allowed anyway
         inside.mkdir()
         plan = inst.plan_install(inst.InstallOptions(workspace=inside, hosts=["claude"], allow=[env["ws"]]))
         assert not plan.refusals
+        # A folder in one that is on the list needs no entry of its own.
+        for given in ({"bags": [inside]}, {"allow": [inside]}, {"allow": [odd, tmp_path]}):
+            plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"], **given))
+            assert not plan.refusals, given
 
     def test_installs_whatever_skills_ship(self, env, monkeypatch, tmp_path):
         src = tmp_path / "skills"

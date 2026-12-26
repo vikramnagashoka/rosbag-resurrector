@@ -145,6 +145,20 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     expect(dialogBox()).toHaveTextContent('Choose at least one topic.')
   })
 
+  it('says so when the folder is emptied, which exported beside the dashboard', () => {
+    renderDialog(Dialog)
+    const field = screen.getByRole('textbox', { name: 'Output directory' })
+    for (const empty of ['', '  ']) {
+      fireEvent.change(field, { target: { value: empty } })
+      expect(exportButton().disabled).toBe(true)
+      expect(screen.getByRole('textbox', { name: 'Output directory' }).getAttribute('aria-invalid')).toBe('true')
+      expect(document.getElementById(field.getAttribute('aria-describedby')!)!.textContent).toBe('Enter an output folder.')
+    }
+    fireEvent.change(field, { target: { value: '/data/out' } })
+    expect(exportButton().disabled).toBe(false)
+    expect(screen.queryByText('Enter an output folder.')).toBeNull()
+  })
+
   it('suggests a folder the dashboard may write', async () => {
     vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/bags/run_7.mcap' } as Bag)
     vi.spyOn(api, 'getSystemPaths').mockResolvedValue({ output_base: '/data/bags', allowed_roots: ['/data/bags'] } as SystemPaths)

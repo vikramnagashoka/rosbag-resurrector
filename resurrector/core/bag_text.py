@@ -37,9 +37,20 @@ def length_text(sec: float) -> str:
     return f"{rate_text(sec)}s"
 
 
-def time_text(sec: float, span: float = 1.0) -> str:
-    """A time in a window of ``span`` seconds, with enough decimals to tell its
-    two ends apart (``timeDigits`` in the dashboard's format.ts)."""
+def sec_text(sec: float, decimals: int = 2) -> str:
+    """Seconds as text, without the unit: with ``decimals`` decimals, and a
+    small number with as many as show two of its digits, so 3 ms isn't ``0.00``.
+    The last is a nanosecond's. (``secText`` in the dashboard's format.ts.)"""
+    if 0 < abs(sec) < 1:
+        decimals = min(max(decimals, 1 - math.floor(math.log10(abs(sec)))), 9)
+    return f"{sec:.{decimals}f}"
+
+
+def time_text(sec: float, span: float | None = None) -> str:
+    """A time, as :func:`sec_text`. In a window of ``span`` seconds, with enough
+    decimals to tell its two ends apart (``fmtSec`` in the dashboard's format.ts)."""
+    if span is None:
+        return f"{sec_text(sec)}s"
     return f"{sec:.{2 if span >= 1 else 3 if span >= 0.1 else 4 if span >= 0.01 else 6}f}s"
 
 

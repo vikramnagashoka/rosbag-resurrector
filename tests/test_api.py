@@ -48,10 +48,10 @@ def indexed_bag(tmp_dir):
 
 
 @pytest.fixture
-def app_client(indexed_bag):
+def app_client(indexed_bag, monkeypatch):
     """Create a test client with the DB path set."""
     _, db_path, _ = indexed_bag
-    os.environ["RESURRECTOR_DB_PATH"] = str(db_path)
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db_path))
     from resurrector.dashboard.api import app
     transport = ASGITransport(app=app)
     return AsyncClient(transport=transport, base_url="http://test")

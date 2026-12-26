@@ -16,6 +16,7 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Callable
 
+from resurrector.core.bag_text import sec_text
 from resurrector.ingest.latched import is_latched
 from resurrector.ingest.parser import MCAPParser, Message, BagMetadata, TopicInfo, parse_bag, resolve_bag_path
 
@@ -272,7 +273,7 @@ class PlaybackEngine:
         try:
             await self._playback_loop()
         except Exception as e:
-            self.error = f"Playback stopped at {self.position_sec:.2f} s: {e}"
+            self.error = f"Playback stopped at {sec_text(self.position_sec)} s: {e}"
             self._state = PlaybackState.STOPPED
             logger.error("%s", self.error)
 

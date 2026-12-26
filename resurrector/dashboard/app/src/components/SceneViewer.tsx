@@ -19,7 +19,7 @@ import {
   SceneMarker,
   SceneTopics,
 } from '../api'
-import { count, fmtSec } from '../lib/format'
+import { count, fmtSec, secText } from '../lib/format'
 import { useFrameError } from '../lib/useFrameError'
 import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
@@ -472,7 +472,7 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
               fontSize: 10, color: '#8b949e', fontFamily: 'monospace',
               marginTop: 2, textAlign: 'right',
             }}>
-              {selectedCameraTopic} · Δt = {(frame.data.dtNs / 1e6).toFixed(1)} ms
+              {selectedCameraTopic} · Δt = {secText(frame.data.dtNs / 1e6, 1)} ms
             </div>
           </div>
         )}

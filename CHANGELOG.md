@@ -172,6 +172,7 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   isn't 47.40. Tables keep every digit of a 64-bit counter or a clock, rows
   1 ms apart have different times, a rate under 1 Hz isn't 0, and a
   recording of 40 ms isn't 0.0 s long, on the command line too.
+- Times and lengths under 0.1 s have the digits they need: 0.0030s, not 0.00s.
 - Notebooks, cells and folders are kept in the browser, and can be renamed
   and filtered. The Share link holds the notebook, and the command bar runs
   what you type, arguments by name too, or names the one it can't use.
@@ -384,6 +385,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   can't read.
 - A reversed time range, an unknown sync option or a negative tolerance is
   a `ValueError`. `ExplainResult.note` says why there's no AI summary.
+- `topics=` takes any collection of names: a list, a set, a NumPy array or
+  a Polars column. An empty one is a `ValueError`; leave it out for every topic.
 - NaN or a negative number where a limit goes, a parameter an operation
   doesn't take and a seek outside the bag are a `ValueError` too.
   `time_slice(-5)` says that it's the whole bag: times count from its start.

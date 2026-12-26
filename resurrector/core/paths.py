@@ -170,11 +170,13 @@ def cannot_be_listed(path: str | os.PathLike, variable: str = ALLOWED_ROOTS_ENV)
     split at each ``:`` (``;`` on Windows), and a name can have one."""
     if os.pathsep not in str(path):
         return None
-    return (f"{path} has {os.pathsep!r} in its name, which separates the paths in {variable}. "
-            f"Rename it, or give the folder above it.")
+    above = next((p for p in Path(path).parents if os.pathsep not in str(p)), None)
+    instead = "" if above is None or _is_filesystem_root(above) else f", or give the folder above it, {above}"
+    return f"{path} has {os.pathsep!r} in it, which separates the paths in {variable}. Rename it{instead}."
 
 
-def _folder_of(path: str | os.PathLike) -> Path:
+def folder_of(path: str | os.PathLike) -> Path:
+    """The folder to allow for ``path``: itself, or the one a file is in."""
     target = Path(path).resolve()
     if not target.is_dir() and (target.exists() or target.suffix) and not _is_filesystem_root(target.parent):
         target = target.parent
@@ -184,7 +186,7 @@ def _folder_of(path: str | os.PathLike) -> Path:
 def how_to_allow(path: str | os.PathLike, start: str) -> str:
     """The end of every text about a folder that isn't allowed: ``start`` ("Start
     again with") and :func:`allowed_roots_with`, or why no setting can allow it."""
-    return cannot_be_listed(_folder_of(path)) or f"{start} {allowed_roots_with(path)}"
+    return cannot_be_listed(folder_of(path)) or f"{start} {allowed_roots_with(path)}"
 
 
 def allowed_roots_with(path: str | os.PathLike) -> str:
@@ -194,7 +196,7 @@ def allowed_roots_with(path: str | os.PathLike) -> str:
     The variable replaces the list, so "add the folder to it" took the home
     folder away from whoever had not set it before.
     """
-    roots = dict.fromkeys(r for r in [*resolve_allowed_roots(), _folder_of(path)] if not cannot_be_listed(r))
+    roots = dict.fromkeys(r for r in [*resolve_allowed_roots(), folder_of(path)] if not cannot_be_listed(r))
     outer = [r for r in roots if not any(r != other and is_within(r, other) for other in roots)]
     return invocation.env_setting(ALLOWED_ROOTS_ENV, os.pathsep.join(map(str, outer)))
 

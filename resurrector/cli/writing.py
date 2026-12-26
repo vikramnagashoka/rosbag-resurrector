@@ -78,6 +78,10 @@ def _takes(option: str) -> str:
     return f"{option} takes the file to write{', or - for the terminal' if option == '--json' else ''}."
 
 
+def _takes_path(hint: Any) -> bool:
+    return hint is Path or any(map(_takes_path, get_args(hint)))
+
+
 def files_named(command: Callable) -> dict[str, tuple[str, bool]]:
     """The parameters of ``command`` that take a path: what each is called on
     the command line, and whether it is a file to write. From the function's
@@ -86,7 +90,7 @@ def files_named(command: Callable) -> dict[str, tuple[str, bool]]:
     for name, hint in get_type_hints(command, include_extras=True).items():
         # Python 3.10 has Optional[Annotated[...]] for one whose default is None.
         hint = next((h for h in (hint, *get_args(hint)) if get_origin(h) is Annotated), hint)
-        if get_origin(hint) is Annotated and (hint.__origin__ is Path or Path in get_args(hint.__origin__)):
+        if get_origin(hint) is Annotated and _takes_path(hint.__origin__):
             info = hint.__metadata__[0]
             # In Annotated the first name given to typer.Option is still in ``default``.
             names = [d for d in (info.default, *(info.param_decls or ())) if str(d).startswith("--")]

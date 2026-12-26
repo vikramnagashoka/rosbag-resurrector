@@ -82,7 +82,7 @@ from typing import Any, Callable, Iterator
 from resurrector.core import invocation
 from resurrector.core.exceptions import AgentConfigError, AgentInstallError
 from resurrector.core.paths import (
-    ALLOWED_ROOTS_ENV, HOME_ENV, cannot_be_listed, home_root, is_within, resurrector_home, temp_root,
+    ALLOWED_ROOTS_ENV, HOME_ENV, cannot_be_listed, home_root, is_within, resurrector_home, temp_root, user_path,
 )
 
 HOSTS = ("claude", "codex", "cursor", "vscode")
@@ -321,7 +321,7 @@ def launcher(command: str = "auto") -> list[str]:
 
 
 def _abs(p: Path | str) -> str:
-    return str(Path(os.path.expanduser(str(p))).resolve())
+    return str(user_path(p).resolve())
 
 
 # An allowed root of "." is the server's working folder: core.paths
@@ -1612,20 +1612,21 @@ def plan_install(o: InstallOptions) -> Plan:
     plan = Plan(hosts=list(o.hosts), scope=scope)
     launch, command = _launcher_for(o, plan)
 
-    allow = []
+    allow, unlisted = [], []
     # --bags names where the bags are, so the tools may read there too.
     for flag, paths in (("--allow", o.allow), ("--bags", o.bags)):
         for a in paths:
             p = Path(_abs(a))
             if problem := cannot_be_listed(p):
-                plan.refusals.append(f"{flag} {problem}")
+                unlisted.append((p, f"{flag} {problem}"))
             if not p.exists():
                 plan.notes.append(f"{flag} {p}: not there now (an unmounted drive?); allowed anyway.")
             allow.append(str(p))
     allow = _dedupe(allow)
     listed = [r for r in [*default_roots(ws, scope), *allow] if r != SERVER_CWD_ROOT and not cannot_be_listed(r)]
-    if scope == "project" and (problem := cannot_be_listed(ws)) and not any(is_within(ws, Path(r)) for r in listed):
-        plan.refusals.append(f"The project folder {problem} (--allow)")
+    if scope == "project" and (problem := cannot_be_listed(ws)):
+        unlisted.append((ws, f"The project folder {problem} (--allow)"))
+    plan.refusals += [text for p, text in unlisted if not any(is_within(p, Path(r)) for r in listed)]
     decoders = []
     for d in o.decoders:
         p = Path(_abs(d))

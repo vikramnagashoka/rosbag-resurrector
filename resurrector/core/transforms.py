@@ -22,6 +22,7 @@ import numpy as np
 import polars as pl
 
 from resurrector.core.streaming import as_floats, concat_chunks, first_whole, fitting, for_expression, kept_beside
+from resurrector.core.units import number
 from resurrector.ingest.parser import flatten_into
 
 
@@ -125,7 +126,7 @@ def add_euler_columns(df: pl.DataFrame, prefix: str = "orientation") -> pl.DataF
 
 def check_rate(hz: float, name: str = "target_hz") -> None:
     """Raise ValueError unless ``hz`` is a rate something can be resampled to."""
-    if not 0 < hz < math.inf:
+    if not 0 < number(name, hz, None) < math.inf:
         raise ValueError(f"{name} must be above 0 messages per second, got {hz:g}.")
 
 

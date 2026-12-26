@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  axisLabels, cellText, count, fmtDuration, fmtLength, fmtRate, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, scalarText, shortNames, snapWindow,
+  axisLabels, cellText, count, fmtDuration, fmtLength, fmtRate, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, scalarText, secText, shortNames, snapWindow,
 } from './format'
 
 describe('values', () => {
@@ -91,6 +91,7 @@ describe('health findings', () => {
     // Would catch: a link that zooms to the gap alone, an empty plot.
     const gap = { check: 'time_gaps', message: 'Gap of 137.4ms detected', start_sec: 19.89, end_sec: 20.03 }
     expect(issueText(gap)).toBe('Gap of 137.4ms detected, at 19.89s')
+    expect(issueText({ ...gap, start_sec: 0.003 })).toBe('Gap of 137.4ms detected, at 0.0030s')
     expect(issueWindow(gap)).toEqual([19.39, 20.53])
     expect(issueWindow({ ...gap, start_sec: 0.2, end_sec: null })).toEqual([0, 0.7])
   })
@@ -122,6 +123,12 @@ describe('times', () => {
     // Would catch: 119.7 s shown as "1m 60s".
     expect([4.21, 59.97, 119.7, 3599.7, 11050].map(fmtDuration)).toEqual(['4.2s', '1m 00s', '2m 00s', '1h 00m', '3h 04m'])
   })
+})
+
+it('a small time keeps the digits that count, as sec_text in core/bag_text.py does', () => {
+  expect([0, 4e-7, 0.0024, 0.05, 0.5, 1.234, -0.003].map(s => secText(s))).toEqual(
+    ['0.00', '0.00000040', '0.0024', '0.050', '0.50', '1.23', '-0.0030'])
+  expect(secText(1e-9, 3)).toBe('0.000000001')
 })
 
 it('never gives a short recording no length', () => {

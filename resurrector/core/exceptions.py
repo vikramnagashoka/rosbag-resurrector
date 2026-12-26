@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from resurrector.core.bag_text import sec_text
 from resurrector.core.invocation import command_line
 
 
@@ -492,7 +493,7 @@ class SyncOutOfOrderError(ResurrectorError):
         delta_ms = (prev_ts - regressing_ts) / 1e6
         super().__init__(
             f"Topic {topic_name!r} produced an out-of-order timestamp: "
-            f"{regressing_ts} after {prev_ts} ({delta_ms:.2f} ms backwards). "
+            f"{regressing_ts} after {prev_ts} ({sec_text(delta_ms)} ms backwards). "
             f"Pass out_of_order='reorder' (with max_lateness_ms=) to "
             f"tolerate, or 'warn_drop' to drop regressing samples."
         )
@@ -722,7 +723,7 @@ class InvalidTimeWindowError(ResurrectorError, ValueError):
         else:
             problem = f"The window {start_sec:g} to {end_sec:g} s isn't in the bag"
         super().__init__(
-            f"{problem}. Pick a window between 0 and {duration_sec:.3f} s, "
+            f"{problem}. Pick a window between 0 and {sec_text(duration_sec, 3)} s, "
             f"counted from the bag's first message."
         )
 
@@ -1096,7 +1097,7 @@ class DamagedBagError(UnreadableBagError):
         why = "; ".join(self.reasons)
         if not (self.before or self.after):
             return f"all of its data is damaged ({why})."
-        named = [f"from {start:.3f} s to {end:.3f} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]
+        named = [f"from {sec_text(start, 3)} s to {sec_text(end, 3)} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]
         if more := len(self.parts) - len(named):
             named.append(f"in {more} more part{'s' if more > 1 else ''}")
         listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
@@ -1122,8 +1123,8 @@ class ImpossibleTimeError(UnreadableBagError):
         rest = (
             "No message comes before it, so the times have to be fixed where the bag was written."
             if before_sec is None else
-            f"The messages before it still read, with a time range that ends by {before_sec:.3f} s "
-            f"(--end {before_sec:.3f} of export and report, or time_slice(0, {before_sec:.3f}) in Python)."
+            f"The messages before it still read, with a time range that ends by {sec_text(before_sec, 3)} s "
+            f"(--end {sec_text(before_sec, 3)} of export and report, or time_slice(0, {sec_text(before_sec, 3)}) in Python)."
         )
         super().__init__(path, ValueError(f"log time {log_time_ns}"), (
             f"{topic} has a message at log time {log_time_ns} ns, past the year 2262, "

@@ -18,6 +18,7 @@ from resurrector.cli.errors import about_the_index, index_trouble, os_reason as 
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.cli.writing import check_writable, exporting, file_to_replace, file_to_write, writing
+from resurrector.core.bag_text import sec_text, time_text
 from resurrector.core.export import TENSORFLOW_WHERE
 from resurrector.core.export_listing import some
 from resurrector.core.small_file import is_open_already, same_file, write_whole
@@ -1917,13 +1918,13 @@ def _report_window(dur: float, start: float, end: Optional[float]) -> float:
     import math
 
     end_sec = dur if end is None else end
-    where = f"This bag runs from 0 to {dur:.3f} s."
+    where = f"This bag runs from 0 to {sec_text(dur, 3)} s."
     if not (math.isfinite(start) and math.isfinite(end_sec)):
         problem = "start and end must be finite numbers of seconds."
     elif start < 0 or end_sec < 0:
         problem = "start and end are seconds from the bag's first message and can't be negative."
     elif start > dur:
-        problem = f"start ({start} s) is after the bag ends ({dur:.3f} s)."
+        problem = f"start ({start} s) is after the bag ends ({sec_text(dur, 3)} s)."
         where = "Times are seconds from the bag's first message, not wall-clock time."
     elif end_sec < start:
         problem = f"end ({end_sec}) is before start ({start})."
@@ -2027,9 +2028,9 @@ def report(
         f"probable cause: {rich_escape(result.sections['probable_cause_text'] or 'none found')} "
         f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])", soft_wrap=True
     )
-    if result.sections["narrative_note"]:
-        err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])} "
-                          f"The report has the rule-based summary.[/yellow]")
+    if note := result.sections["narrative_note"]:
+        rule_based = "" if result.sections["narrative_source"] == "llm" else " The report has the rule-based summary."
+        err_console.print(f"[yellow]{rich_escape(note)}{rule_based}[/yellow]")
     if json_output is not None:
         emit_json(_report_payload(bag, Path(out_path), result, baseline), json_output, "Report findings")
 
@@ -3386,9 +3387,9 @@ def search_frames_cmd(
     for i, r in enumerate(results, 1):
         if clips:
             score = f"{r.avg_similarity:.3f} avg"
-            when, frame = f"{r.start_offset_sec:.1f}s - {r.end_offset_sec:.1f}s", str(r.frame_count)
+            when, frame = f"{sec_text(r.start_offset_sec, 1)}s - {sec_text(r.end_offset_sec, 1)}s", str(r.frame_count)
         else:
-            score, when, frame = f"{r.similarity:.3f}", f"{r.offset_sec:.2f}s", f"#{r.frame_index}"
+            score, when, frame = f"{r.similarity:.3f}", time_text(r.offset_sec), f"#{r.frame_index}"
         table.add_row(str(i), score, rich_escape(names[r.bag_path]), rich_escape(r.topic), when, frame)
     console.print(table)
     if results.total > len(results):

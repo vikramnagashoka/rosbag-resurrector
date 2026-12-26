@@ -222,6 +222,13 @@ class TestDepthAndGray:
         assert out[0].tolist() == [0, 0, 0] and out[1].tolist() == [1, 128, 255]
         assert images.to_display(np.zeros((2, 2), np.uint16)).max() == 0
 
+    @pytest.mark.parametrize("dtype, value", [(np.uint16, 1500), (np.float32, 0.4), (np.float64, -2.0)])
+    def test_a_flat_wall_is_gray_not_black(self, dtype, value):
+        """Would catch: every reading at 1 of 255, as black as a frame without one."""
+        frame = np.full((2, 3), value, dtype)
+        frame[0, 0] = 0  # no reading
+        assert images.to_display(frame).tolist() == [[0, 128, 128], [128, 128, 128]]
+
     def test_compressed_depth(self, tmp_path):
         from PIL import Image
         mm = (np.arange(H * W).reshape(H, W) + 500).astype(np.uint16)

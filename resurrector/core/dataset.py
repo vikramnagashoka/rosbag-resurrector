@@ -16,10 +16,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import shlex
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +30,7 @@ import duckdb
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
+from resurrector.core.topic_names import topic_list
 from resurrector.ingest.indexer import connect_index, index_lock, next_id
 from resurrector.ingest.scanner import recording_name
 from resurrector.core.exceptions import (  # noqa: F401
@@ -368,7 +370,10 @@ class DatasetManager:
 
         check_name("version", version)
         self._check_new_version(dataset_name, version)
-        _check_given(bag_refs, [topics, action_topics or None, *(br.topics for br in bag_refs)], metadata)
+        _check_given(bag_refs, sync_config, metadata)
+        topics = topic_list(topics)
+        action_topics = topic_list(action_topics, "action_topics", may_be_empty=True) or []
+        bag_refs = [replace(br, topics=topic_list(br.topics)) for br in bag_refs]
         # Each of these would otherwise be stored and fail only at export.
         missing = [br.path for br in bag_refs if not user_path(br.path).exists()]
         format_ok = export_format in EXPORT_FORMATS
@@ -403,7 +408,7 @@ class DatasetManager:
             ],
             "topics": topics,
             # Also says that 0.10 or later made this version: see _settings_used.
-            "action_topics": list(action_topics or []),
+            "action_topics": action_topics,
             "sync_config": {
                 "method": sync_config.method,
                 "tolerance_ms": sync_config.tolerance_ms,
@@ -424,7 +429,7 @@ class DatasetManager:
         self.conn.execute("""
             INSERT INTO dataset_versions (id, dataset_id, version, config_json, metadata_json, export_format)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, [vid, dataset_id, version, json.dumps(config), json.dumps(vars(metadata) if metadata else {}), export_format])
+        """, [vid, dataset_id, version, json.dumps(config, default=_plain), json.dumps(vars(metadata) if metadata else {}), export_format])
 
         self.conn.execute(
             "UPDATE datasets SET updated_at = current_timestamp WHERE id = ?",
@@ -952,15 +957,30 @@ def _check_lerobot_topics(config: dict[str, Any]) -> None:
         )
 
 
-def _check_given(bag_refs: list[BagRef], topic_lists: list, metadata: DatasetMetadata | None) -> None:
-    """Raise for no bags or an empty list of topics, and for a value of the
-    wrong type: it would fail the export, or be read as its letters."""
-    from resurrector.core.export import check_topic_list
+def _plain(value: Any) -> Any:
+    """A NumPy number or a ``timedelta`` as JSON has it."""
+    from resurrector.core.bag_frame import _parse_time
 
+    return value.item() if hasattr(value, "item") else _parse_time(value)
+
+
+def _check_given(bag_refs: list[BagRef], sync_config: SyncConfig | None, metadata: DatasetMetadata | None) -> None:
+    """Raise for no bags, and for a value of the wrong type: it would fail
+    the export, or an error in Python's words would name nothing the caller gave."""
+    if not isinstance(bag_refs, (list, tuple)) or not all(isinstance(br, BagRef) for br in bag_refs):
+        raise TypeError(f"bag_refs must be a list of BagRef(...), not {bag_refs!r}.")
     if not bag_refs:
         raise ValueError(NO_BAGS)
-    for topics in topic_lists:
-        check_topic_list(topics)
+    for br in bag_refs:
+        if not isinstance(br.path, (str, os.PathLike)):
+            raise TypeError(f"The path of a bag must be text, not {br.path!r}.")
+    for name, value, kind in (("sync_config", sync_config, SyncConfig), ("metadata", metadata, DatasetMetadata)):
+        if value is not None and not isinstance(value, kind):
+            raise TypeError(f"{name} must be a {kind.__name__}(...), not {value!r}.")
+    if sync_config is not None and sync_config.anchor is not None and not (
+            sync_config.anchor and isinstance(sync_config.anchor, str)):
+        raise ValueError(f"The anchor must be the name of a topic, not {sync_config.anchor!r}. "
+                         f"Leave it out for the topic with the most messages.")
     for name, value in (vars(metadata) if metadata else {}).items():
         if value is None:
             continue

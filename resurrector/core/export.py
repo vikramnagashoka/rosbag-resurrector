@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequenc
 import numpy as np
 import polars as pl
 
+from resurrector.core.bag_text import sec_text
 from resurrector.core.capabilities import load_extra
 from resurrector.core.invocation import command_prefix, quote_arg
 from resurrector.core.paths import user_path
@@ -74,8 +75,9 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
-from resurrector.core.topic_names import free_name, renamed, safe_names
+from resurrector.core.topic_names import free_name, renamed, safe_names, topic_list
 from resurrector.core.transforms import check_rate
+from resurrector.core.units import number
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -1308,6 +1310,7 @@ def check_export(
     ``anchor`` is the topic whose messages are the rows of a synced table."""
     check_format(format)
     require_export_dependencies(format)
+    topics = topic_list(topics, may_be_empty=True)
     if topics is None:
         topics = bag_topic_names(bag_frame)
     check_topics(bag_frame, topics)
@@ -1331,13 +1334,13 @@ def check_times(start, end, duration_sec: float) -> None:
 
     if any((_parse_time(t) or 0) < 0 for t in (start, end)):
         raise ValueError(f"start and end are seconds from the bag's first message and can't be negative. "
-                         f"This bag runs from 0 to {duration_sec:.3f} s.")
+                         f"This bag runs from 0 to {sec_text(duration_sec, 3)} s.")
 
 
 def check_fps(fps: float, name: str = "fps") -> int:
     """``fps`` as the whole number LeRobot needs, or ValueError. ``name`` is
     what the user set it with."""
-    if fps != int(fps) or fps < 1:
+    if number(name, fps, None, finite=True) != int(fps) or fps < 1:
         raise ValueError(
             f"{name} sets a LeRobot dataset's frames per second, which is a whole number of 1 or more, not {fps:g}."
         )
@@ -1538,20 +1541,10 @@ def bag_label(bag_frame) -> str | Path:
     return f"the {getattr(bag_frame, 'n_bags', 'several')} concatenated bags"
 
 
-def check_topic_list(topics: Sequence[str] | None) -> None:
-    """Raise TypeError for one name where a list of them belongs, which
-    would otherwise be read as its letters, and ValueError for a list with
-    none: only None is every topic."""
-    if isinstance(topics, str):
-        raise TypeError(f"topics must be a list of topic names, not one string: pass [{topics!r}].")
-    if isinstance(topics, (list, tuple, set, frozenset, dict)) and not topics:
-        raise ValueError("No topics selected. Name at least one, or leave topics out for all of them.")
-
-
 def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
     """Raise :class:`TopicNotFoundError` if any of ``topics`` isn't in the
     bag, or :class:`UndecodableTopicError` if one's fields can't be read."""
-    check_topic_list(topics or None)
+    topic_list(topics, may_be_empty=True)
     available = bag_topic_names(bag_frame)
     known = set(available)
     missing = [t for t in topics if t not in known]

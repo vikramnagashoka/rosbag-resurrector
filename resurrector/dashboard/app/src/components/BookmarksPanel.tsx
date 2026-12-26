@@ -10,6 +10,7 @@
 import React, { useMemo, useRef, useState } from 'react'
 import { api, Annotation, ApiError } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { secText } from '../lib/format'
 
 interface Props {
   bagId: number
@@ -188,7 +189,7 @@ export default function BookmarksPanel({
               >
                 {a.in_recording ? (
                   <div style={{ color: '#f85149', fontSize: 11, fontFamily: 'monospace' }}>
-                    t={a.t_sec.toFixed(3)}s
+                    t={secText(a.t_sec, 3)}s
                   </div>
                 ) : (
                   <div style={{ color: '#8b949e', fontSize: 11 }}>Not in this recording</div>

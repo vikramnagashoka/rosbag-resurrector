@@ -7,7 +7,7 @@
 
 import * as THREE from 'three'
 import { SceneMarker, SceneRecorded, SceneTfTree } from '../api'
-import { count } from '../lib/format'
+import { count, secText } from '../lib/format'
 
 /** Frame → where it is in the scene. The first is the frame the scene is drawn from. */
 export type Poses = Map<string, THREE.Matrix4>
@@ -115,7 +115,7 @@ export function posesThen(poses: Poses, recorded: SceneRecorded | null, frames: 
   }
 }
 
-export const seconds = (t: number) => `${t.toFixed(2)} s`
+export const seconds = (t: number) => `${secText(t)} s`
 
 /** Said of the frames that nothing connects to the one the scene starts from,
  * and of the transforms that place nothing. */

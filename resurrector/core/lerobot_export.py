@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
 import numpy as np
 import polars as pl
 
+from resurrector.core.bag_text import sec_text
 from resurrector.core.paths import user_path
 from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
     EmptyExportError,
@@ -67,7 +68,7 @@ from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
 )
 from resurrector.core.export_listing import some
 from resurrector.core.streaming import concat_chunks, quietly
-from resurrector.core.topic_names import renamed, safe_names
+from resurrector.core.topic_names import renamed, safe_names, topic_list
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame, TopicView
@@ -483,7 +484,7 @@ def _grid_bounds(bf: "BagFrame", spans: Sequence[_Span]) -> tuple[int, int]:
     t0 = bf.metadata.start_time_ns
 
     def at(ns: int) -> str:
-        return f"{(ns - t0) / 1e9:.1f} s"
+        return f"{sec_text((ns - t0) / 1e9, 1)} s"
 
     if end < start:
         raise ValueError(
@@ -938,6 +939,7 @@ def export_lerobot(
     import_lerobot_dataset()
     if not bags:
         raise ValueError("export_lerobot needs at least one bag")
+    topics, action_topics = topic_list(topics), topic_list(action_topics, "action_topics", may_be_empty=True) or []
     root = user_path(output_dir)
     chosen = with_action_topics(topics or bags[0].topic_names, action_topics, "lerobot", True)
     about = export_about("lerobot", chosen, bags)

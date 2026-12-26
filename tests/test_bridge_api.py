@@ -275,13 +275,18 @@ class TestBridgeStart:
         assert "from 1024 to 65535" in r.json()["detail"]
 
     def test_a_port_in_use(self, bridge_env):
+        bag = generate_bag(bridge_env / "b.mcap", BagConfig(duration_sec=0.1))
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             s.listen()
             port = s.getsockname()[1]
             r = TestClient(dash_api.app).post(
-                "/api/bridge/start", json={"mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": port},
+                "/api/bridge/start", json={"mode": "playback", "bag_path": str(bag), "port": port},
             )
+            # Would catch: a port to change first, and then a bag that isn't there.
+            no_bag = TestClient(dash_api.app).post(
+                "/api/bridge/start", json={"mode": "playback", "bag_path": str(bridge_env / "gone.mcap"), "port": port})
+        assert no_bag.status_code == 404, no_bag.text
         assert r.status_code == 409 and f"Port {port} is already in use" in r.json()["detail"]
 
     @pytest.mark.parametrize("speed", [0, -1, "fast", 50, 0.01])
@@ -304,6 +309,9 @@ class TestBridgeStart:
         client.post("/api/bridge/proxy/api/playback/play")
         time.sleep(1)
         assert client.get("/api/bridge/proxy/api/status").json()["state"] == "playing"
+        # Would catch: a JSON body the bridge read as text, because the proxy left out what it is.
+        r = client.post("/api/bridge/proxy/api/events", json={"timestamp_ns": 1, "text": "slip"})
+        assert r.json() == {"status": "broadcast", "subscribers": 0}, r.text
         client.post("/api/bridge/stop")
 
     def test_only_this_machine_can_connect_and_the_log_is_in_resurrectors_folder(

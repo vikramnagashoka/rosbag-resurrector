@@ -107,7 +107,7 @@ async function request<T>(
   const q = opts?.query
     ? '?' +
       Object.entries(opts.query)
-        .filter(([, v]) => v !== undefined && v !== null && v !== '')
+        .filter(([, v]) => v !== undefined && v !== null)
         .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
         .join('&')
     : ''

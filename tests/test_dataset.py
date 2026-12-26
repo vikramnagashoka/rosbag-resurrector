@@ -780,6 +780,18 @@ class TestDashboardDatasetRoutes:
             "sync_config": {"method": "nearest", "tolerance_ms": tolerance}})
         assert r.status_code == 400 and "0 or more" in r.json()["detail"], r.text
 
+    @pytest.mark.parametrize("given, named", [
+        ({"downsample_hz": "5"}, "downsample rate"), ({"topics": 5}, "topics"), ({"action_topics": "/imu/data"}, "action_topics"),
+        ({"bag_refs": 5}, "bag_refs"), ({"bag_refs": [{}]}, "path"), ({"bag_refs": [{"pth": "a.mcap"}]}, "pth"),
+        ({"sync_config": 5}, "sync_config"), ({"sync_config": {"method": "nearest", "anchor": ""}}, "anchor"),
+        ({"metadata": 5}, "metadata"),
+    ])
+    def test_a_field_of_the_wrong_kind_is_named(self, client, healthy_bag, given, named):
+        # Would catch: "'int' object is not iterable", which names nothing the page sent.
+        client.post("/api/datasets", json={"name": "ds"})
+        r = client.post("/api/datasets/ds/versions", json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}], **given})
+        assert r.status_code == 400 and named in r.json()["detail"] and "object" not in r.json()["detail"], r.text
+
     @pytest.mark.parametrize("given, status", [(None, 200), ("None", 400), ("", 400), (5, 400)])
     def test_an_export_format_is_one_that_exists(self, client, healthy_bag, given, status):
         # Would catch: "export_format": null stored as it is, failing only at
@@ -806,7 +818,8 @@ class TestDashboardDatasetRoutes:
         r = client.post("/api/datasets/ds/versions",
                         json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}], field: value})
         assert r.status_code == 400, r.text
-        assert r.json()["detail"].startswith(f"Invalid {field}:")
+        assert r.json()["detail"].startswith("There's no 'toler" if field == "sync_config" else "There's no 'licence'")
+        assert "Did you mean" in r.json()["detail"]
         assert client.get("/api/datasets/ds").json()["versions"] == []
 
     def test_unknown_sync_method_is_a_400(self, client, healthy_bag):

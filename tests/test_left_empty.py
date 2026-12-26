@@ -8,8 +8,12 @@ of topics was every topic in a dataset version, a trim and the dashboard's expor
 from __future__ import annotations
 
 import inspect
+import itertools
 import json
+from pathlib import Path
 
+import numpy as np
+import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
@@ -57,6 +61,23 @@ def test_every_command_refuses_an_empty_path(here, words, fn):
     assert sorted(here.parent.iterdir()) == before
 
 
+def test_after_two_dashes_too(here):
+    """Click takes every word after ``--`` for an argument, and the check stopped there."""
+    for words, fn in WITH_PATHS:
+        if any(not label.startswith("--") for label, _ in files_named(fn).values()):
+            result = CliRunner().invoke(app, [*words, "--", ""], env={"COLUMNS": "200", "TERM": "dumb"})
+            assert result.exit_code == 2 and "it's empty" in result.output, (words, result.output)
+
+
+@pytest.mark.parametrize("args, says", [
+    (["diff", "run.mcap", ""], "value for BAG2: it's empty"), (["diff", "", "run.mcap"], "value for BAG1: it's empty"),
+    (["info", "run.mcap", "--bogus", ""], "No such option"), (["qc", "run.mcap", "--", ""], "value for PATHS: it's empty"),
+    (["export", "run.mcap", "-fparquet", "-o", ""], "value for -o: it's empty")])
+def test_the_one_that_is_empty_is_named(here, args, says):
+    result = CliRunner().invoke(app, args, env={"COLUMNS": "200", "TERM": "dumb"})
+    assert result.exit_code == 2 and says in result.output, result.output
+
+
 def test_there_are_commands_to_try():
     assert len(WITH_PATHS) >= 25
 
@@ -75,10 +96,25 @@ def test_python_refuses_an_empty_path(here, call):
                                             ("load_definitions", "path")])
 def test_the_agent_tools_do(here, tool, argument):
     error = tools.call(tool, {argument: ""})["error"]
-    assert error["message"] == "The path is empty.", error
+    assert error["code"] == "invalid_arguments" and error["message"] == f"{argument} is empty.", error
 
 
-@pytest.mark.parametrize("path", ["", " "])
+def test_an_empty_argument_is_never_its_default(here):
+    """``run_qc`` with ``contract=""`` checked no contract, and passed."""
+    given = {"bag": str(here), "path": str(here), "a": str(here), "b": str(here), "topic": "/imu/data", "fields": ["x"],
+             "where": "x > 1", "start": 0, "end": 1, "time_sec": 0, "topics": ["/imu/data"]}
+    asked = 0
+    for name, spec in tools.REGISTRY.items():
+        params = inspect.signature(spec.fn).parameters
+        for p in params.values():
+            if "str" in str(p.annotation) and "list" not in str(p.annotation) and p.default != "":
+                error = tools.call(name, {**{k: v for k, v in given.items() if k in params}, p.name: ""})["error"]
+                assert error["code"] == "invalid_arguments" and error["message"] == f"{p.name} is empty.", (name, error)
+                asked += 1
+    assert asked >= 20
+
+
+@pytest.mark.parametrize("path", ["", " ", '""', "''", "' '"])
 def test_the_dashboard_does(here, path):
     client = TestClient(dashboard, base_url="http://localhost")
     for r in (client.post("/api/scan", params={"path": path}), client.post("/api/jobs/scan", json={"path": path}),
@@ -100,7 +136,57 @@ def test_an_empty_list_of_topics_is_not_every_topic(here, tmp_path):
             ask()
     assert not list(tmp_path.glob("t*")) and not (tmp_path / "e").exists()
     assert manager.create_version("d", "1", [BagRef(str(here))], topics=["/imu/data"], action_topics=[])
-    assert "No topics selected" in tools.call("export", {"bag": str(here), "topics": []})["error"]["message"]
+    error = tools.call("export", {"bag": str(here), "topics": []})["error"]
+    assert error["code"] == "invalid_arguments" and error["message"] == "topics is empty."
+
+
+def test_nor_for_a_dataset_or_a_bridge(here, tmp_path):
+    from resurrector.core.lerobot_export import export_lerobot
+
+    client = TestClient(dashboard, base_url="http://localhost")
+    r = client.post("/api/bridge/start", json={"mode": "playback", "bag_path": str(here), "topics": []})
+    assert r.status_code == 400 and "No topics selected" in r.text
+    pytest.importorskip("lerobot")
+    with pytest.raises(ValueError, match="No topics selected"):
+        export_lerobot([BagFrame(here)], [], tmp_path / "l")
+
+
+TOPICS = ["/imu/data", "/joint_states"]
+
+
+@pytest.mark.parametrize("kind", [list, tuple, set, lambda t: dict.fromkeys(t).keys(), np.array, lambda t: pl.Series(t, dtype=pl.String), iter],
+                         ids=["list", "tuple", "set", "keys", "numpy", "polars", "generator"])
+def test_topics_in_any_collection(here, tmp_path, kind):
+    """An array or a column failed in NumPy's or Polars' words, a generator exported nothing, and the
+    keys of an empty dict were every topic."""
+    bag, manager, number = BagFrame(here), DatasetManager(tmp_path / "d.db"), itertools.count(1)
+    manager.create("d")
+
+    def version(t):
+        made = manager.create_version("d", str(next(number)), [BagRef(str(here), topics=t)])
+        config = manager.conn.execute("SELECT config_json FROM dataset_versions WHERE id = ?", [made]).fetchone()[0]
+        return json.loads(config)["bag_refs"][0]["topics"]
+
+    asks = {
+        "export": lambda t: {p.stem for p in Path(bag.export(topics=t, output=str(tmp_path / "e"))).glob("*.parquet")},
+        "sync": lambda t: {c.split("__")[0] for c in bag.sync(t).columns} - {"timestamp_ns"},
+        "trim": lambda t: set(BagFrame(trim_to_mcap(here, tmp_path / "t.mcap", 0, 0.2, t)).topic_names),
+        "csv": lambda t: {p.stem for p in trim_to_format(here, tmp_path / "t", 0, 0.2, t, "csv").glob("*.csv")},
+        "version": version,
+    }
+    for name, ask in asks.items():
+        assert len(ask(kind(TOPICS))) == 2, name
+        if name != "sync":  # an empty table, with a warning
+            with pytest.raises(ValueError, match="No topics selected"):
+                ask(kind([]))
+
+
+@pytest.mark.parametrize("topics", ["/imu/data", 5, [5], [None]])
+def test_what_is_no_list_of_topics_is_said(here, tmp_path, topics):
+    for ask in (lambda: BagFrame(here).export(topics=topics, output=str(tmp_path / "e")), lambda: BagFrame(here).sync(topics),
+                lambda: trim_to_mcap(here, tmp_path / "t.mcap", 0, 0.2, topics)):
+        with pytest.raises(TypeError, match="topics must be a list of topic names, not"):
+            ask()
 
 
 def test_nor_is_it_in_the_dashboards_address(here):

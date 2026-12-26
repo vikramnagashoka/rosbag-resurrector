@@ -66,9 +66,9 @@ def _check(client, requests, least):
             assert r.status_code == 400 and said in r.text, (path, r.text)
 
 
-def test_every_route_of_the_dashboard_refuses_a_name_it_does_not_take(tmp_path, monkeypatch):
-    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path))
-    _check(TestClient(app, raise_server_exceptions=False), _requests(app), 45)
+def test_every_route_of_the_dashboard_refuses_a_name_it_does_not_take(indexed):
+    _check(indexed, _requests(app), 45)
+    assert indexed.get("/api/bags/1").status_code == 200  # nothing was deleted on the way
 
 
 def test_every_route_of_the_bridge_refuses_a_name_it_does_not_take(bridge):
@@ -76,9 +76,8 @@ def test_every_route_of_the_bridge_refuses_a_name_it_does_not_take(bridge):
     assert TestClient(bridge).get("/?theme=dark").status_code == 200  # a page, not the API
 
 
-def test_the_name_that_was_meant_is_said(tmp_path, monkeypatch):
-    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path))
-    client = TestClient(app)
+def test_the_name_that_was_meant_is_said(indexed):
+    client = indexed
     for path, meant in (("/api/bags/1/sync?topics=/a&tolerance=5", "tolerance_ms"),
                         ("/api/bags/1/topics/a?start=2", "start_sec")):
         assert client.get(path).json()["detail"].endswith(f"Did you mean '{meant}'?")
@@ -103,6 +102,10 @@ def test_requests_that_share_a_route_take_their_own_names(indexed, bag):
                        (f"{base}/imu/data?width=20", "width")):
         r = indexed.get(path)
         assert r.status_code == 400 and f"There's no '{name}'" in r.text, (path, r.text[:200])
+    # Said "Did you mean 'width'?", which it refused next.
+    for path in (f"{base}/imu/data?widht=20", f"{base}/camera/rgb/thumbnail?strt_sec=1"):
+        r = indexed.get(path)
+        assert r.status_code == 400 and "Did you mean" not in r.text, (path, r.text[:200])
 
 
 @pytest.mark.parametrize("command, meant", [

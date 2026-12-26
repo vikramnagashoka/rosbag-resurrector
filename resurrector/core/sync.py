@@ -118,7 +118,7 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.topic_names import safe_name, safe_names, topic_of_column
+from resurrector.core.topic_names import safe_name, safe_names, topic_list, topic_of_column
 from resurrector.core.units import ms_to_ns, number
 from resurrector.ingest.parser import peeking
 
@@ -176,9 +176,7 @@ _COLUMNS_PROBE = 20
 
 def views_of(bag, topics: Iterable[str]) -> dict[str, "TopicView"]:
     """The ``topic_views`` argument for some of a bag's (or time slice's) topics."""
-    if isinstance(topics, str):
-        raise TypeError(f"topics must be a list of topic names, not one string: pass [{topics!r}].")
-    views = {name: bag[name] for name in topics}
+    views = {name: bag[name] for name in topic_list(topics, may_be_empty=True)}
     for view in views.values():
         view._together = frozenset(views)  # so that a bag read whole is checked for damage
     return views

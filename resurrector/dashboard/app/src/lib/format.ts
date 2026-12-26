@@ -106,8 +106,17 @@ export function timeDigits(spanSec: number): number {
 // messages are closer than two labels: never less than a millisecond.
 export const hoverDigits = (spanSec: number) => Math.max(3, timeDigits(spanSec))
 
-export function fmtSec(sec: number, spanSec = 1): string {
-  return `${sec.toFixed(timeDigits(spanSec))}s`
+// Seconds with this many decimals, and a small number with as many as show two
+// of its digits: 3 ms isn't 0.00. (sec_text in the backend's core/bag_text.py.)
+export const secText = (sec: number, digits = 2) => sec.toFixed(secDigits(sec, digits))
+export function secDigits(sec: number, digits = 2): number {
+  const size = Math.abs(sec)
+  return size > 0 && size < 1 ? Math.min(Math.max(digits, 1 - Math.floor(Math.log10(size))), 9) : digits
+}
+
+// A time. In a window or a plot this long, with the decimals that tell its times apart.
+export function fmtSec(sec: number, spanSec?: number): string {
+  return `${spanSec === undefined ? secText(sec) : sec.toFixed(timeDigits(spanSec))}s`
 }
 
 // The times of a table's rows: with as many decimals as tell each from the next.

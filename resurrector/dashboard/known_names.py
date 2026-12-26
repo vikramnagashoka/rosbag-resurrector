@@ -38,7 +38,9 @@ async def only_known_names(request: HTTPConnection) -> None:
         return
     takes = request.scope["route"].dependant
     asked = [p.alias for p in takes.query_params]
-    if problem := unknown_name(_in_address(request), asked, "request's address"):
+    # A topic's rows, its frames and its thumbnail share a route, which checks the names each takes itself.
+    shared = "topic_name" in request.path_params
+    if not shared and (problem := unknown_name(_in_address(request), asked, "request's address")):
         raise HTTPException(400, problem.replace(
             "It takes nothing.", "Send its fields in a JSON body.") if takes.body_params else problem)
     has_body = request.headers.get("content-length", "0") != "0" or "transfer-encoding" in request.headers

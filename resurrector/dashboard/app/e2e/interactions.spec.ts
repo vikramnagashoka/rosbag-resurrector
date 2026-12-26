@@ -1506,6 +1506,24 @@ for (const [name, open] of [['notebook', openNotebookExportDialog], ['classic', 
   })
 }
 
+for (const [name, open] of [['notebook', openNotebookExportDialog], ['classic', openClassicExportDialog]] as const) {
+  test(`${name} export dialog: an emptied folder is asked for, not replaced`, async ({ page }) => {
+    // Would catch: an export into ./export after its folder was cleared, because
+    // the request left the empty value out and the backend used its default.
+    const modal = await open(page)
+    const folder = modal.getByLabel('Output directory')
+    const run = modal.getByRole('button', { name: /^Export/ }).last()
+    await expect(folder).not.toHaveValue('')
+    await folder.fill('  ')
+    await expect(modal.getByText('Enter an output folder.')).toBeVisible()
+    await expect(folder).toHaveAttribute('aria-invalid', 'true')
+    await expect(run).toBeDisabled()
+    await folder.fill('./out')
+    await expect(modal.getByText('Enter an output folder.')).toHaveCount(0)
+    await expect(folder).not.toHaveAttribute('aria-invalid', 'true')
+  })
+}
+
 test.describe('Export dialog success message', () => {
   test('notebook dialog shows the path a real export wrote', async ({ page, request }) => {
     // Would catch: api.exportBag typed as { output } while export_bag

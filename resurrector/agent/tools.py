@@ -63,6 +63,7 @@ from typing import Any, Callable
 from resurrector.agent import budget
 from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
+from resurrector.core.bag_text import sec_text
 from resurrector.core.exceptions import (
     DAMAGED_PARTS_NAMED,
     ConversionError,
@@ -82,7 +83,7 @@ from resurrector.core.exceptions import (
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
 from resurrector.core.paths import (
-    ALLOWED_ROOTS_ENV, DB_PATH_ENV, HOME_ENV, allowed_roots_with, cannot_be_listed, default_index_path, lands_on_filesystem_root, resolve_allowed_roots,
+    ALLOWED_ROOTS_ENV, DB_PATH_ENV, HOME_ENV, allowed_roots_with, cannot_be_listed, default_index_path, folder_of, lands_on_filesystem_root, resolve_allowed_roots,
     resurrector_home,
     user_path, validate_definitions_path, validate_path,
     working_folder,
@@ -715,8 +716,13 @@ _warned: contextvars.ContextVar[_CoreWarnings] = contextvars.ContextVar("resurre
 
 def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
     """``args`` without the nulls that stand for an argument's default, which many hosts send for each one
-    they leave out."""
+    they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed."""
     params = inspect.signature(spec.fn).parameters
+    for name, value in args.items():
+        if value == "" and name in params and params[name].default != "":
+            needed = params[name].default is inspect.Parameter.empty
+            raise ToolError("invalid_arguments", f"{name} is empty.",
+                            hint="Give it a value." if needed else "Give it a value, or leave it out.")
     return {k: v for k, v in args.items()
             if v is not None or k not in params or params[k].default is inspect.Parameter.empty}
 
@@ -937,17 +943,17 @@ def _window(bf: BagFrame, start: float | None, end: float | None) -> tuple[float
     e = dur if end is None else float(end)
     if not (math.isfinite(s) and math.isfinite(e)):
         raise ToolError("invalid_arguments", "start and end must be finite numbers of seconds.",
-                        hint=f"This bag runs from 0 to {dur:.3f} s.")
+                        hint=f"This bag runs from 0 to {sec_text(dur, 3)} s.")
     if s < 0 or e < 0:
         raise ToolError("invalid_arguments",
                         "start and end are seconds from the bag's first message and can't be negative.",
-                        hint=f"This bag runs from 0 to {dur:.3f} s.")
+                        hint=f"This bag runs from 0 to {sec_text(dur, 3)} s.")
     if s > dur:
-        raise ToolError("invalid_arguments", f"start ({s} s) is after the bag ends ({dur:.3f} s).",
+        raise ToolError("invalid_arguments", f"start ({s} s) is after the bag ends ({sec_text(dur, 3)} s).",
                         hint="Times are seconds from the bag's first message, not wall-clock time.")
     if e < s:
         raise ToolError("invalid_arguments", f"end ({e}) is before start ({s}).",
-                        hint=f"Swap them, or leave end out for the rest of the bag (it ends at {dur:.3f} s).")
+                        hint=f"Swap them, or leave end out for the rest of the bag (it ends at {sec_text(dur, 3)} s).")
     e = min(e, dur)
     s_ns, stop_ns = window_ns(meta, s, e)
     if stop_ns <= s_ns:
@@ -1093,7 +1099,7 @@ def _raise_timeout_hint(need: int) -> str:
 def _allow_hint(path: str | None = None) -> str:
     """How to allow the folder ``path`` is in, or without one, any folder."""
     ctx = _current.get(None)
-    if path is not None and (problem := cannot_be_listed(path)):
+    if path is not None and (problem := cannot_be_listed(folder_of(path))):
         return problem
     if ctx is not None and ctx.surface == "cli" and path is not None:
         # `agent install --allow` changes host configs, not this command's roots.
@@ -2651,7 +2657,7 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
     s, e, _, _ = _window(bf, start, end)
     if e <= s and bf.metadata.duration_sec > 0:  # clamped to the bag's end: a 0 s window has no rates
         raise ToolError("invalid_arguments", f"The window {start}-{end} s holds no time inside the bag.",
-                        hint=f"This bag runs from 0 to {bf.metadata.duration_sec:.3f} s.")
+                        hint=f"This bag runs from 0 to {sec_text(bf.metadata.duration_sec, 3)} s.")
     s, e, win_dur, active, total = window_activity(bf, s, e)
     for t in active:
         for key in ("rate_in_window_hz", "overall_rate_hz"):
@@ -2727,7 +2733,7 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
                         hint="bag_summary shows each topic's type; image topics are sensor_msgs/Image or CompressedImage.")
     length = bf.metadata.duration_sec
     if not 0 <= time_sec <= length:
-        raise ToolError("invalid_arguments", f"time_sec ({time_sec} s) isn't in the bag, which runs from 0 to {length:.3f} s.",
+        raise ToolError("invalid_arguments", f"time_sec ({time_sec} s) isn't in the bag, which runs from 0 to {sec_text(length, 3)} s.",
                         hint="It is in seconds from the bag's first message, not wall-clock time.")
     t_ns = bf.metadata.start_time_ns + sec_to_ns(time_sec)
     try:
@@ -2992,6 +2998,8 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     from resurrector.core.output_folder import read_listing
 
     ctx = _ctx()
+    if topics == []:
+        raise ToolError("invalid_arguments", "topics is empty.", hint="Name the topics, or leave it out for all of them.")
     bf = _open_bag(bag)
     try:
         format = resolve_preset(preset, format=format)["format"]

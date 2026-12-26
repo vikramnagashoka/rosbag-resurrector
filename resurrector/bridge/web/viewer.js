@@ -497,7 +497,8 @@ class ResurrectorViewer {
     }
 
     showPosition(sec) {
-        $('time-display').textContent = `${sec.toFixed(1)} s / ${this.duration.toFixed(1)} s`;
+        const digits = this.duration > 0 && this.duration < 1 ? 1 - Math.floor(Math.log10(this.duration)) : 1;
+        $('time-display').textContent = `${sec.toFixed(digits)} s / ${this.duration.toFixed(digits)} s`;
     }
 
     showSpeed(speed) {

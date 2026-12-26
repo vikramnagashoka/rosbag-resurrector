@@ -148,8 +148,8 @@ def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np
 
     8-bit frames keep their values (alpha is dropped), and 16-bit colour the
     upper 8 of its 16 bits, or of 12 when no value needs more. Anything else
-    is scaled from ``limits`` (default: this frame's own range) to 1-255, with
-    0 for pixels that have no reading; pass the same ``limits`` for every
+    is scaled from ``limits`` (default: this frame's own range) to 1-255 (128
+    where they are one value), with 0 for pixels that have no reading; pass the same ``limits`` for every
     frame of a recording, or the same scene is brighter in one than in the next.
     """
     arr = _shown(arr)
@@ -169,7 +169,10 @@ def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np
     v = arr.astype(np.float64)
     ok = np.isfinite(v) & (v != 0)
     out = np.zeros(arr.shape, np.uint8)
-    out[ok] = np.clip(1 + (v[ok] - lo) / ((hi - lo) or 1.0) * 254, 1, 255).astype(np.uint8)
+    if hi > lo:
+        out[ok] = np.clip(1 + (v[ok] - lo) / (hi - lo) * 254, 1, 255).astype(np.uint8)
+    else:
+        out[ok] = 128
     return out
 
 
