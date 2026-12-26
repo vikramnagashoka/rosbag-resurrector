@@ -142,17 +142,24 @@ def test_a_bag_cut_or_replaced_since_the_scan_is_marked(db, bag, tmp_path):
     assert "2 bags." in _run("list", "--db", db).stdout and "changed" not in _run("list", "--db", db).stdout
     whole = bag.read_bytes()
     bag.write_bytes(whole[:len(whole) // 2])
-    for _ in range(2):
-        out = _run("list", "--db", db).stdout
-        assert [("run.mcap" in r, "changed" in r) for r in out.splitlines() if ".mcap  │" in r or ".mcap │" in r] \
-            == [(True, True), (False, False)], out
-        assert "1 changed since the scan. To score again: " in out
-        assert f"resurrector scan {bag.resolve()} --db {db}\n" in out
-        assert _run("scan", tmp_path, "--db", db).exit_code == 0  # the cut bag fails, the other is indexed
-    entries = json.loads(_run("list", "--db", db, "--json", "-").stdout)["bags"]
-    assert {os.path.basename(b["path"]): b["changed"] for b in entries} == {"run.mcap": True, "same.mcap": False}
 
-    # Same size, another time: a recording written over it.
+    def rows(out: str, word: str) -> list[tuple[bool, bool]]:
+        return [("run.mcap" in r, word in r) for r in out.splitlines() if ".mcap  │" in r or ".mcap │" in r]
+
+    out = _run("list", "--db", db).stdout
+    assert rows(out, "changed") == [(True, True), (False, False)], out
+    assert "1 changed since the scan. To score again: " in out
+    assert f"resurrector scan {bag.resolve()} --db {db}\n" in out
+    for _ in range(2):
+        assert _run("scan", tmp_path, "--db", db).exit_code == 0  # the cut bag fails, the other is indexed
+        out = _run("list", "--db", db).stdout
+        assert rows(out, "damaged") == [(True, True), (False, False)] and "100/100" not in out.split("run.mcap")[1][:60], out
+        assert "Damaged: run.mcap: it was cut off or damaged" in out and "changed since" not in out
+    entries = json.loads(_run("list", "--db", db, "--json", "-").stdout)["bags"]
+    assert {os.path.basename(b["path"]): (b["changed"], b["health_score"]) for b in entries} \
+        == {"run.mcap": (False, None), "same.mcap": (False, 100)}
+
+    # The recording is whole again.
     bag.write_bytes(whole)
     assert "changed" in _run("list", "--db", db).stdout
     assert _run("scan", tmp_path, "--db", db).exit_code == 0
