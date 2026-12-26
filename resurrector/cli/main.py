@@ -210,6 +210,14 @@ def _command(*args: str | Path, db: Path | None = None) -> str:
     return command_line(*words[:at], *(["--db", os.path.abspath(user_path(db))] if db else []), *words[at:])
 
 
+def _holding(bags: Iterable[str | Path]) -> Path | str:
+    """What to name in a command about ``bags``: the one bag, or the folder that holds them all."""
+    paths = {Path(b) for b in bags}
+    if len(paths) > 1:
+        paths = {p.parent for p in paths}
+    return paths.pop() if len(paths) == 1 else "FOLDER"
+
+
 # How long a command waits for an index another program has open: on its way
 # in, and with a bag already read (minutes, for a big one) and only its row to write.
 _INDEX_WAIT_SEC = 2.0
@@ -999,14 +1007,15 @@ def list_bags(
         console.print(f"{total} of {indexed} bags match.", highlight=False)
     else:
         console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
-    _print_first(LIST_DAMAGED, [b for b in bags if b.get("damage") and not b["changed"]], lambda b: (
+    damaged = [b for b in bags if b.get("damage") and not b["changed"]]
+    _print_first(LIST_DAMAGED, damaged, lambda b: (
         f"[yellow]Damaged: {rich_escape(Path(b['path']).name)}: {rich_escape(b['damage'])}[/yellow]"),
-        "resurrector health names the damaged part")
+        f"{_command('health', _holding(b['path'] for b in damaged))} names the damaged parts")
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
                       f"index: {rich_escape(_command('prune', db=db))}[/yellow]", highlight=False, soft_wrap=True)
     if changed := [b["path"] for b in bags if b["changed"]]:
-        scan = _command("scan", Path(changed[0]) if len(changed) == 1 else "FOLDER", db=db)
+        scan = _command("scan", _holding(changed), db=db)
         console.print(f"[yellow]{len(changed)} changed since the scan. To score again: "
                       f"{rich_escape(scan)}[/yellow]", highlight=False, soft_wrap=True)
 
@@ -1279,7 +1288,7 @@ def export(
                 f"{rich_escape(missing_lerobot_error().install_command)}\n"
                 f"  multimodal and rlds: {rich_escape(extra_install_command('all-exports'))}\n"
                 f"rlds needs tensorflow, which the extra installs on {TENSORFLOW_WHERE}; "
-                "`resurrector doctor` checks this machine.[/dim]",
+                f"{rich_escape(_command('doctor'))} checks this machine.[/dim]",
                 soft_wrap=True,
             )
         raise typer.Exit()
@@ -1549,7 +1558,7 @@ def publish(
                 where = " ".join(filter(None, (issue.bag and Path(issue.bag).name, issue.topic)))
                 return f"[dim]{rich_escape(': '.join(filter(None, (issue.severity, where, issue.message))))}[/dim]"
 
-            _print_first(5, issues, said, "resurrector qc lists them all", indent="  ")
+            _print_first(5, issues, said, f"{_command('qc', _holding(bag_paths))} lists them all", indent="  ")
         else:
             console.print(f"[dim]No quality grade: {rich_escape(not_graded)}[/dim]", soft_wrap=True)
 
@@ -2129,12 +2138,14 @@ def contract_check(
 
     if not contract_path.exists():
         raise _stop(f"Contract not found: {contract_path}. Pass its path with --contract, or write one from "
-                    f"good bags with resurrector contract init.", 2)
+                    f"good bags: {_command('contract', 'init', 'GOOD.mcap', '-o', contract_path)}", 2)
 
     try:
         contract = load_contract(contract_path)
     except ContractError as e:
         raise _stop(str(e), 2)
+    except OSError as e:  # a folder: exit 1 would read as a bag that broke the contract
+        raise _stop(f"Can't read {e.filename}: {_os_reason(e)}", 2)
     result = check_contract(bag, contract)
     unread = any(v.code == "bag_unreadable" for v in result.violations)
 
@@ -2144,8 +2155,6 @@ def contract_check(
         if failed:
             _say_failed([f"{bag.name}: {v.code}: {v.message}" for v in result.violations])
     elif unread:
-    except OSError as e:  # a folder: exit 1 would read as a bag that broke the contract
-        raise _stop(f"Can't read {e.filename}: {_os_reason(e)}", 2)
         _open_bag(bag)  # says why, and exits 1
         raise _stop(result.violations[0].message)  # it opens, and a part of it doesn't read
     elif result.passed:

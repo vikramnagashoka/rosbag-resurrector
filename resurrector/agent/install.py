@@ -1699,9 +1699,10 @@ def plan_install(o: InstallOptions) -> Plan:
                           "this folder and approve `resurrector` (`claude mcp list` shows \"Pending approval\" until "
                           "then).")
     if "claude" in o.hosts and _claude_plugin_enabled():
+        undo = invocation.command_line("agent", "uninstall", "--for", "claude", *(["--user"] if o.user else []))
         plan.notes.append("Claude Code also has the Resurrector plugin enabled, which brings its own server and "
                           "skills; with both, Claude Code shows two resurrector servers. Keep one: "
-                          "`resurrector agent uninstall --for claude`, or disable the plugin.")
+                          f"`{undo}`, or disable the plugin.")
     if o.tool_timeout and {"cursor", "vscode"} & set(o.hosts):
         names = [HOST_NAMES[h] for h in ("cursor", "vscode") if h in o.hosts]
         plan.notes.append(f"{' and '.join(names)} document{'s' if len(names) == 1 else ''} no MCP tool timeout "

@@ -41,6 +41,8 @@ STRING_CAP = 200
 _EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason",
                        "notes",  # our text, cut to 500 where it is made
                        "payload_note",  # export: our text plus the bag path
+                       "root", "a", "b", "bag_a", "bag_b", "contract",  # paths: find_bags, compare_bags, run_qc
+                       "reasons",  # run_qc: our text; what it quotes from a bag is cut where it is made
                        "error"}  # find_bags: what to do about a bag that doesn't open
 
 

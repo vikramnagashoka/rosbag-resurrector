@@ -690,6 +690,34 @@ def test_the_shell_fallback_runs_in_a_sandbox_that_denies_every_write(tmp_path):
 # ---------------------------------------------------------------- AGT-14, 15, 22: run_qc
 
 
+def _cut(obj, key=""):
+    """The strings in a result that end in "...", by their keys."""
+    if isinstance(obj, str) and obj.endswith("..."):
+        yield key
+    for k, v in obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ():
+        yield from _cut(v, f"{key}.{k}" if isinstance(obj, dict) else key)
+
+
+def test_a_path_is_never_cut(tmp_path):
+    """Would catch: compare_bags, find_bags and run_qc giving back a path cut at 200
+    characters, which no next call can use, and run_qc's "so nothing was checked" cut off."""
+    folder = tmp_path / ("a long folder name for the runs of the second day " * 4).strip() / "fleet"
+    (folder / "none").mkdir(parents=True)
+    a, b = (str(generate_bag(folder / n, BagConfig(duration_sec=1))) for n in ("a.mcap", "b.mcap"))
+    (folder / "c.json").write_text('{"topics": {"/imu/data": {}}}')
+    one, imu = {"bag": a}, {"bag": a, "topic": "/imu/data"}
+    calls = [("find_bags", {"path": folder}), ("bag_summary", one), ("health_check", one), ("topic_stats", imu),
+             ("read_series", {**imu, "fields": ["linear_acceleration.x"]}),
+             ("find_events", {**imu, "where": "linear_acceleration.x > 0"}),
+             ("explain_window", {**one, "start": 0, "end": 1}), ("export", {**one, "topics": ["/imu/data"]}),
+             ("sync_topics", {**one, "topics": ["/imu/data", "/joint_states"]}),
+             ("get_frame", {**one, "topic": "/camera/rgb", "time_sec": 0.5}), ("compare_bags", {"a": a, "b": b}),
+             ("run_qc", {"path": folder, "contract": folder / "c.json"}), ("run_qc", {"path": folder / "none"})]
+    assert {name for name, _ in calls} == set(tools.REGISTRY) - {"load_definitions"}
+    ctx = tools.make_context(folder / "out")
+    assert {name: cut for name, args in calls if (cut := list(_cut(ok(name, args, ctx))))} == {}
+
+
 class TestRunQC:
     def fleet(self, tmp_path, gappy=(2,), n=4) -> Path:
         folder = tmp_path / "fleet"
@@ -724,7 +752,7 @@ class TestRunQC:
     def test_an_empty_folder_is_no_pass(self, tmp_path, ctx):
         (tmp_path / "none").mkdir()
         r = ok("run_qc", {"path": tmp_path / "none"}, ctx)
-        assert r["passed"] is False and "nothing was checked" in r["reasons"][0]
+        assert r["passed"] is False and r["reasons"] == [f"Nothing was checked: there is no bag under {tmp_path / 'none'}."]
 
     def test_reports_each_bag_and_stops_when_cancelled(self, tmp_path, ctx):
         """One progress message, then nothing; a cancel after 0.5 s ran 9 s to the end and logged ok."""

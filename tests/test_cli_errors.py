@@ -1006,7 +1006,7 @@ def test_advice_names_the_command_that_has_the_option(tmp_path, monkeypatch, tro
         command = " ".join(args[:2]) if args[0] in ("dataset", "contract") else args[0]
         text = _run(*args).output
         there = set(_options(command)).union(*(
-            _options(name) for groups in re.findall(rf"(?: of|`resurrector) {NAMED}(?: and {NAMED})?", text) for name in groups if name))
+            _options(name) for groups in re.findall(rf"(?: of|:|resurrector) {NAMED}(?: and {NAMED})?", text) for name in groups if name))
         named = set(re.findall(r"(?<![\w-])--[a-z][a-z-]+", text))
         assert named <= there, (args, named - there, text)
         advised += bool(named)

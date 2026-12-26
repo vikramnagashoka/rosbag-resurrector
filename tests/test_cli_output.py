@@ -26,6 +26,7 @@ from typer.testing import CliRunner
 from resurrector.cli import console as cli_console
 from resurrector.cli.app import App
 from resurrector.cli.main import app
+from resurrector.core.invocation import command_line
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from resurrector.ingest.indexer import BagIndex
 
@@ -601,7 +602,15 @@ def test_a_cut_list_says_how_many_more(tmp_path, monkeypatch):
         bag.write_bytes(bag.read_bytes()[:2000])
     _run("scan", tmp_path / "bad", "--db", tmp_path / "i.db")
     listed = _run("list", "--db", tmp_path / "i.db").stdout
-    assert listed.count("Damaged: ") == 5 and "and 2 more" in listed, listed
+    whole = command_line("health", str(tmp_path / "bad"))  # to paste: this install, on the folder that holds them
+    assert listed.count("Damaged: ") == 5 and f"and 2 more: {whole} names the damaged parts" in listed, listed
+
+    bags = [_bag(tmp_path / "gaps" / f"g{i}.mcap", topics=("/x",), n=300, gap=range(100, 200)) for i in range(7)]
+    _run("dataset", "create", "d", "--db", tmp_path / "i.db")
+    _run("dataset", "add-version", "d", "1", *(w for b in bags for w in ("-b", b)), "--db", tmp_path / "i.db")
+    assert _run("dataset", "export", "d", "1", "-o", tmp_path / "ds", "--db", tmp_path / "i.db").exit_code == 0
+    said = _run("publish", tmp_path / "ds" / "d" / "1", "--repo-id", "a/b", "--qc", "--dry-run").output
+    assert f"and 8 more: {command_line('qc', str(tmp_path / 'gaps'))} lists them all" in said, said
 
     monkeypatch.setattr(health_check, "_recommendations", lambda *a: [f"Do {n}." for n in range(12)])
     bag = _bag(tmp_path / "gap.mcap", topics=("/x",), n=300, gap=range(100, 200))

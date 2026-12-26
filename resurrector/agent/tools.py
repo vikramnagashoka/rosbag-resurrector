@@ -2951,9 +2951,10 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     decoded stop the export unless ``skip_undecodable`` is true. Returns the
     folder, the files written with their sizes and the ``topic`` each holds
     (none when it holds several), and what they leave out:
-    ``skipped_topics`` have no messages, ``fields_left_out`` are the pixels,
-    points, covariances and long arrays no table holds, and
-    ``decode_failures`` count messages that couldn't be read.
+    ``skipped_topics`` had nothing to write, with the reason,
+    ``fields_left_out`` are the pixels, points, covariances and long arrays
+    no table holds, and ``decode_failures`` count messages that couldn't be
+    read.
     """
     from resurrector.core.export import (
         EXPORT_FORMATS,
@@ -3074,10 +3075,10 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
     if contract:
         rules_file = _resolve(contract)
         init = f"{command_line('contract', 'init')} <good bag> -o {quote_arg(str(rules_file))}"
-        if not rules_file.is_file():
         if rules_file.is_dir():
             raise ToolError("invalid_arguments", f"{rules_file} is a folder, not a contract.",
                             hint="Name the contract file in it.")
+        if not rules_file.is_file():
             raise ToolError("not_found", f"No contract at {rules_file}.",
                             hint=f"`{init}` writes one from a bag that is known to be good.")
         try:
@@ -3157,7 +3158,7 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
         reasons.append(f"{len(outside)} of {len(files) + len(outside)} bags weren't checked, because they are links that "
                        f"lead out of the folders this server may read: {_some([f.name for f in outside])}. {refused['hint']}")
     elif not files:
-        reasons.append(f"There is no bag under {p}, so nothing was checked.")
+        reasons.append(f"Nothing was checked: there is no bag under {p}.")
     if with_errors:
         first = next(i for i in with_errors[0]["issues"] if i["severity"] == "error")
         reasons.append(f"{len(with_errors)} of {len(rows)} bags have errors: {some(with_errors)}. "

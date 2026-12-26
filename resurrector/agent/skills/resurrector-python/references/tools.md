@@ -292,9 +292,10 @@ Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
 decoded stop the export unless ``skip_undecodable`` is true. Returns the
 folder, the files written with their sizes and the ``topic`` each holds
 (none when it holds several), and what they leave out:
-``skipped_topics`` have no messages, ``fields_left_out`` are the pixels,
-points, covariances and long arrays no table holds, and
-``decode_failures`` count messages that couldn't be read.
+``skipped_topics`` had nothing to write, with the reason,
+``fields_left_out`` are the pixels, points, covariances and long arrays
+no table holds, and ``decode_failures`` count messages that couldn't be
+read.
 
 | Argument | Type | Default |
 |---|---|---|

@@ -1434,7 +1434,7 @@ def _recommendations(
                   or any(e and e[0][0] < real_span[0] for e in times))
         options = [f"--start {start:.3f}"] * before + [f"--end {end + 0.001:.3f}"] * after
         recs.append(f"{named(wrong)}: log times that can't be right. The recorder's clock was wrong or not set yet "
-                    "(with use_sim_time, before the first /clock). Leave those messages out: `resurrector export` with "
+                    "(with use_sim_time, before the first /clock). Leave those messages out: export with "
                     f"{' '.join(options)}, or read a time_slice in Python.")
     if stopped := [t for t in topics if states[t].stopped]:
         recs.append(f"{named(stopped)}: one log time for every message. The clock stood still during the recording "
