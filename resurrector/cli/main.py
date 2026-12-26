@@ -20,7 +20,7 @@ from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.cli.writing import check_writable, exporting, file_to_replace, file_to_write, writing
 from resurrector.core.export import TENSORFLOW_WHERE
 from resurrector.core.export_listing import some
-from resurrector.core.small_file import same_file, write_whole
+from resurrector.core.small_file import is_open_already, same_file, write_whole
 
 app = App(
     name="resurrector",
@@ -366,7 +366,7 @@ def scan(
     verbose: Annotated[bool, typer.Option("--verbose", "-v",
         help="Enable verbose logging. e.g. -v",
     )] = False,
-    log_file: Annotated[Optional[Path], typer.Option("--log-file", callback=file_to_write,
+    log_file: Annotated[Optional[Path], typer.Option("--log-file", callback=file_to_write, readable=False,
         help="Also write a log to a file: every bag that couldn't be read or "
              "indexed, and the final count. -v adds more. e.g. --log-file ./scan.log",
     )] = None,
@@ -612,7 +612,7 @@ def health(
         help="rich (default): tables for reading. json: the same report for "
              "a program. e.g. -f json",
     )] = "rich",
-    output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write,
+    output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write, readable=False,
         help="Write the report as JSON to this .json file instead of "
              "printing it. Another file name needs --format json. "
              "e.g. -o report.json",
@@ -1937,7 +1937,7 @@ def report(
     end: Annotated[Optional[float], typer.Option("--end", "-e",
         help="Window end, seconds; a message at exactly this time isn't in it. "
              "Defaults to bag end, last message included. e.g. --end 18.0")] = None,
-    output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write,
+    output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write, readable=False,
         help="Write the report here. Extension picks the format (.html / .md). "
              "e.g. -o incident.html")] = None,
     fmt: Annotated[Optional[str], typer.Option("--format",
@@ -2037,7 +2037,7 @@ def contract_init(
         help="One or more known-good bags (or directories). The contract is "
              "inferred from these. e.g. resurrector contract init good_*.mcap",
     )],
-    output: Annotated[Path, typer.Option("--output", "-o", callback=file_to_write,
+    output: Annotated[Path, typer.Option("--output", "-o", callback=file_to_write, readable=False,
         help="Where to write the contract: a .yaml or .json file. "
              "e.g. -o contract.yaml")] = Path("contract.yaml"),
     overwrite: Annotated[bool, typer.Option("--overwrite",
@@ -2070,7 +2070,7 @@ def contract_init(
     if not tolerance < 1:  # NaN too
         raise typer.BadParameter(f"{tolerance} isn't below 1. 0.2 allows 20% above and below the rates found.",
                                  param_hint="--rate-tolerance")
-    if output.exists() and not overwrite:
+    if output.is_file() and not is_open_already(output) and not overwrite:
         raise _stop(f"{output} already exists. Pass --overwrite to replace it, or write another file with -o.")
     resolved: list[Path] = []
     unread = 0
@@ -2991,7 +2991,8 @@ def export_frames_cmd(
       - Default: writes individual PNG/JPEG files into --output directory.
         Files are numbered (frame_000000.png); timestamps.csv beside them
         gives each one's timestamp. PNG keeps 16-bit gray and depth as
-        recorded (float depth in metres becomes 16-bit millimetres).
+        recorded (float depth in metres becomes 16-bit millimetres). Depth
+        in a JPEG and 16-bit colour become 8 bits, on one scale for all frames.
       - --video: encodes the same frame stream as a single MP4 at --output.
         Useful for quick visual review of a long camera recording.
 
@@ -2999,9 +3000,9 @@ def export_frames_cmd(
       Dump every frame of /camera/rgb to ./frames as PNGs:
           resurrector export-frames bag.mcap -t /camera/rgb -o ./frames
 
-      Make a 10 Hz preview video, capped at 5 minutes worth of frames:
+      Make a 10 Hz preview video of a 30 Hz camera, the first 5 minutes:
           resurrector export-frames bag.mcap -t /camera/rgb \\
-              --video -o preview.mp4 --fps 10 --max-frames 3000
+              --video -o preview.mp4 --every-n 3 --max-frames 3000
 
       Thin a 30 Hz topic to 6 Hz JPEGs:
           resurrector export-frames bag.mcap -t /camera/rgb \\
@@ -3541,7 +3542,7 @@ def bridge_playback(
              "startup. e.g. --no-browser",
     )] = False,
     max_rate: Annotated[Optional[float], typer.Option("--max-rate", help=_MAX_RATE_HELP)] = None,
-    record: Annotated[Optional[Path], typer.Option("--record",
+    record: Annotated[Optional[Path], typer.Option("--record", readable=False,
         help="Also write every message played to an MCAP file at this path, "
              "once even with --loop, with each topic's QoS, so `ros2 bag play` "
              "treats it like the original. --topic applies, --max-rate "
@@ -3644,7 +3645,7 @@ def bridge_live(
              "/parameter_events. e.g. -t /imu/data -t /joint_states",
     )] = None,
     max_rate: Annotated[Optional[float], typer.Option("--max-rate", help=_MAX_RATE_HELP)] = None,
-    record: Annotated[Optional[Path], typer.Option("--record",
+    record: Annotated[Optional[Path], typer.Option("--record", readable=False,
         help="Also write every relayed message to an MCAP file at this path, "
              "with each publisher's QoS. --max-rate doesn't apply. "
              "e.g. --record session.mcap",

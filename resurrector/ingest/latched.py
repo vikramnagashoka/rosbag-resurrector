@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Hashable
 
+from resurrector.core.scene import frame_names
+
 # rosbag2 writes the publishers' QoS as YAML: durability 1 up to Humble, by name since.
 _TRANSIENT_LOCAL = re.compile(r"durability:\s*(?:1|transient_local)\b")
 
@@ -50,7 +52,7 @@ class LatchedMessages:
         """``message`` came on ``topic``. ``decoded`` gives its fields, asked for on ``/tf_static`` only."""
         keys: list[Hashable] = []
         if topic.endswith("/tf_static"):
-            keys = [(topic, tf["child_frame"]) for tf in decoded().get("transforms", ()) if "child_frame" in tf]
+            keys = [(topic, frame_names(tf)[1]) for tf in decoded().get("transforms", ())]
         self._added += 1
         self._latest.update(dict.fromkeys(keys or [publisher], (self._added, message)))
 

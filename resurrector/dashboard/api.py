@@ -2011,7 +2011,7 @@ def get_timeline(bag_id: int) -> dict[str, Any]:
     for topic in meta.topics:
         timeline_data["topics"].append({
             "name": topic.name,
-            "type": topic.message_type,
+            "type": topic.types,
             "count": topic.message_count,
             "frequency_hz": topic.frequency_hz,
         })
@@ -3575,6 +3575,9 @@ def _build_tf_tree(bag_path: str, time_ns: int | None = None):
         ):
             # From the decoded message: the raw bytes follow the bag's own definition.
             for t in msg.data.get("transforms", ()):
+                if "translation" not in t:
+                    raise HTTPException(422, f"The transforms on {topic!r} can't be placed: the bag's own definition of "
+                                             "them lacks a field that a ROS 2 transform has")
                 tree.add(Transform(
                     t["parent_frame"], t["child_frame"], t["timestamp_ns"],
                     tuple(t["translation"]), tuple(t["rotation"]), is_static,
@@ -3817,6 +3820,9 @@ def get_scene_markers(
     markers = [msg.data["marker"]] if "marker" in msg.data else msg.data.get("markers")
     if markers is None:
         raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a marker")
+    if not all("type_name" in m for m in markers):
+        raise HTTPException(422, f"The markers on {topic!r} can't be drawn: the bag's own definition of them lacks a "
+                                 "field that a ROS 2 marker has")
     every = -(-sum(len(m["points"]) for m in markers) // max_points)
     return {
         "topic": topic,

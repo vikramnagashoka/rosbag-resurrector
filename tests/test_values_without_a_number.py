@@ -50,6 +50,10 @@ def in_find_events(tmp_path, expression, values):
     ('pl.col("data") != 1.5', [False, False, True, True]),
     ('pl.col("data").gt(0.9)', [True, False, False, True]),
     ('pl.col("data").is_between(0.9, 1e9)', [True, False, False, False]),
+    ('pl.col("data").is_between(lower_bound=0.9, upper_bound=1e300)', [True, False, False, False]),
+    ('pl.col("data").gt(other=0.9)', [True, False, False, True]),
+    ('pl.lit(1.0).lt(other=pl.col("data"))', [True, False, False, True]),
+    ('pl.lit(1.0).is_between(0, upper_bound=pl.col("data"))', [True, False, False, True]),
     ('(pl.col("data") - pl.col("data")) >= 0', [True, False, True, False]),  # infinity minus itself is NaN
     ('pl.col("data").is_nan()', [False, True, False, False]),
     ('pl.col("data").is_nan() | (pl.col("data") > 0.9)', [True, True, False, True]),

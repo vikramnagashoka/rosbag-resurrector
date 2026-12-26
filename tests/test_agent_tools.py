@@ -288,6 +288,11 @@ class TestFramesSyncExport:
                                          "window_sec": 0.1}, ctx), "not_found")
         assert "window_sec" in e["hint"]
 
+    def test_a_time_that_is_not_in_the_bag(self, ctx, fault_bag):
+        for sec in (99.0, -1.0, float("nan")):  # it said "start", which get_frame doesn't take
+            e = err(tools.call("get_frame", {"bag": str(fault_bag), "topic": "/camera/rgb", "time_sec": sec}, ctx), "invalid_arguments")
+            assert e["message"].startswith(f"time_sec ({sec} s) isn't in the bag"), e
+
     def test_non_image_topic_is_refused(self, ctx, demo_bag):
         err(tools.call("get_frame", {"bag": str(demo_bag), "topic": "/imu/data", "time_sec": 1.0}, ctx),
             "invalid_arguments")

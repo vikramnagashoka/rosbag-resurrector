@@ -434,7 +434,8 @@ def nan_matches_nothing(tree):
 
     Polars orders NaN above every number, so ``x > 0.9`` would hold for it.
     ``_no_nan`` makes it null, which matches nothing, whichever arithmetic it
-    came from. ``x.is_nan()`` is not a comparison and still finds it.
+    came from. ``x.is_nan()`` is not a comparison and still finds it;
+    ``eq_missing`` and ``ne_missing`` are asked to match what is missing.
     """
     import ast
 
@@ -447,6 +448,12 @@ def nan_matches_nothing(tree):
             node.left, node.comparators = wrapped(node.left), [wrapped(c) for c in node.comparators]
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in COMPARE_METHODS:
             node.func.value, node.args = wrapped(node.func.value), [wrapped(a) for a in node.args]
+        elif not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and node.func.attr in ("when", "filter")):  # when(x=5) compares too
+            continue
+        if isinstance(node, ast.Call):
+            for keyword in node.keywords:  # x.lt(other=y)
+                keyword.value = wrapped(keyword.value)
     return tree
 
 
@@ -589,6 +596,9 @@ def _expression_problem(e: Exception, df: pl.DataFrame) -> str:
         asked = re.search(r"has no attribute '(\w+)'", text)
         if asked:
             return f"Polars has no .{asked.group(1)} to use there. Check the spelling of the method."
+    if "truth value of an Expr is ambiguous" in text:
+        return ('Python\'s "and", "or", "not" and "0 < x < 5" don\'t work on columns. Write & for and, | for or, ~ for '
+                'not, with each comparison in brackets: (pl.col("x") > 0) & (pl.col("x") < 5)')
     # The first line says what; the rest repeats the expression.
     return text.strip().split("\n")[0] or type(e).__name__
 

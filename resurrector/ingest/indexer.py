@@ -345,6 +345,11 @@ _BAGS = ("(SELECT bags.*, CASE WHEN bags.health_score IS NULL THEN s.damage END 
          "FROM bags LEFT JOIN bag_scores s ON s.bag_id = bags.id)")
 
 
+def search_terms(query: str) -> list[str]:
+    """The terms of a search, split at spaces but not inside double quotes, which go."""
+    return [t.replace('"', "") if t.count('"') % 2 == 0 else t for t in re.findall(r'(?:"[^"]*"|\S)+', query)]
+
+
 class BagIndex:
     """Persistent DuckDB index of bag files and their topics.
 
@@ -905,7 +910,7 @@ class BagIndex:
                 results.append(bag)
             return results
 
-    def search(self, query: str, limit: int | None = 100) -> list[dict[str, Any]]:
+    def search(self, query: str | list[str], limit: int | None = 100) -> list[dict[str, Any]]:
         """Search bags using a simple query language. Newest first, at most
         ``limit`` of them (None: all).
 
@@ -916,11 +921,14 @@ class BagIndex:
             - after:2025-01-01 — recorded after date
             - before:2025-06-01 — recorded before date
             - Free text — matches against path
+
+        A term with a space in it goes in quotes: ``tag:"note:night run"``.
+        ``query`` can also be the list of terms, without quotes.
         """
         conditions = []
         params: list[Any] = []
 
-        for token in query.split():
+        for token in search_terms(query) if isinstance(query, str) else query:
             if token.startswith("topic:") or token.startswith("has_topic:"):
                 topic = token.split(":", 1)[1]
                 conditions.append("EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)")

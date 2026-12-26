@@ -35,7 +35,8 @@ List bag files under a folder, with duration, start time, size and topic count.
 Start here when you don't know which bag to look at. ``path`` defaults to
 the working folder. ``query`` filters with ``topic:/imu/data``,
 ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``, ``before:`` and
-plain text, which matches the path. ``topic:`` and plain text always work.
+plain text, which matches the path; quote a term with a space, as in
+``tag:"note:night run"``. ``topic:`` and plain text always work.
 The others read the index that ``resurrector scan`` fills; without it they
 are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
 left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),

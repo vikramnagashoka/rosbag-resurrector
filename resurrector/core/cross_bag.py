@@ -191,32 +191,42 @@ def difference_of_bags(
 
 def _interpolated(base, other, gap: float) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """``base``'s chunks ``(times, values)``, in pieces, each with ``other``
-    interpolated to its times. Both come in time order. NaN outside ``other``,
-    and between two of its samples more than ``gap`` apart."""
+    interpolated to its times. Both come in time order. Where several samples
+    have one time, as on simulated time, each goes with the other's in its place.
+    NaN outside ``other``, and between two of its samples more than ``gap`` apart."""
     ot, ov = np.array([], dtype=np.int64), np.array([])
     more = True
+    last = (None, 0)  # base's newest time, and how many samples it had there
     for t, v in base:
+        first = np.searchsorted(t, t, side="left")  # of each sample's time
+        place = np.arange(len(t)) - first
+        if len(t):
+            place[first == 0] += last[1] if t[0] == last[0] else 0
+            last = (t[-1], place[-1] + 1)
         while len(t):
-            # Everything up to other's newest sample can be answered now.
-            ready = len(t) if not more else int(np.searchsorted(t, ot[-1], side="right")) if len(ot) else 0
+            # Everything before other's newest time can be answered now: more may come at that one.
+            ready = len(t) if not more else int(np.searchsorted(t, ot[-1])) if len(ot) else 0
             if ready:
-                yield t[:ready], v[:ready], _at(t[:ready], ot, ov, gap)
-                t, v = t[ready:], v[ready:]
+                yield t[:ready], v[:ready], _at(t[:ready], place[:ready], ot, ov, gap)
+                t, v, place = t[ready:], v[ready:], place[ready:]
                 continue
             nt, nv = next(other, (None, None))
             if nt is None:
                 more = False
             else:
-                ot, ov = np.concatenate((ot[-1:], nt)), np.concatenate((ov[-1:], nv))
+                newest = np.searchsorted(ot, ot[-1:]).sum()  # the first at the newest time
+                ot, ov = np.concatenate((ot[newest:], nt)), np.concatenate((ov[newest:], nv))
 
 
-def _at(t: np.ndarray, ot: np.ndarray, ov: np.ndarray, gap: float) -> np.ndarray:
+def _at(t: np.ndarray, place: np.ndarray, ot: np.ndarray, ov: np.ndarray, gap: float) -> np.ndarray:
     if not len(ot):
         return np.full(len(t), np.nan)
     v = np.interp(t, ot, ov, left=np.nan, right=np.nan)
-    after = np.searchsorted(ot, t, side="left").clip(1, max(len(ot) - 1, 1))
-    if len(ot) > 1:
-        v[(ot[after] - ot[after - 1] > gap) & (t != ot[after]) & (t != ot[after - 1])] = np.nan
+    first, end = np.searchsorted(ot, t, side="left"), np.searchsorted(ot, t, side="right")
+    there = end > first
+    after = first.clip(1, len(ot) - 1)
+    v[~there & (ot[after] - ot[after - 1] > gap)] = np.nan
+    v[there] = ov[np.minimum(first + place, end - 1)[there]]
     return v
 
 

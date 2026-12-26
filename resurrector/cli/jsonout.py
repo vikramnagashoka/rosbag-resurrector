@@ -22,7 +22,7 @@ from typing import Any, Optional
 import typer
 from resurrector.cli.console import Console
 from resurrector.cli.errors import os_reason
-from resurrector.cli.writing import WRITERS, file_to_write
+from resurrector.cli.writing import STDOUT_NAMES, WRITERS, file_to_write
 from resurrector.core.small_file import write_whole
 from rich.markup import escape
 
@@ -36,8 +36,8 @@ _SAVED_STDOUT: list = []
 
 
 def is_stdout(dest: Optional[Path | str]) -> bool:
-    """``--json -``: the JSON goes to stdout."""
-    return dest is not None and str(dest) == "-"
+    """``--json -``, or stdout by a name of its own: the JSON goes to stdout."""
+    return str(dest) == "-" or str(dest) in STDOUT_NAMES
 
 
 class _StdoutToStderr:
@@ -77,9 +77,9 @@ def route_stdout_to_stderr(ctx: typer.Context) -> None:
 
 def _json_dest(ctx: typer.Context, param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
     """``--json`` callback: with ``-``, route the command's other output to stderr."""
-    if is_stdout(value):
+    if str(value) == "-":
         route_stdout_to_stderr(ctx)
-    return file_to_write(param, value)
+    return file_to_write(ctx, param, value)
 
 
 WRITERS.append(_json_dest)
@@ -88,7 +88,7 @@ WRITERS.append(_json_dest)
 def json_option(help: str):
     """The ``--json`` option every command shares (see :func:`emit_json`)."""
     return typer.Option(
-        "--json", callback=_json_dest,
+        "--json", callback=_json_dest, readable=False,  # os.access says no to /dev/stdout on a pipe
         help=f"{help} Pass - to print the JSON on stdout, with everything else on stderr. "
              "e.g. --json -",
     )
@@ -112,7 +112,7 @@ def emit_json(payload: Any, dest: Path, saved: str) -> None:
     if limit and len(text) + 1 > limit:
         text = json.dumps(payload, default=_default)
     if is_stdout(dest):
-        out = _SAVED_STDOUT[-1] if _SAVED_STDOUT else sys.stdout
+        out = _SAVED_STDOUT[0] if _SAVED_STDOUT else sys.stdout
         out.write(text + "\n")
         out.flush()
         return

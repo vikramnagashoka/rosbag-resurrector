@@ -188,6 +188,26 @@ class TestDifferenceOfBags:
             assert np.array_equal(np.concatenate([p[0] for p in pieces]), base[0])
             np.testing.assert_allclose(np.concatenate([p[2] for p in pieces]), expected)
 
+    @pytest.mark.parametrize("each", [2, 3, 7])
+    def test_samples_that_share_a_time(self, tmp_dir, each):
+        """Would catch: two copies of one recording on simulated time, with two messages to a time, 1.0 apart."""
+        a = write_run(tmp_dir / "a.mcap", [(i // each / 10, float(i % each)) for i in range(20 * each)])
+        _, v = difference_of_bags(a, a, "/signal", "data")
+        assert v.tolist() == [0.0] * 20 * each
+
+        t = np.repeat(np.arange(30, dtype=np.int64), each)
+        base, other = (t, np.arange(len(t)) * 1.0), (t, np.arange(len(t)) * 1.0 + 5)
+
+        def cut(series, size):
+            return ((series[0][i:i + size], series[1][i:i + size]) for i in range(0, len(series[0]), size))
+
+        for m, n in ((len(t), len(t)), (1, 1), (4, 3), (5, 2), (len(t), 1), (1, len(t))):
+            pieces = list(_interpolated(cut(base, m), cut(other, n), np.inf))
+            assert (np.concatenate([p[2] - p[1] for p in pieces]) == 5).all(), (m, n)
+        # One with a single sample at each time goes with every one of the other's there.
+        lone = (t[::each], other[1][::each])
+        assert np.concatenate([p[2] for p in _interpolated(cut(base, 4), cut(lone, 3), np.inf)]).tolist() == np.repeat(lone[1], each).tolist()
+
     def test_names_the_bag_without_the_field(self, tmp_dir):
         a = write_run(tmp_dir / "a.mcap", self._wave(10))
         with pytest.raises(ValueError, match="'a'.*'nope'"):

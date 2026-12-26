@@ -210,15 +210,16 @@ class TestTheBagsOwnVersionOfAType:
               "visualization_msgs/msg/MarkerArray": "visualization_msgs/Marker"}
     NOT_IN_HUMBLE = ("texture_resource", "texture", "uv_coordinates", "mesh_file")
 
-    def pair(self, path, type_name, where, headless=False):
+    def pair(self, path, type_name, where, headless=False, inner=True):
         """A bag with one message on /ours, as ROS defines the type, and the
-        same with ``float32 extra`` added on /own."""
+        same with ``float32 extra`` added on /own: in the transform or the
+        marker, or beside their list if not ``inner``."""
         from PIL import Image
 
         text = DEFINITIONS[type_name]
         text = "\n".join(line for line in text.splitlines() if line.split()[1:2] not in [[f] for f in self.NOT_IN_HUMBLE])
         blocks = text.split("=" * 80 + "\n")
-        inside = self.INSIDE.get(type_name)
+        inside = self.INSIDE.get(type_name) if inner else None
         k = next(i for i, b in enumerate(blocks) if b.startswith(f"MSG: {inside}")) if inside else 0
         lines = blocks[k].splitlines()
         fields = [i for i, line in enumerate(lines) if line and not line.startswith("MSG:") and "=" not in line]
@@ -229,8 +230,10 @@ class TestTheBagsOwnVersionOfAType:
             png = io.BytesIO()
             Image.fromarray(np.arange(6, dtype=np.uint8).reshape(2, 3)).save(png, "PNG")
             message["data"] = png.getvalue()
-        [(items, inner)] = message.items() if inside else [(None, None)]
-        more = {items: [{**m, "extra": 7.5} for m in inner]} if inside else {**message, "extra": 7.5}
+        more = {**message, "extra": 7.5}
+        if inside:
+            [(items, each)] = message.items()
+            more = {items: [{**m, "extra": 7.5} for m in each]}
         with open(path, "wb") as f:
             w = Writer(f)
             w.start(profile="ros2")
@@ -259,6 +262,44 @@ class TestTheBagsOwnVersionOfAType:
             tables = [BagFrame(bag)[t].to_polars() for t in ("/ours", "/own")]
             assert tables[1]["extra"].to_list() == [7.5]
             assert tables[1].select(tables[0].columns).rows() == tables[0].rows()
+
+    @pytest.mark.parametrize("where", ["first", "last"])
+    @pytest.mark.parametrize("type_name", INSIDE)
+    def test_has_the_field_it_adds_beside_the_list(self, tmp_path, type_name, where):
+        """Would catch: a TFMessage with ``uint32 session`` read without it, and never named."""
+        bag = self.pair(tmp_path / "b.mcap", type_name, where, inner=False)
+        ours, own = (next(parse_bag(bag).read_messages([t])).data for t in ("/ours", "/own"))
+        assert _plain(own) == {**_plain(ours), "extra": 7.5}
+        if "transforms" in own:  # a contract said a frame that every message has wasn't there
+            from resurrector.core.contract import _discover_tf_frames
+
+            parser = parse_bag(bag)
+            parser_tf = type("OneTopic", (), {"read_messages": lambda _, topics: parser.read_messages(["/own"])})()
+            assert _discover_tf_frames(parser_tf) == {_H["frame_id"], "lidar", "wheel_left"}
+        assert BagFrame(bag)["/own"].to_polars()["extra"].to_list() == [7.5]
+
+    def test_a_definition_that_lacks_a_field(self, tmp_path):
+        """Would catch: every message failing with ``'w'`` for a reason, though the bag's own definition decodes it."""
+        from resurrector.core.contract import _discover_tf_frames
+
+        lacks = {"tf2_msgs/msg/TFMessage": ("float64 w 1", "transforms"),
+                 "visualization_msgs/msg/MarkerArray": ("builtin_interfaces/Duration lifetime", "markers")}
+        with open(tmp_path / "b.mcap", "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2")
+            for topic, (name, (field, key)) in zip(("/tf", "/m"), lacks.items()):
+                definition = "\n".join(line for line in DEFINITIONS[name].splitlines() if not line.startswith(field))
+                assert definition != DEFINITIONS[name].rstrip("\n")
+                [items] = self.MESSAGES[name].values()
+                payload = _cdr(name, {key: [{k: v for k, v in m.items()} for m in items]}, definition)
+                w.add_message(w.register_channel(topic, "cdr", w.register_schema(name, "ros2msg", definition.encode())), T0, payload, T0)
+            w.finish()
+        parser = parse_bag(tmp_path / "b.mcap")
+        tf, m = (next(parser.read_messages([t])).data for t in ("/tf", "/m"))
+        assert [t["child_frame_id"] for t in tf["transforms"]] == ["lidar", "wheel_left"] and tf["_count"] == 2
+        assert tf["transforms"][0]["transform"]["rotation"] == _XYZ
+        assert [x["id"] for x in m["markers"]] == [1, 2] and "lifetime" not in m["markers"][0]
+        assert _discover_tf_frames(parser) == {_H["frame_id"], "lidar", "wheel_left"}
 
     @pytest.mark.parametrize("type_name", list(MESSAGES)[:6])
     def test_when_the_definitions_it_uses_are_left_out(self, tmp_path, type_name):

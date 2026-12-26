@@ -1512,10 +1512,10 @@ _BAG_FILTERS = {"topic": "topic:/imu/data", "health": "health:>80", "tag": "tag:
 def _split_query(query: str) -> tuple[list[str], list[str], list[str]]:
     """find_bags' query as ``(topics, plain text, index filters)``; a filter that
     can't be read is an error, not a listing of every bag."""
-    from resurrector.ingest.indexer import _parse_date_to_ns
+    from resurrector.ingest.indexer import _parse_date_to_ns, search_terms
 
     topics, text, index = [], [], []
-    for term in query.split():
+    for term in search_terms(query):
         key, colon, value = term.partition(":")
         if not colon or "/" in key or "\\" in key or len(key) == 1:  # a path (C:\... too)
             text.append(term)
@@ -1547,7 +1547,8 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     Start here when you don't know which bag to look at. ``path`` defaults to
     the working folder. ``query`` filters with ``topic:/imu/data``,
     ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``, ``before:`` and
-    plain text, which matches the path. ``topic:`` and plain text always work.
+    plain text, which matches the path; quote a term with a space, as in
+    ``tag:"note:night run"``. ``topic:`` and plain text always work.
     The others read the index that ``resurrector scan`` fills; without it they
     are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
     left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
@@ -1617,9 +1618,9 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
             idx = BagIndex(read_only=True, wait_sec=1.0)
             try:
                 index_paths = {str(Path(r["path"]).resolve())
-                               for r in idx.search(" ".join(index_terms), limit=None)}
+                               for r in idx.search(index_terms, limit=None)}
                 if len(others) < len(index_terms):
-                    unscored = {str(Path(r["path"]).resolve()) for r in idx.search(" ".join(others), limit=None)
+                    unscored = {str(Path(r["path"]).resolve()) for r in idx.search(others, limit=None)
                                 if r["health_score"] is None}
                 indexed = {str(Path(p).resolve()) for p in idx.bag_paths().values()}
             finally:
@@ -2704,7 +2705,11 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     if info.message_type not in _IMAGE_TYPES:
         raise ToolError("invalid_arguments", f"{topic} is {info.message_type}, not an image topic.",
                         hint="bag_summary shows each topic's type; image topics are sensor_msgs/Image or CompressedImage.")
-    s, _, t_ns, _ = _window(bf, time_sec, None)
+    length = bf.metadata.duration_sec
+    if not 0 <= time_sec <= length:
+        raise ToolError("invalid_arguments", f"time_sec ({time_sec} s) isn't in the bag, which runs from 0 to {length:.3f} s.",
+                        hint="It is in seconds from the bag's first message, not wall-clock time.")
+    t_ns = bf.metadata.start_time_ns + sec_to_ns(time_sec)
     try:
         w_ns = sec_to_ns(number("window_sec", window_sec))
     except ValueError as e:
@@ -2717,7 +2722,7 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     if arr is None:
         raise ToolError("not_found", f"No frame on {topic} within {window_sec} s of {time_sec} s.",
                         hint="Pass a larger window_sec, or check the topic's gaps with topic_stats.",
-                        searched={"start_sec": round(s - window_sec, 3), "end_sec": round(s + window_sec, 3)})
+                        searched={"start_sec": round(time_sec - window_sec, 3), "end_sec": round(time_sec + window_sec, 3)})
     img = Image.fromarray(to_display(arr))
     mw = max(16, min(int(max_width), 4096))
     if img.width > mw:

@@ -47,12 +47,20 @@ def file_to_replace(param: typer.CallbackParam, value: Optional[Path]) -> Option
     return value
 
 
-def file_to_write(param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
+# Stdout by a name of its own. With one of these, as with --json -, everything else goes to stderr.
+STDOUT_NAMES = {"/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"}
+
+
+def file_to_write(ctx: typer.Context, param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
     """Callback of every option that names a report, a log or another small
     file to write: :func:`file_to_replace`, and a place it can be written to.
     Found out after an hour of exporting, it costs the hour."""
     file_to_replace(param, value)
     check_writable(param.opts[0], value)
+    if str(value) in STDOUT_NAMES:
+        from resurrector.cli.jsonout import route_stdout_to_stderr
+
+        route_stdout_to_stderr(ctx)
     return value
 
 

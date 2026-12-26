@@ -98,6 +98,15 @@ def test_a_contract_names_every_type(bags, tmp_path, bag, passes):
     assert check_contract(bags[bag], infer_contract([bags[bag]])).passed
 
 
+def _timeline(path):
+    from fastapi.testclient import TestClient
+    from resurrector.dashboard.api import app
+
+    client = TestClient(app)
+    bag = client.post("/api/bags/upload", params={"filename": path.name}, content=path.read_bytes()).json()
+    return client.get(f"/api/bags/{bag['id']}/timeline").json()
+
+
 @pytest.mark.parametrize("bag, types", [("both", BOTH), ("float", "std_msgs/msg/Float64"),
                                         ("declared", "std_msgs/msg/Float64")])
 def test_every_type_of_a_topic_is_shown(bags, bag, types):
@@ -107,6 +116,8 @@ def test_every_type_of_a_topic_is_shown(bags, bag, types):
     assert f" {types} " in cli("info", path).stdout
     assert tools.call("bag_summary", {"bag": str(path)})["topics"][0]["type"] == types
     assert types in re.sub("<[^>]*>", "", BagFrame(path)._repr_html_())
+    assert f"type={types}, " in repr(BagFrame(path)["/x"])
+    assert _timeline(path)["topics"][0]["type"] == types
     assert BagFrame(path)["/x"].message_type in types
 
 

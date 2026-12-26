@@ -247,6 +247,29 @@ def test_the_scene_follows_the_bags_own_definitions(
     assert read(r.json()) == shown
 
 
+@pytest.mark.parametrize("kind, field, message, part, said", [
+    ("tf2_msgs/msg/TFMessage", "float64 w 1", {"transforms": [{"header": _header("map"), "child_frame_id": "base"}]},
+     "tf-tree?", "The transforms on '/tf' can't be placed"),
+    ("visualization_msgs/msg/MarkerArray", "builtin_interfaces/Duration lifetime", {"markers": MARKERS},
+     "markers?topic=/t", "The markers on '/t' can't be drawn"),
+])
+def test_a_definition_without_a_field_the_scene_needs(tmp_path, monkeypatch, kind, field, message, part, said):
+    """Would catch: 500 for a robot whose own transforms or markers leave something out."""
+    from fastapi.testclient import TestClient
+    from resurrector.dashboard.api import app
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    lines = DEFINITIONS[kind].splitlines()
+    monkeypatch.setitem(DEFINITIONS, kind, "\n".join(line for line in lines if not line.startswith(field)))
+    assert len(DEFINITIONS[kind].splitlines()) < len(lines)
+    _write_bag(tmp_path / "own.mcap", [("/tf" if "TFMessage" in kind else "/t", kind, message)])
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
+    r = client.get(f"/api/bags/1/scene/{part}")
+    assert r.status_code == 422 and r.json()["detail"].startswith(said), r.text
+
+
 def test_only_the_cloud_shown_is_decoded(tmp_path, monkeypatch):
     """Would catch: 7.7 s for the cloud at 29 s, with the 290 before it decoded on the way."""
     from fastapi.testclient import TestClient

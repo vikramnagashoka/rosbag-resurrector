@@ -687,7 +687,7 @@ class TopicView:
             window = ", " + _window_text(
                 parse_bag(self._bag_path).get_metadata(), self._start_time_ns, self._end_time_ns)
         return (
-            f"TopicView('{self._topic_name}', type={self._topic_info.message_type}, "
+            f"TopicView('{self._topic_name}', type={self._topic_info.types}, "
             f"count={self.message_count}, freq={freq}{window})"
         )
 

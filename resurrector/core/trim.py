@@ -7,7 +7,8 @@ dashboard's brush-to-trim UX.
 For MCAP output the original schemas, channels, and message bytes are
 preserved byte-for-byte — this is critical because the trimmed file
 needs to be re-openable by any MCAP-aware tool (PlotJuggler, Foxglove,
-ros2 bag) without quirks.
+ros2 bag) without quirks. Its attachments (a calibration file) and metadata
+records come along too, whatever the window and topics.
 
 It is what a recording started at the window's start would hold, and that
 includes messages published before: a latched topic (``/tf_static``,
@@ -21,10 +22,18 @@ For other formats (Parquet, CSV, MP4) we delegate to the existing
 
 from __future__ import annotations
 
+import io
 import logging
 import os
+import struct
+import zlib
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
+
+from mcap.data_stream import ReadDataStream
+from mcap.opcode import Opcode
+from mcap.records import Attachment, Metadata
+from mcap.stream_reader import MAGIC_SIZE
 
 from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
 from resurrector.core.export import refuse_to_overwrite_source
@@ -37,6 +46,8 @@ from resurrector.ingest.parser import _mcap_messages, _reader, parse_bag
 from resurrector.ingest.scanner import check_mcap_name
 
 logger = logging.getLogger("resurrector.core.trim")
+
+_RECORD_HEAD = struct.Struct("<BQ")  # opcode, length
 
 
 SUPPORTED_FORMATS = {"mcap", "parquet", "csv", "hdf5", "numpy", "zarr", "mp4"}
@@ -55,6 +66,58 @@ def _messages(f, reader, summary, channel_ids: list[int], start_ns: int | None,
     topics = [summary.channels[c].topic for c in channel_ids]
     for _, channel, msg in _mcap_messages(f, reader, summary, topics, start_ns, end_ns):
         yield fast_mcap.RawMessage(channel.id, msg.sequence, msg.log_time, msg.publish_time, msg.data)
+
+
+def _attached(f, summary) -> Iterator[tuple[int, bytes]]:
+    """``(opcode, bytes)`` of each attachment and metadata record of the file."""
+    stats, index = summary.statistics, [*summary.attachment_indexes, *summary.metadata_indexes]
+    offsets: Iterable[int] = (i.offset for i in index)
+    if stats is None or stats.attachment_count + stats.metadata_count > len(index):  # a writer may leave these out
+        offsets = _record_offsets(f)
+    for offset in offsets:
+        f.seek(offset)
+        opcode, length = _RECORD_HEAD.unpack(f.read(_RECORD_HEAD.size))
+        if opcode in (Opcode.ATTACHMENT, Opcode.METADATA):
+            yield opcode, f.read(length)
+
+
+def _record_offsets(f) -> Iterator[int]:
+    """Where each record before the file's summary starts."""
+    at = MAGIC_SIZE
+    while True:
+        f.seek(at)
+        head = f.read(_RECORD_HEAD.size)
+        if len(head) < _RECORD_HEAD.size:
+            return
+        opcode, length = _RECORD_HEAD.unpack(head)
+        if opcode in (Opcode.DATA_END, Opcode.FOOTER):
+            return
+        yield at
+        at += len(head) + length
+
+
+def _copy_attached(f, summary, writer, name: str) -> None:
+    """The file's attachments, one in memory at a time, and its metadata
+    records. Not rosbag2's own record: it has the counts and the length of
+    the whole recording, which ``ros2 bag info`` would show for the clip."""
+    damaged = 0
+    for opcode, data in _attached(f, summary):
+        crc = int.from_bytes(data[-4:], "little") if opcode == Opcode.ATTACHMENT else 0
+        try:
+            if crc and zlib.crc32(data[:-4]) != crc:
+                raise ValueError("its checksum doesn't match")
+            record = (Attachment if opcode == Opcode.ATTACHMENT else Metadata).read(ReadDataStream(io.BytesIO(data)))
+        except Exception:  # the mcap library has no one error for a record that doesn't parse
+            damaged += 1
+            continue
+        if isinstance(record, Attachment):
+            writer.add_attachment(record.create_time, record.log_time, record.name, record.media_type, record.data)
+        elif record.name != "rosbag2":
+            writer.add_metadata(record.name, record.metadata)
+    if damaged:
+        logger.warning("%s doesn't have %s of the recording: damaged there.",
+                       name, "an attachment or metadata record" if damaged == 1 else
+                       f"{damaged} attachments or metadata records")
 
 
 def _checked_range(start_sec: float, end_sec: float) -> tuple[float, float]:
@@ -186,6 +249,7 @@ def trim_to_mcap(
                 copy(channel.id, target_start_ns, publish_time, data, sequence)
             for m in _messages(src_f, reader, summary, list(src_channel_to_dst), target_start_ns, target_end_ns):
                 copy(m.channel_id, m.log_time, m.publish_time, m.data, m.sequence)
+            _copy_attached(src_f, summary, writer, output.name)
 
             writer.finish()
         # Messages carried over from before don't make an empty window a

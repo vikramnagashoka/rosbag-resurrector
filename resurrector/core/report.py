@@ -32,7 +32,7 @@ import numpy as np
 from resurrector.core.bag_text import rate_text, short_repr
 from resurrector.core.copilot import explain_time_range, issue_text
 from resurrector.core.exceptions import ResurrectorError
-from resurrector.core.paths import user_path
+from resurrector.core.small_file import write_whole
 
 
 @dataclass
@@ -396,12 +396,7 @@ def generate_incident_report(
     content = render_html(data) if fmt == "html" else render_markdown(data)
     out = None
     if output_path is not None:
-        from resurrector.core.output_folder import output_file
-
-        path = user_path(output_path)
-        with output_file(path, overwrite=True) as partial:
-            partial.write_text(content, encoding="utf-8")
-        out = str(path)
+        out = str(write_whole(output_path, content))
     return IncidentReportResult(
         content=content, format=fmt,
         probable_cause=data["probable_cause"],

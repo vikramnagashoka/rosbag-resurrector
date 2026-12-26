@@ -580,7 +580,7 @@ python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-
 
 PlotJuggler gets the messages as recorded and decodes them itself. When a bag loops or you seek back, its time axis runs on. Topics with a `wstring` field aren't offered, because they crash PlotJuggler 3.17.2.
 
-**What clients get:** every message of the topics they subscribe to. `--max-rate 20` sends at most 20 messages a second of each topic, and latched topics whole. A client that can't keep up gets busy topics thinned evenly, and is told how many messages were left out. The JSON stream carries numbers, including lists of up to 128 values; the viewer says what a topic leaves out. `--record session.mcap` also writes every message to an MCAP file with each topic's QoS, once, also with `--loop`. A ROS 1 bag is recorded as ROS 2.
+**What clients get:** every message of the topics they subscribe to. A JSON client on `/ws` gets all topics until it sends `{"type": "subscribe", "topics": ["/imu/data"]}`, with `"filters": {"/imu/data": "pl.col('linear_acceleration.x') > 0.5"}` for only the messages that match; each subscribe replaces the one before. `--max-rate 20` sends at most 20 messages a second of each topic, and latched topics whole. A client that can't keep up gets busy topics thinned evenly, and is told how many messages were left out. The JSON stream carries numbers, including lists of up to 128 values; the viewer says what a topic leaves out. `--record session.mcap` also writes every message to an MCAP file with each topic's QoS, once, also with `--loop`. A ROS 1 bag is recorded as ROS 2.
 
 **Who can connect:** only this machine, and in your browser only pages from this machine, so a web site you visit can't read the data. With `--host 0.0.0.0` anyone on your network can read the data and control playback, without a password. The dashboard works the same way.
 
@@ -812,6 +812,7 @@ DuckDB-powered index for fast queries across your entire bag collection:
 from resurrector import search
 
 results = search("topic:/camera/rgb health:>80 after:2025-01")
+results = search('tag:"note:night run"')   # quotes for a term with a space
 ```
 
 **Moved bags** keep their tags and notes: scan the folder they're in now. **Deleted bags** stay in the index, with theirs, until you drop them. `resurrector list` marks them `missing`; `resurrector prune` names them, asks, and drops them. In Python:

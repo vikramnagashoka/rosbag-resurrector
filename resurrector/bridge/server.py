@@ -322,14 +322,14 @@ class BridgeServer:
     @contextlib.contextmanager
     def _subscribing(self, client: _Client):
         """While the block changes what ``client`` takes: then hand it the
-        latest messages of the latched topics it didn't take before, as a ROS
+        latest messages of the latched topics that it doesn't have yet, as a ROS
         publisher does. Timed now, like any other message that arrives now."""
         with self._sending:
-            before = {t for t in self._latched_topics if client in self._clients and client.takes(t)}
+            has = {id(m) for m in self._latched.messages() if client in self._clients and client.wants(m)}
             yield
             now_ns = self._playback.current_timestamp_ns if self._playback else time.time_ns()
             for msg in self._latched.messages():
-                if msg.topic not in before and client.wants(msg):
+                if id(msg) not in has and client.wants(msg):
                     self._send(replace(msg, timestamp_ns=now_ns), [client])
 
     def status(self) -> dict[str, Any]:
@@ -723,15 +723,17 @@ class BridgeServer:
 
     async def _client_command(self, client: _Client, cmd: dict[str, Any]) -> dict[str, Any] | None:
         """Handle a command in the bridge's own protocol. Returns a message
-        for the client when something about it is wrong."""
+        for the client when something about it is wrong.
+
+        ``subscribe`` says all of what the client wants, topics and filters:
+        the ones before are gone. Without ``topics`` that is every topic."""
         kind, topics, filters = cmd.get("type"), cmd.get("topics") or [], cmd.get("filters") or {}
         if not isinstance(topics, list) or not isinstance(filters, dict) or not all(isinstance(t, str) for t in topics):
             return _invalid_command('topics is a list of names and filters an object of {"/topic": "expression"}')
         if kind == "subscribe":
-            # Optional per-topic filter expressions.
-            # Validate each filter at subscribe time; reject
-            # the whole subscribe with an error message rather
-            # than silently ignoring bad expressions.
+            # Optional per-topic filter expressions. Validate each at
+            # subscribe time; reject the whole subscribe with an error
+            # message rather than silently ignoring bad expressions.
             invalid = _invalid_filters(filters)
             if invalid:
                 return {"type": "error", "kind": "subscribe_invalid_filter",
@@ -739,7 +741,7 @@ class BridgeServer:
             with self._subscribing(client):
                 client.topics = set(topics) or None
                 client.excluded.clear()
-                client.filters.update(filters)
+                client.filters = dict(filters)  # like the topics: a subscribe says all of what it wants
                 client.unfit.clear()  # asked again, told again
             logger.info("Client %s subscribed to %s (filters: %d)",
                         client.id, topics or "all", len(client.filters))

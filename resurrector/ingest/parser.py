@@ -21,7 +21,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 import numpy as np
 
@@ -1046,25 +1047,33 @@ def _from_definition(msg_type: str, decoder: DecoderFn, definition: bytes) -> tu
         return None
     if payload:
         return generic, None
-    if decoder is _parse_tf_message:
-        shape = partial(_with_the_rest, transform_from_fields, known["geometry_msgs/TransformStamped"])
-        return lambda data: _counted("transforms", [shape(t) for t in generic(data)["transforms"]]), None
-    if decoder in (_parse_marker, _parse_marker_array):
-        shape = partial(_with_the_rest, marker_from_fields, known["visualization_msgs/Marker"])
-        if decoder is _parse_marker:
-            return lambda data: {"marker": shape(generic(data))}, None
-        return lambda data: _counted("markers", [shape(m) for m in generic(data)["markers"]]), None
-    return generic, text
+    build, kind, key = {
+        _parse_tf_message: (transform_from_fields, "geometry_msgs/TransformStamped", "transforms"),
+        _parse_marker: (marker_from_fields, "visualization_msgs/Marker", ""),
+        _parse_marker_array: (marker_from_fields, "visualization_msgs/Marker", "markers"),
+    }.get(decoder, (None, "", ""))
+    if build is None or key and known[name][0] not in used[name]:
+        return generic, text
+    shape = partial(_with_the_rest, build, known[kind])
+    if not key:
+        return lambda data: {"marker": shape(generic(data))}, None
+    return lambda data: _counted(key, map(shape, (fields := generic(data)).pop(key)), fields), None
 
 
 def _with_the_rest(build: Callable[[dict], Any], known: list, fields: dict[str, Any]) -> dict[str, Any]:
-    """What ``build`` makes of a message's ``known`` fields, and the others as they are."""
+    """What ``build`` makes of a message's ``known`` fields, and the others as
+    they are. All as they are when the definition lacks one that ``build`` needs."""
     names = {f.name for f in known}
-    return {**{k: v for k, v in fields.items() if k not in names}, **build(fields).to_dict()}
+    try:
+        built = build(fields).to_dict()
+    except (KeyError, TypeError):
+        return fields
+    return {**{k: v for k, v in fields.items() if k not in names}, **built}
 
 
-def _counted(key: str, items: list) -> dict[str, Any]:
-    return {key: items, "_count": len(items)}
+def _counted(key: str, items: Iterable, others: Mapping[str, Any] = MappingProxyType({})) -> dict[str, Any]:
+    items = list(items)
+    return {**others, key: items, "_count": len(items)}
 
 
 def _decode_with(

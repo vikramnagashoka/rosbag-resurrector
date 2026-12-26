@@ -1001,9 +1001,10 @@ class Exporter:
         ``timestamps.csv`` beside them pairs each file with its
         ``timestamp_ns``. PNG keeps 16-bit gray and depth as recorded, and
         saves float depth (``32FC1``, metres) as 16-bit millimetres. JPEG
-        holds 8 bits, so depth is scaled per frame for viewing. The files
-        appear once all are written, in place of the frames an earlier
-        export of this recording wrote there.
+        holds 8 bits, and so does a colour PNG here: depth and 16-bit colour
+        are scaled over the range of all the frames, which reads the topic
+        twice. The files appear once all are written, in place of the frames
+        an earlier export of this recording wrote there.
 
         Args:
             topic_view: A :class:`~resurrector.core.bag_frame.TopicView`
@@ -1053,7 +1054,7 @@ class Exporter:
         from resurrector.core.output_folder import output_folder
 
         frames_dir = user_path(output_dir) / frames_name(topic_view)
-        count = 0
+        count, limits = 0, None
         with output_folder(
             frames_dir, ["timestamps.csv", "frame_*"], overwrite=overwrite,
             # Frames from before 0.10.0: nothing says which recording they are of.
@@ -1065,7 +1066,10 @@ class Exporter:
             for ts, arr in itertools.chain([first], frames):
                 name = f"frame_{count:06d}.{ext}"
                 f.write(f"{name},{ts}\n")
-                PILImage.fromarray(to_png(arr) if ext == "png" else to_display(arr)).save(folder / name)
+                as_it_is = arr.dtype in (np.uint8, np.bool_) or ext == "png" and arr.ndim == 2 and arr.dtype.kind in "uf"
+                if limits is None and not as_it_is:
+                    limits = _range_of_all(topic_view, every_n, max_frames)
+                PILImage.fromarray((to_png if ext == "png" else to_display)(arr, limits)).save(folder / name)
                 count += 1
 
         logger.info("Exported %d frames to %s", count, frames_dir)
@@ -1137,11 +1141,8 @@ class Exporter:
                 logger.warning("%s was recorded at %.3g frames per second, which no video can have, so this one plays "
                                "at %g. To choose the rate: export-frames --video --fps, or export_video(fps=...).",
                                topic_view.name, recorded, fps)
-        limits = None
-        if first[1].dtype not in (np.uint8, np.bool_):
-            ranges = [r for _, a in _pick_frames(topic_view, every_n, max_frames) if (r := value_range(a))]
-            limits = (min(r[0] for r in ranges), max(r[1] for r in ranges)) if ranges else None
 
+        limits = None
         h, w = first[1].shape[:2]
         count = 0
         with output_file(output, overwrite, suffix=True) as partial:
@@ -1151,6 +1152,8 @@ class Exporter:
                 if not writer.isOpened():
                     raise ValueError(_no_video(output, codec, fps, w, h))
                 for ts, arr in itertools.chain([first], frames):
+                    if limits is None and arr.dtype not in (np.uint8, np.bool_):
+                        limits = _range_of_all(topic_view, every_n, max_frames)
                     arr = to_display(arr, limits)
                     bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR if arr.ndim == 2 else cv2.COLOR_RGB2BGR)
                     if bgr.shape[:2] != (h, w):
@@ -1224,6 +1227,13 @@ def _pick_frames(view, every_n: int, max_frames: int | None):
     if max_frames is not None and max_frames < 1:
         raise ValueError(f"max_frames must be 1 or more, not {max_frames}")
     return itertools.islice(view.iter_images(), 0, None if max_frames is None else max_frames * every_n, every_n)
+
+
+def _range_of_all(view, every_n: int, max_frames: int | None) -> tuple[float, float]:
+    """The lowest and highest reading in all the frames an export writes: with
+    each frame's own, one with a lamp in it would make the room dark."""
+    ranges = [r for _, a in _pick_frames(view, every_n, max_frames) if (r := value_range(a))]
+    return (min(r[0] for r in ranges), max(r[1] for r in ranges)) if ranges else (0.0, 0.0)
 
 
 def _no_frames(view) -> str:

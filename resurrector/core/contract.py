@@ -202,14 +202,14 @@ def _discover_tf_frames(parser: MCAPParser, wanted: Iterable[str] = ()) -> set[s
     Reads every message, as a node that starts late brings its frames late;
     with ``wanted``, until it has seen all of those.
     """
-    from resurrector.core.scene import parse_tf_message
+    from resurrector.core.scene import frame_names
 
     frames: set[str] = set()
     missing = set(wanted)
     for topic in ("/tf_static", "/tf"):
         for msg in parser.read_messages(topics=[topic]):
-            for tf in parse_tf_message(msg.raw_data or b""):
-                frames |= {tf.parent_frame, tf.child_frame}
+            for transform in msg.data.get("transforms", ()):
+                frames.update(frame_names(transform))
             if wanted and not missing - frames:
                 return frames
     frames.discard("")

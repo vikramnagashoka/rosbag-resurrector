@@ -363,6 +363,13 @@ def transform_from_fields(t: dict[str, Any]) -> Transform:
     )
 
 
+def frame_names(transform: dict[str, Any]) -> tuple[str, str]:
+    """The parent and the child of a decoded transform, also of one whose
+    definition lacks something a :class:`Transform` needs."""
+    return (transform["parent_frame"], transform["child_frame"]) if "parent_frame" in transform else (
+        (transform.get("header") or {}).get("frame_id", ""), transform.get("child_frame_id", ""))
+
+
 def _read_cdr_string(buf: bytes, off: int) -> tuple[str, int]:
     """Read a CDR-encoded length-prefixed string."""
     (n,) = struct.unpack_from("<I", buf, off)

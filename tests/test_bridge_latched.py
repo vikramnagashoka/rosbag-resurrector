@@ -166,6 +166,17 @@ class TestLateClient:
             ws.send_json({"type": "subscribe", "filters": {"/map": "pl.col('data') > 10"}})
             assert [m for _, m in _latched(_got_so_far(ws))] == ["tf"] * 3
 
+    def test_a_subscribe_without_the_filter_ends_it(self, client):
+        """Would catch: a filter that a new subscribe doesn't have still holding messages back, with no word of it."""
+        with client.websocket_connect("/ws") as ws:
+            _got_so_far(ws)
+            ws.send_json({"type": "subscribe", "topics": ["/map"], "filters": {"/map": "pl.col('data') > 10"}})
+            assert _latched(_got_so_far(ws)) == []
+            ws.send_json({"type": "subscribe", "topics": ["/map"]})
+            assert [m for _, m in _latched(_got_so_far(ws))] == [10]
+            ws.send_json({"type": "subscribe", "topics": ["/map"], "filters": {"/map": "pl.col('data') > 1"}})
+            assert _latched(_got_so_far(ws)) == []  # it has it
+
     def test_gets_them_in_plotjuggler_and_after_its_pause(self, client):
         with client.websocket_connect("/ws") as ws:
             _command(ws, command="get_topics")

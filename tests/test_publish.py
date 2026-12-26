@@ -21,6 +21,7 @@ Covers:
 
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import hashlib
 import json
@@ -906,8 +907,13 @@ def test_no_report_next_to_the_data_names_a_local_path(tmp_path, monkeypatch, ki
     ("DATA/b.csv", "./b.csv"),
     ("runs/a.mcap and ../a.mcap and https://example.com/a.mcap", "runs/a.mcap and ../a.mcap and https://example.com/a.mcap"),
     ("caf\udce9 /srv/x/run.mcap", None),
+    ("from /srv/x/RUN.MCAP and /srv/x/Old.Bag", "from RUN.MCAP and Old.Bag"),
+    ('{"path": "/srv/x/run_7"}', '{"path": "run_7"}'),
 ])
-def test_what_counts_as_a_path(tmp_path, monkeypatch, text, sent):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-16-be", "utf-32"])
+def test_what_counts_as_a_path(tmp_path, monkeypatch, text, sent, encoding):
+    if sent is None and encoding != "utf-8":
+        pytest.skip("a byte that isn't UTF-8")
     monkeypatch.setenv("HOME", str(tmp_path / "someone"))
     data = tmp_path / "data"
     data.mkdir()
@@ -916,13 +922,14 @@ def test_what_counts_as_a_path(tmp_path, monkeypatch, text, sent):
     def real(s):
         return s.replace("HOME", str(tmp_path / "someone")).replace("DATA", str(data))
 
-    (data / "notes").write_bytes(real(text).encode("utf-8", "surrogateescape"))
+    mark = codecs.BOM_UTF16_BE if encoding == "utf-16-be" else b""  # the others write their own
+    (data / "notes").write_bytes(mark + real(text).encode(encoding, "surrogateescape"))
     hub = _FakeHub()
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
     publish_dataset(data, "me/x")
     assert hub.repo["t.csv"] == b"a\n/srv/x/run.mcap\n"  # recorded data
     if sent is not None:
-        assert hub.repo["notes"].decode() == real(sent)
+        assert hub.repo["notes"] == mark + real(sent).encode(encoding)  # as it was written: PowerShell's > makes UTF-16
 
 
 class TestTheReadme:

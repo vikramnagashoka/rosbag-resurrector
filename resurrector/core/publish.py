@@ -53,6 +53,7 @@ of resurrector — never require it.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import fnmatch
 import glob
@@ -847,7 +848,8 @@ def _without_paths(dataset_dir: Path, files: Iterable[str]) -> dict[str, bytes]:
     texts = []
     here = {dataset_dir.absolute(), dataset_dir.resolve()}
     for file in files:
-        if (text := _text_of(dataset_dir / file)) is None:
+        text, _ = _text_of(dataset_dir / file)
+        if text is None:
             continue
         texts.append(file)
         for path in _local_paths(text):
@@ -862,33 +864,47 @@ def _without_paths(dataset_dir: Path, files: Iterable[str]) -> dict[str, bytes]:
     a_path = re.compile(r"(?<![\w.~-])(?:" + "|".join(map(re.escape, sorted(written, key=len, reverse=True))) + r")(?![\w-])")
     cleaned = {}
     for file in texts:
-        text = _text_of(dataset_dir / file) or ""
-        new = a_path.sub(lambda m: written[m[0]], text)
+        text, (mark, *encoding) = _text_of(dataset_dir / file)
+        new = a_path.sub(lambda m: written[m[0]], text or "")
         if new != text:
-            cleaned[file] = new.encode("utf-8", "surrogateescape")
+            cleaned[file] = mark + new.encode(*encoding)
     return cleaned
 
 
-def _text_of(path: Path) -> str | None:
-    """What is in a text file about the data; None for a table and for a file that isn't text."""
+# The mark a text file starts with, and its encoding: PowerShell's ">" writes UTF-16.
+_MARKS = ((codecs.BOM_UTF8, "utf-8", "surrogateescape"),
+          (codecs.BOM_UTF32_LE, "utf-32-le", "surrogatepass"), (codecs.BOM_UTF32_BE, "utf-32-be", "surrogatepass"),
+          (codecs.BOM_UTF16_LE, "utf-16-le", "surrogatepass"), (codecs.BOM_UTF16_BE, "utf-16-be", "surrogatepass"),
+          (b"", "utf-8", "surrogateescape"))
+
+
+def _text_of(path: Path) -> tuple[str | None, tuple[bytes, str, str]]:
+    """What is in a text file about the data, and its entry in :data:`_MARKS`.
+    None in place of the text for a table and for a file that isn't text."""
     if path.suffix.lower() in _TABLE_SUFFIXES:
-        return None
+        return None, _MARKS[-1]
     with open(path, "rb") as f:
-        if b"\0" in (head := f.read(8192)):
-            return None
+        head = f.read(8192)
+        mark, encoding, errors = how = next(m for m in _MARKS if head.startswith(m[0]))
+        if encoding == "utf-8":
+            if b"\0" in head:
+                return None, how
+            try:
+                head.decode("utf-8")
+            except UnicodeDecodeError as e:
+                if e.start < len(head) - 4:  # not a character cut in two
+                    return None, how
         try:
-            head.decode("utf-8")
-        except UnicodeDecodeError as e:
-            if e.start < len(head) - 4:  # not a character cut in two
-                return None
-        return (head + f.read()).decode("utf-8", "surrogateescape")
+            return (head + f.read())[len(mark):].decode(encoding, errors), how
+        except UnicodeDecodeError:  # data that happens to start like a mark
+            return None, how
 
 
 _ABSOLUTE = r"(?:/|[A-Za-z]:[\\/]|\\\\)"
 _IS_ABSOLUTE = re.compile(_ABSOLUTE)
-_IS_RECORDING = re.compile(rf"{_ABSOLUTE}.*\.(?:mcap|bag|db3)")
+_IS_RECORDING = re.compile(rf"{_ABSOLUTE}.*\.(?i:mcap|bag|db3)")
 # A recording's path inside other text. The lookahead finds one that starts within another: "/imu in /data/a b.mcap".
-_RECORDING = re.compile(rf"""(?:(?<![\w.~/\\-])(?!//)|(?<=file://))(?=({_ABSOLUTE}[^\n"`<>|]*?\.(?:mcap|bag|db3))(?![\w-]))""")
+_RECORDING = re.compile(rf"""(?:(?<![\w.~/\\-])(?!//)|(?<=file://))(?=({_ABSOLUTE}[^\n"`<>|]*?\.(?i:mcap|bag|db3))(?![\w-]))""")
 # What our reports, tools and a dataset's config give a path under. A folder has no ending to tell it by.
 _PATH_KEYS = {"bag", "bag_path", "bag_refs", "bag_a", "bag_b", "path", "root", "allowed_roots", "file", "baseline",
               "output", "output_path"}

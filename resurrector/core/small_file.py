@@ -10,6 +10,7 @@ names has nothing, and the shell can put any name there: ``--json *.mcap``.
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -17,6 +18,13 @@ from resurrector.core.paths import user_path
 
 # Text, but never a report or a log: message definitions, code, tables.
 _NEVER_WRITTEN = {".msg", ".srv", ".action", ".idl", ".py", ".csv", ".tsv"}
+# What the shell opened for the command, a file that others write to as well.
+_OPEN_ALREADY = re.compile(r"/dev/(?:stdout|stderr|fd/\d+)|/proc/(?:self|\d+)/fd/\d+")
+
+
+def is_open_already(path: str | Path) -> bool:
+    """Whether ``path`` is ``/dev/stdout`` or another name for it, or for a pipe the shell opened."""
+    return _OPEN_ALREADY.fullmatch(str(path)) is not None
 
 
 def why_not_replace(path: str | Path) -> str | None:
@@ -26,6 +34,8 @@ def why_not_replace(path: str | Path) -> str | None:
     from resurrector.ingest.scanner import is_recording
 
     path = user_path(path)
+    if is_open_already(path):
+        return None
     if is_recording(path):
         return ("is a recording, and writing there would destroy it" if path.exists()
                 else "is the name of a recording")
@@ -78,7 +88,8 @@ def same_file(a: str | Path, b: str | Path) -> bool:
 def write_whole(path: str | Path, text: str) -> Path:
     """Write ``text`` to ``path``, all of it or none: what was there stays
     until the new text is on the disk. Makes the folder if it isn't there,
-    follows a link and keeps the file's rights. A pipe or ``/dev/stdout`` is written to as it is.
+    follows a link and keeps the file's rights. A pipe is written to as it is,
+    and so is ``/dev/stdout``, after what is there: ``>> log.txt`` adds to the log.
 
     Raises:
         ValueError: ``path`` is a recording or other data (:func:`why_not_replace`).
@@ -86,6 +97,10 @@ def write_whole(path: str | Path, text: str) -> Path:
     path = user_path(path)
     if why := why_not_replace(path):
         raise ValueError(f"{path} {why}. Choose another file name.")
+    if is_open_already(path):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+        return path
     dest = Path(os.path.realpath(path))
     if dest.exists() and not dest.is_file():
         path.write_text(text, encoding="utf-8")  # a folder says so itself

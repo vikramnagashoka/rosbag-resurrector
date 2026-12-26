@@ -20,7 +20,8 @@ def search(
 ) -> list[dict[str, Any]]:
     """Search bags in the index with a compact filter-string DSL.
 
-    Query terms are space-separated. Multiple terms compose with AND.
+    Query terms are space-separated. Multiple terms compose with AND. A term
+    with a space in it goes in double quotes: ``tag:"note:night run"``.
 
     Supported terms:
 

@@ -95,6 +95,37 @@ def _contents(folder: Path) -> dict[str, bytes]:
     return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
 
+@pytest.mark.skipif(not os.path.exists("/dev/stdout"), reason="there is no /dev/stdout")
+def test_stdout_by_its_name(files):
+    """Would catch: "Path '/dev/stdout' is not readable" on a pipe, "no such file or folder" with ``> new.json``,
+    a line of ours after the JSON, and ``>> log`` replacing the log. Every option that names a small file, at once."""
+    import subprocess
+
+    fill = {"bag": files / "a.mcap", "bag2": files / "b.mcap", "spec": files / "spec.json",
+            "contract": files / "contract.json", "dir": files}
+    started = []
+    for i, (name, option) in enumerate(o for o in OPTIONS if o[1] != "--baseline"):  # that one is read as well
+        args = [*name, *(a.format(**fill) for a in _ARGS[name]), option, "/dev/stdout"]
+        if name in (("health",), ("report",)) and option == "--output":
+            args += ["--format", "json" if name == ("health",) else "md"]
+        env = {**os.environ, "RESURRECTOR_HOME": str(files / f"home{i}")}  # one index each
+        (files / f"log{i}").write_text("first\n")
+        with open(files / f"log{i}", "a") as log, open(files / f"new{i}", "w") as new:
+            for out in (subprocess.PIPE, log, new):
+                started.append((i, option, args, out, subprocess.Popen(
+                    [sys.executable, "-m", "resurrector", *(a.replace(str(files / "new"), str(files / f"new{len(started)}")) for a in args)],
+                    stdout=out, stderr=subprocess.PIPE, env=env, cwd=files, text=True)))
+    for i, option, args, out, process in started:
+        printed, err = process.communicate(timeout=120)
+        if out is not subprocess.PIPE:
+            printed = (files / f"{'log' if 'log' in out.name else 'new'}{i}").read_text()
+            assert printed.startswith("first\n") == ("log" in out.name), (args, printed[:200])
+            printed = printed.removeprefix("first\n")
+        assert "not readable" not in err and "Can't write" not in err and printed.strip(), (args, out, err)
+        if option == "--json" or "--format json" in " ".join(args):
+            json.loads(printed)
+
+
 def test_the_walk_finds_them():
     assert len(OPTIONS) >= 16 and {n for n, _ in OPTIONS} == set(_ARGS)
 
@@ -273,9 +304,12 @@ class TestWriteWhole:
 
     def test_a_recording_is_refused_from_python_too(self, tmp_path):
         from resurrector.core.contract import Contract, save_contract
+        from resurrector.core.report import generate_incident_report
 
         bag = generate_bag(tmp_path / "a.mcap", BagConfig(duration_sec=0.2))
         before = bag.read_bytes()
         with pytest.raises(ValueError, match="is a recording"):
             save_contract(Contract(), bag)
+        with pytest.raises(ValueError, match="is a recording"):
+            generate_incident_report(generate_bag(tmp_path / "b.mcap", BagConfig(duration_sec=0.2)), 0, 0.1, output_path=bag)
         assert bag.read_bytes() == before

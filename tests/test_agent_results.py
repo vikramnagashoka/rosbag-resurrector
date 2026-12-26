@@ -252,7 +252,7 @@ class TestBoolAndText:
 class TestNaNAndBadMessages:
     @pytest.mark.parametrize("where", [
         "data > 0.0", "data >= 0.0", 'pl.col("data") > 0.0', "data != 5", "not data < 0", "0 < data",
-        'pl.col("data").gt(0.0)', 'pl.col("data").is_between(0, 2)', 'pl.col("data").abs() > 0.0'])
+        'pl.col("data").gt(0.0)', 'pl.col("data").gt(other=0.0)', 'pl.lit(0.0).lt(other=pl.col("data"))', 'pl.col("data").is_between(0, 2)', 'pl.col("data").abs() > 0.0'])
     def test_nan_matches_no_comparison(self, robot, ctx, where):
         """Polars orders NaN above every number, so an all-NaN topic was one event over the whole bag."""
         r = ok("find_events", {"bag": robot, "topic": "/x", "where": where, "limit": 200}, ctx)
@@ -825,6 +825,30 @@ class TestFindBagsFilters:
     def test_a_filter_it_cant_read_is_an_error_not_an_empty_list(self, tmp_path, ctx, query, why):
         e = err("find_bags", {"path": tmp_path, "query": query}, ctx)
         assert e["code"] == "invalid_arguments" and why in e["message"] and "health:>80" in e["hint"]
+
+    def test_a_tag_with_a_space_in_quotes(self, tmp_path, ctx):
+        """Would catch: a tag that `tag --add "note:night run"` made and no search could find."""
+        from resurrector.ingest.indexer import BagIndex
+        from resurrector.ingest.parser import parse_bag
+        from resurrector.ingest.scanner import scan_path
+
+        folder = tmp_path / "my bags"
+        folder.mkdir()
+        for name in ("a", "b"):
+            write_typed_bag(folder / f"{name}.mcap", {"/x": FLOAT}, [(i * MS, "/x", {"data": 1.0}) for i in range(5)])
+        index = BagIndex(tmp_path / "index.db")
+        for f in scan_path(folder):
+            bag_id = index.upsert_bag(f, parse_bag(f.path).get_metadata())
+            index.add_tag(bag_id, "note", "night run" if f.path.name == "a.mcap" else "night")
+        try:
+            for query, names in {'tag:"note:night run"': ["a"], '"tag:note:night run" topic:/x': ["a"], "tag:note:night": ["b"],
+                                 'tag:note:"night run"': ["a"], '"my bags"': ["a", "b"], '"my bag" a.mcap': ["a"], 'a"b': []}.items():
+                assert sorted(Path(b["path"]).stem for b in index.search(query)) == names, query
+        finally:
+            index.close()
+        for query, names in {'tag:"note:night run"': ["a"], '"my bags/b"': ["b"]}.items():
+            r = ok("find_bags", {"path": folder, "query": query}, ctx)
+            assert [Path(b["path"]).stem for b in r["bags"]] == names, query
 
     def test_counts_the_bags_the_index_doesnt_know(self, tmp_path, ctx):
         """health:>10 left out every bag that was never scanned, without a word."""

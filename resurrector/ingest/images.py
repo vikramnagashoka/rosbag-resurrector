@@ -3,7 +3,8 @@
 One set of rules for every consumer (``iter_images``, frame and video
 export, semantic search, reports, the dashboard, the agent tools, LeRobot):
 
-- Colour is always RGB or RGBA, whatever order the camera recorded.
+- Colour is always RGB or RGBA, whatever order the camera recorded. An
+  OpenCV type name (``8UC3``) doesn't say the order: those keep the recorded one.
 - A row is ``step`` bytes long, so padded rows don't shear the image.
 - Values keep their type: depth in millimetres (``16UC1``) stays uint16, in
   metres (``32FC1``) stays float32. :func:`to_display` makes an 8-bit
@@ -142,7 +143,7 @@ def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np
     upper 8 of its 16 bits, or of 12 when no value needs more. Anything else
     is scaled from ``limits`` (default: this frame's own range) to 1-255, with
     0 for pixels that have no reading; pass the same ``limits`` for every
-    frame of a video or it flickers.
+    frame of a recording, or the same scene is brighter in one than in the next.
     """
     if arr.ndim == 3:
         arr = arr[..., 0] if arr.shape[2] <= 2 else arr[..., :3]
@@ -166,8 +167,9 @@ def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np
     return out
 
 
-def to_png(arr: np.ndarray) -> np.ndarray:
-    """``arr`` in the closest form a PNG holds: 16-bit gray for depth and mono16, else 8-bit.
+def to_png(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np.ndarray:
+    """``arr`` in the closest form a PNG holds: 16-bit gray for depth and mono16, else
+    8-bit, as :func:`to_display` makes it with ``limits``.
 
     Float depth in metres becomes 16-bit millimetres, the ROS convention
     for integer depth (REP 118); 0 means no reading.
@@ -179,7 +181,7 @@ def to_png(arr: np.ndarray) -> np.ndarray:
     if arr.ndim == 2 and arr.dtype.kind == "f":
         mm = np.where(np.isfinite(arr), arr * 1000.0, 0)
         return np.clip(np.rint(mm), 0, 65535).astype(np.uint16)
-    return to_display(arr)
+    return to_display(arr, limits)
 
 
 def _demosaic(raw: np.ndarray, pattern: str) -> np.ndarray:
