@@ -5,6 +5,7 @@ import { defaultColumn, drawnLine, resultLine, signalsFirst, toLines } from '../
 import { noMessages, scalarText } from '../../lib/format'
 import { enterNumber, OP_PARAM, typedNumber } from '../types'
 import LineChart from './LineChart'
+import Notes from '../../components/Notes'
 import { Tabs, type TabItem } from '../Tabs'
 
 // `transform` cell body — the notebook home for the classic Transform editor.
@@ -227,6 +228,7 @@ export default function TransformCell({
         ) : (
           <div className="nb-cell-loading">{loading ? 'Computing transform…' : 'Adjust the controls to preview.'}</div>
         )}
+        {!empty && !missing && !error && !colErr && !unknown && <Notes notes={preview?.notes} />}
       </div>
     </div>
   )

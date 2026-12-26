@@ -27,9 +27,22 @@ import Plot from 'react-plotly.js'
 // plotly.js-cartesian-dist-min is ~1MB gz vs ~3MB for full plotly.
 // @ts-ignore — the package exports ES modules but has no types.
 import Plotly from 'plotly.js-cartesian-dist-min'
+import type { ModeBarDefaultButtons } from 'plotly.js'
 import { Annotation } from '../api'
 import { hoverDigits, plotText } from '../lib/format'
-import { flatRange, hasLonePoint, hoverValues, Line, VALUE_AXIS } from '../lib/plotSeries'
+import { flatRange, hoverValues, Line, trace, VALUE_AXIS } from '../lib/plotSeries'
+
+// One object for all renders: with another one the chart is drawn again from the
+// layout it has, and forgets which range is the user's.
+const CONFIG = {
+  displaylogo: false,
+  responsive: true,
+  // Leave 'select2d' visible — paired with the "Select range"
+  // toolbar button it gives users two ways to enter select mode.
+  // Plotly's own resets go back to the zoomed window it was given.
+  modeBarButtonsToRemove: ['lasso2d', 'autoScale2d', 'resetScale2d'] as ModeBarDefaultButtons[],
+  doubleClick: false as const,
+}
 
 interface Props {
   series: Line[]
@@ -57,10 +70,6 @@ interface Props {
 // Plotly's own limit between the two clicks of a double-click, and a bit.
 const DOUBLE_CLICK_MS = 320
 
-// A missing value is a null, which Plotly draws as a gap. A value alone
-// between two gaps has no line to sit on, so such a series gets dots.
-const drawMode = (s: Line) => (hasLonePoint(s) ? 'lines+markers' as const : 'lines' as const)
-
 export default function TopicPlot({
   series,
   derivedSeries,
@@ -72,20 +81,23 @@ export default function TopicPlot({
   onMark,
   selectMode = false,
 }: Props) {
-  // Bumped by a double-click: a fresh layout drops a y zoom, which the
-  // parent never hears of.
+  // A y zoom, which the parent never hears of, holds while its line is there:
+  // through a new bookmark, or more points for the window. Bumped by a
+  // double-click, which drops it.
   const [resets, setResets] = useState(0)
+  // Going back to the whole topic does the same.
+  const [zoomed, setZoomed] = useState(!!range)
+  if (zoomed !== !!range) {
+    setZoomed(!!range)
+    if (!range) setResets(n => n + 1)
+  }
 
   const digits = range ? hoverDigits(range.end - range.start) : 3
   const plotData = useMemo(() => {
     const all = [
       ...series.map((s, i) => ({
-        type: 'scattergl' as const,
-        mode: drawMode(s),
-        marker: { size: 4 },
+        ...trace(s),
         name: plotText(s.label),
-        x: s.t,
-        y: s.v,
         xaxis: 'x',
         yaxis: i === 0 ? 'y' : `y${i + 1}`,
         customdata: hoverValues(s),
@@ -95,12 +107,8 @@ export default function TopicPlot({
       // Derived series live in their own subplot at the bottom so they
       // don't visually compete with the primary series.
       ...(derivedSeries ?? []).map((s, i) => ({
-        type: 'scattergl' as const,
-        mode: drawMode(s),
-        marker: { size: 4 },
+        ...trace(s),
         name: plotText(s.label),
-        x: s.t,
-        y: s.v,
         xaxis: 'x',
         yaxis: `y${series.length + i + 1}`,
         customdata: hoverValues(s),
@@ -135,6 +143,7 @@ export default function TopicPlot({
         zerolinecolor: '#30363d',
         color: '#8b949e',
         automargin: true,
+        uirevision: `${series[i].label} ${resets}`,
         ...VALUE_AXIS,
       }
     })
@@ -152,6 +161,7 @@ export default function TopicPlot({
         color: '#a371f7',
         automargin: true,
         range: flatRange(s),
+        uirevision: `${s.label} ${resets}`,
         ...VALUE_AXIS,
       }
     })
@@ -221,7 +231,6 @@ export default function TopicPlot({
       dragmode: (selectMode ? 'select' : 'zoom') as 'select' | 'zoom',
       selectdirection: 'h' as const,
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [series, derivedSeries, annotations, range, selectMode, resets])
 
   // onRelayout fires on zoom/brush AND on box-select (Plotly 2.x emits
@@ -337,15 +346,7 @@ export default function TopicPlot({
         layout={plotLayout}
         style={{ width: '100%' }}
         useResizeHandler
-        config={{
-          displaylogo: false,
-          responsive: true,
-          // Leave 'select2d' visible — paired with the "Select range"
-          // toolbar button it gives users two ways to enter select mode.
-          // Plotly's own resets go back to the zoomed window it was given.
-          modeBarButtonsToRemove: ['lasso2d', 'autoScale2d', 'resetScale2d'],
-          doubleClick: false,
-        }}
+        config={CONFIG}
         onRelayout={handleRelayout}
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}

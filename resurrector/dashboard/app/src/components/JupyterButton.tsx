@@ -19,7 +19,8 @@ import React, { useState } from 'react'
 import { api } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { copyText } from '../lib/copyText'
-import { useSystemPaths } from '../lib/useSystemPaths'
+import { joinPath, useSystemPaths } from '../lib/useSystemPaths'
+import { exportedMessage } from './ExportLeftovers'
 
 interface Props {
   bagId: number
@@ -31,13 +32,13 @@ interface Props {
   disabled?: boolean
 }
 
-function joinPath(dir: string, name: string): string {
-  // Server-supplied dir is always absolute (Path.resolve). Pick the
-  // separator that's already in the dir so we don't break Windows
-  // paths on Linux dashboards or vice versa.
-  const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/'
-  const trimmed = dir.replace(/[\/\\]$/, '')
-  return `${trimmed}${sep}${name}`
+// A name no other selection has: /arm/temp and /arm_temp read the same once
+// the slashes are gone, and so do /Arm and /arm to some disks.
+function fileName(topics: string[]): string {
+  let hash = 0x811c9dc5   // FNV-1a
+  for (const c of topics.join('\n')) hash = Math.imul(hash ^ c.codePointAt(0)!, 0x01000193)
+  const words = topics.map(t => t.replace(/^\//, '').replace(/[^\w.-]+/g, '_')).join('+').slice(0, 120)
+  return `${words}-${(hash >>> 0).toString(16).padStart(8, '0')}`
 }
 
 export default function JupyterButton({
@@ -70,9 +71,8 @@ export default function JupyterButton({
       // The same data goes to the same file: a new one per click filled the
       // folder.
       const one = topics.length === 1
-      const what = topics.map(t => t.replace(/^\//, '').replace(/[^\w.-]+/g, '_')).join('+').slice(0, 120)
       const range = startSec == null ? '' : `_${startSec}-${endSec}s`
-      const path = joinPath(folder, `${bagId}_${what}${range}${one ? '.parquet' : ''}`)
+      const path = joinPath(folder, `${bagId}_${fileName(topics)}${range}${one ? '.parquet' : ''}`)
       const r = await runWithToast(
         toast,
         () =>
@@ -87,6 +87,8 @@ export default function JupyterButton({
         { errorPrefix: 'Jupyter export' },
       )
       if (!r) return
+      if (r.skipped_topics.length || r.fields_left_out.length) toast.push('warn', exportedMessage(r.output, r))
+      for (const note of r.notes ?? []) toast.push('warn', note)
 
       const snippet = one
         ? `import polars as pl\ndf = pl.read_parquet(r"${r.output}")\ndf.head()`

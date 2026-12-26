@@ -9,6 +9,8 @@ import { useLatest } from '../../lib/useLatest'
 // time. The same drawing as the full SceneViewer, without its controls. One
 // WebGL canvas per scene cell.
 
+export interface SceneStats { nPoints: number; nRecorded: number; nFrames: number; cloudSec?: number }
+
 export default function SceneCanvas({
   bagId, topic, atSec, maxPoints = 8000, onRuntime, onStats,
 }: {
@@ -17,7 +19,7 @@ export default function SceneCanvas({
   atSec: number
   maxPoints?: number
   onRuntime?: (ms: number) => void
-  onStats?: (s: { nPoints: number; nFrames: number; cloudSec?: number }) => void
+  onStats?: (s: SceneStats) => void
 }) {
   const file = useBagFile()
   const started = useRef(0)
@@ -29,7 +31,7 @@ export default function SceneCanvas({
   useEffect(() => {
     if (!settled) return
     onRuntime?.(performance.now() - started.current)
-    onStats?.({ nPoints: cloud?.n_points ?? 0, nFrames: tree?.frames.length ?? 0, cloudSec: cloud?.t_sec })
+    onStats?.({ nPoints: cloud?.n_points ?? 0, nRecorded: cloud?.n_recorded ?? 0, nFrames: tree?.frames.length ?? 0, cloudSec: cloud?.t_sec })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settled, tree, cloud])
 

@@ -22,9 +22,10 @@ import {
 import { count, fmtSec, secText } from '../lib/format'
 import { useFrameError } from '../lib/useFrameError'
 import { useBagFile } from '../lib/bagFile'
+import { useKept } from '../lib/useKept'
 import { useLatest } from '../lib/useLatest'
 import {
-  ARROW, framePose, markerNote, markersCenter, MESH, ofPoints, Poses, poseRobot, posesThen, resolveFramePoses, rotation, sceneRoot, seconds,
+  ARROW, cloudCount, framePose, markerNote, markersCenter, MESH, ofPoints, Poses, poseRobot, posesThen, resolveFramePoses, rotation, sceneRoot, seconds,
   TEXT, treeNote, unplaced, whyNotDrawn,
 } from './sceneMath'
 import { InFrame, Label, PointCloud, PointShapes, Stage, WEBGL_AVAILABLE } from './sceneParts'
@@ -93,34 +94,36 @@ function UrdfModel({ urdfXml, poses, onNote }: {
   return robot && <primitive object={robot} />
 }
 
+type Picked = Record<'cloud' | 'markers' | 'camera', string | null>
+
 export default function SceneViewer({ bagId, bagDurationSec }: Props) {
   const [topics, setTopics] = useState<SceneTopics | null>(null)
-  const [selectedPointCloudTopic, setSelectedPointCloudTopic] = useState<string | null>(null)
-  const [askedSec, setTimeOffsetSec] = useState<number>(bagDurationSec)
+  // What's drawn: null hides that kind. Undefined until the topics are known.
+  const [picked, setPicked] = useKept<Partial<Picked>>('scene.topics', {})
+  const { cloud: selectedPointCloudTopic = null, markers: selectedMarkerTopic = null, camera: selectedCameraTopic = null } = picked
+  const show = (kind: keyof Picked, topic: string | null) => setPicked(now => ({ ...now, [kind]: topic }))
+  const [askedSec, setTimeOffsetSec] = useKept<number>('scene.sec', bagDurationSec)
   const timeOffsetSec = Math.max(0, Math.min(askedSec, bagDurationSec))   // the file can be a shorter one by now
-  const [maxPoints, setMaxPoints] = useState<number>(5000)
+  const [maxPoints, setMaxPoints] = useKept<number>('scene.points', 5000)
   const [error, setError] = useState<string | null>(null)
   const [urdfXml, setUrdfXml] = useState<string | null>(null)
   const [urdfStatus, setUrdfStatus] = useState<string | null>(null)
   const [urdfNote, setUrdfNote] = useState<string | null>(null)
-  const [selectedMarkerTopic, setSelectedMarkerTopic] = useState<string | null>(null)
-  const [selectedCameraTopic, setSelectedCameraTopic] = useState<string | null>(null)
 
-  // The first of each kind. After another scan of the bag, what was picked
-  // stays, hidden parts too, unless it isn't there any more.
+  // The first of each kind that has messages. After another scan of the bag,
+  // what was picked stays, hidden parts too, unless it isn't there any more.
   const file = useBagFile()
   useEffect(() => {
     let live = true
-    const again = topics !== null
     api.listSceneTopics(bagId).then(t => {
       if (!live) return
-      const pick = (names: string[]) => (now: string | null) =>
-        (again && (now === null || names.includes(now)) ? now : names[0] ?? null)
+      const pick = (names: string[], now: string | null | undefined) =>
+        (now === null || (now && names.includes(now)) ? now : names.find(n => !t.silent.includes(n)) ?? null)
       setTopics(t)
       setError(null)
-      setSelectedPointCloudTopic(pick(t.pointclouds))
-      setSelectedMarkerTopic(pick(t.markers))
-      setSelectedCameraTopic(pick(t.images))
+      setPicked(now => ({
+        cloud: pick(t.pointclouds, now.cloud), markers: pick(t.markers, now.markers), camera: pick(t.images, now.camera),
+      }))
     }).catch(e => {
       if (live) setError(e instanceof ApiError ? e.message : String(e))
     })
@@ -172,7 +175,9 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
   // Try once per bag to auto-load a URDF from /robot_description.
   // Soft-fail — most bags don't have one and that's fine.
   // What the user did about it stays: another one loaded, or none.
+  const [urdfPath, setUrdfPath] = useKept<string | null>('scene.urdf', null)
   const ownUrdf = useRef(false)
+  useEffect(() => { if (urdfPath) loadUrdfByPath(urdfPath) }, [])   // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     let live = true
     api.getUrdfFromBag(bagId).then(r => [r.urdf, `auto-loaded from ${r.topic}`], e => (
@@ -194,6 +199,7 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
       const r = await api.getUrdfByPath(path)
       setUrdfXml(r.urdf)
       setUrdfStatus(`loaded from ${r.path}`)
+      setUrdfPath(path)
     } catch (e) {
       ownUrdf.current = false
       setUrdfStatus(`error: ${e instanceof ApiError ? e.message : String(e)}`)
@@ -257,6 +263,7 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
         No /tf, /tf_static, PointCloud2 or marker topics in this bag.
         <br />
         The 3D scene viewer needs at least one of these to render anything useful.
+        {tree && treeNote(tree, poses) && <><br />{treeNote(tree, poses)}</>}
       </div>
     )
   }
@@ -289,20 +296,18 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
             Cloud:
             <select
               value={selectedPointCloudTopic ?? ''}
-              onChange={e =>
-                setSelectedPointCloudTopic(e.target.value || null)
-              }
+              onChange={e => show('cloud', e.target.value || null)}
               style={{ padding: 4, background: '#0d1117', color: '#e1e4e8', border: '1px solid #30363d' }}
             >
               <option value="">(none)</option>
               {topics.pointclouds.map(t => (
-                <option key={t} value={t}>{t}</option>
+                <option key={t} value={t}>{t}{topics.silent.includes(t) && ' (no messages)'}</option>
               ))}
             </select>
             {selectedPointCloudTopic && (
               <button
                 type="button"
-                onClick={() => setSelectedPointCloudTopic(null)}
+                onClick={() => show('cloud', null)}
                 title="Hide point cloud"
                 style={{
                   padding: '2px 7px', background: '#21262d', color: '#e1e4e8',
@@ -311,7 +316,11 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
                 }}
               >Hide</button>
             )}
-            {pointCloud && <span style={{ color: '#8b949e', fontSize: 11 }}>recorded at {seconds(pointCloud.t_sec)}</span>}
+            {pointCloud && (
+              <span style={{ color: '#8b949e', fontSize: 11 }}>
+                {cloudCount(pointCloud.n_points, pointCloud.n_recorded)}, recorded at {seconds(pointCloud.t_sec)}
+              </span>
+            )}
           </label>
         )}
         {topics.images.length > 0 && (
@@ -319,20 +328,18 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
             Camera:
             <select
               value={selectedCameraTopic ?? ''}
-              onChange={e =>
-                setSelectedCameraTopic(e.target.value || null)
-              }
+              onChange={e => show('camera', e.target.value || null)}
               style={{ padding: 4, background: '#0d1117', color: '#e1e4e8', border: '1px solid #30363d' }}
             >
               <option value="">(none)</option>
               {topics.images.map(t => (
-                <option key={t} value={t}>{t}</option>
+                <option key={t} value={t}>{t}{topics.silent.includes(t) && ' (no messages)'}</option>
               ))}
             </select>
             {selectedCameraTopic && (
               <button
                 type="button"
-                onClick={() => setSelectedCameraTopic(null)}
+                onClick={() => show('camera', null)}
                 title="Hide camera overlay"
                 style={{
                   padding: '2px 7px', background: '#21262d', color: '#e1e4e8',
@@ -348,20 +355,18 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
             Markers:
             <select
               value={selectedMarkerTopic ?? ''}
-              onChange={e =>
-                setSelectedMarkerTopic(e.target.value || null)
-              }
+              onChange={e => show('markers', e.target.value || null)}
               style={{ padding: 4, background: '#0d1117', color: '#e1e4e8', border: '1px solid #30363d' }}
             >
               <option value="">(none)</option>
               {topics.markers.map(t => (
-                <option key={t} value={t}>{t}</option>
+                <option key={t} value={t}>{t}{topics.silent.includes(t) && ' (no messages)'}</option>
               ))}
             </select>
             {selectedMarkerTopic && (
               <button
                 type="button"
-                onClick={() => setSelectedMarkerTopic(null)}
+                onClick={() => show('markers', null)}
                 title="Hide markers"
                 style={{
                   padding: '2px 7px', background: '#21262d', color: '#e1e4e8',

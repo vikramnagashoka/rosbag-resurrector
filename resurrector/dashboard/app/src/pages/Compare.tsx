@@ -1,9 +1,10 @@
-import React, { useState } from 'react'
+import React from 'react'
 import { BagBadge } from '../components/HealthBadge'
 import PageProblem from '../components/PageProblem'
-import { api, bagLabel } from '../api'
-import { fmtLength } from '../lib/format'
-import { useLoad } from '../lib/useLoad'
+import { bagLabel, fileNote } from '../api'
+import { fmtLength, whole } from '../lib/format'
+import { useBags } from '../lib/useBags'
+import { useAddress } from '../lib/useKept'
 import { useTitle } from '../lib/useTitle'
 
 function formatSize(bytes: number): string {
@@ -20,11 +21,11 @@ export default function Compare() {
   useTitle('Compare')
   // Everything compared here is in the index, so a bag whose file is gone
   // can still be compared.
-  const { data: bags, problem, retry } = useLoad(() => api.listBags(), [])
-  const [bag1Id, setBag1Id] = useState<number | null>(null)
-  const [bag2Id, setBag2Id] = useState<number | null>(null)
-  const bag1 = bags?.find(b => b.id === bag1Id) ?? null
-  const bag2 = bags?.find(b => b.id === bag2Id) ?? null
+  const { data: bags, problem, retry } = useBags()
+  const [address, setAddress] = useAddress()
+  const bagOf = (which: string) => bags?.find(b => String(b.id) === address.get(which)) ?? null
+  const bag1 = bagOf('first')
+  const bag2 = bagOf('second')
 
   const selectStyle: React.CSSProperties = {
     background: '#0d1117',
@@ -53,14 +54,14 @@ export default function Compare() {
       <h1 style={{ fontSize: '24px', fontWeight: 600, marginBottom: '24px' }}>Compare Bags</h1>
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px 24px', marginBottom: '32px' }}>
-        <select aria-label="First bag" style={selectStyle} onChange={e => setBag1Id(Number(e.target.value) || null)} value={bag1Id || ''}>
+        <select aria-label="First bag" style={selectStyle} onChange={e => setAddress({ first: e.target.value })} value={bag1?.id ?? ''}>
           <option value="">Select first bag...</option>
-          {bags?.map(b => <option key={b.id} value={b.id}>{bagLabel(b)}{b.missing && ' (file missing)'}</option>)}
+          {bags?.map(b => <option key={b.id} value={b.id}>{bagLabel(b)}{fileNote(b)}</option>)}
         </select>
         <span style={{ color: '#8b949e', alignSelf: 'center', fontSize: '18px' }}>vs</span>
-        <select aria-label="Second bag" style={selectStyle} onChange={e => setBag2Id(Number(e.target.value) || null)} value={bag2Id || ''}>
+        <select aria-label="Second bag" style={selectStyle} onChange={e => setAddress({ second: e.target.value })} value={bag2?.id ?? ''}>
           <option value="">Select second bag...</option>
-          {bags?.map(b => <option key={b.id} value={b.id}>{bagLabel(b)}{b.missing && ' (file missing)'}</option>)}
+          {bags?.map(b => <option key={b.id} value={b.id}>{bagLabel(b)}{fileNote(b)}</option>)}
         </select>
       </div>
       {bags && bags.length < 2 && (
@@ -76,6 +77,11 @@ export default function Compare() {
               {bagLabel(b)}: file missing, it isn't at {b.path} any more. Its numbers are from the last scan.
             </p>
           ))}
+          {[bag1, bag2].filter(b => b.changed).map(b => (
+            <p key={b.id} style={{ color: '#d29922', marginBottom: '12px', overflowWrap: 'anywhere' }}>
+              {bagLabel(b)} changed since its last scan. Its numbers are the old file's until you scan its folder again.
+            </p>
+          ))}
           {/* Comparison table */}
           <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '24px' }}>
             <thead>
@@ -88,7 +94,7 @@ export default function Compare() {
             <tbody>
               {[
                 ['Duration', fmtLength(bag1.duration_sec), fmtLength(bag2.duration_sec)],
-                ['Messages', bag1.message_count?.toLocaleString(), bag2.message_count?.toLocaleString()],
+                ['Messages', whole(bag1.message_count), whole(bag2.message_count)],
                 ['Size', formatSize(bag1.size_bytes), formatSize(bag2.size_bytes)],
                 ['Topics', String(bag1.topics.length), String(bag2.topics.length)],
               ].map(([prop, v1, v2]) => (
@@ -116,8 +122,8 @@ export default function Compare() {
                 <thead>
                   <tr style={{ borderBottom: '1px solid #30363d' }}>
                     <th style={{ padding: '8px', textAlign: 'left', color: '#8b949e' }}>Topic</th>
-                    <th style={{ padding: '8px', textAlign: 'right', color: '#58a6ff' }}>Messages in {bagLabel(bag1)}</th>
-                    <th style={{ padding: '8px', textAlign: 'right', color: '#3fb950' }}>Messages in {bagLabel(bag2)}</th>
+                    <th style={{ padding: '8px', textAlign: 'right', color: '#58a6ff', overflowWrap: 'anywhere' }}>Messages in {bagLabel(bag1)}</th>
+                    <th style={{ padding: '8px', textAlign: 'right', color: '#3fb950', overflowWrap: 'anywhere' }}>Messages in {bagLabel(bag2)}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -127,8 +133,8 @@ export default function Compare() {
                     return (
                       <tr key={topic} style={{ borderBottom: '1px solid #21262d' }}>
                         <td style={{ padding: '6px 8px', color: '#58a6ff', fontSize: '13px', overflowWrap: 'anywhere' }}>{topic}</td>
-                        <td style={{ padding: '6px 8px', textAlign: 'right', fontSize: '13px' }}>{t1.message_count.toLocaleString()}</td>
-                        <td style={{ padding: '6px 8px', textAlign: 'right', fontSize: '13px' }}>{t2.message_count.toLocaleString()}</td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right', fontSize: '13px' }}>{whole(t1.message_count)}</td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right', fontSize: '13px' }}>{whole(t2.message_count)}</td>
                       </tr>
                     )
                   })}

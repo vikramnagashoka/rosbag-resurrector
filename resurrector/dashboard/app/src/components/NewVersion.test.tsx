@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, type Bag } from '../api'
 import NewVersion from './NewVersion'
-import { versionSummary } from './VersionContents'
+import VersionContents, { versionSummary } from './VersionContents'
 
 const bag = (id: number, name: string, topics: string[]) => ({
   id, path: `/data/${name}`, topics: topics.map(t => ({ name: t, message_type: '', message_count: 1 })),
@@ -94,9 +94,24 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
 })
 
 it('a version reads as one line', () => {
-  const v = { version: '1', created_at: '', export_format: 'parquet', bags: ['/a'], topics: null, sync: null, downsample_hz: null }
+  const v = { version: '1', created_at: '', export_format: 'parquet', bags: ['/a'], missing: [], changed: [], topics: null, sync: null, downsample_hz: null }
   expect(versionSummary(v)).toBe('1 bag, all topics')
   expect(versionSummary({
     ...v, bags: ['/a', '/b'], topics: ['/x'], sync: { method: 'sample_and_hold', tolerance_ms: 25 }, downsample_hz: 50,
   })).toBe('2 bags, 1 topic, sample and hold within 25 ms, 50 Hz')
+})
+
+it('a version names its bags that are gone or replaced', () => {
+  // Would catch: a dataset that can't be exported any more looking like one that can.
+  const bag = (path: string, label: string) => ({ id: 1, path, label }) as unknown as Bag
+  const v = { version: '1', created_at: '', export_format: 'parquet', bags: ['/a/run.mcap', '/b/run.mcap', '/c.mcap'],
+    missing: ['/b/run.mcap'], changed: ['/c.mcap'], topics: null, sync: null, downsample_hz: null }
+  const bags = [bag('/a/run.mcap', 'a/run.mcap'), bag('/b/run.mcap', 'b/run.mcap')]
+  const { container } = render(<VersionContents version={v} bags={bags} />)
+  expect(container.querySelector('summary')!.textContent).toBe('3 bags, all topics · 1 bag missing, 1 bag changed')
+  expect(screen.getAllByRole('listitem', { hidden: true }).map(li => li.textContent)).toEqual(
+    ['a/run.mcap', 'b/run.mcap (file missing)', 'c.mcap (another recording is there now)'])
+  cleanup()
+  expect(render(<VersionContents version={{ ...v, missing: [], changed: [] }} bags={bags} />).container.querySelector('summary')!.textContent)
+    .toBe('3 bags, all topics')
 })

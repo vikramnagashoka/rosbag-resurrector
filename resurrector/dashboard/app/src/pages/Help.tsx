@@ -1,5 +1,6 @@
 import React from 'react'
 import { Link } from 'react-router-dom'
+import { joinPath, useHome } from '../lib/useSystemPaths'
 import { useTitle } from '../lib/useTitle'
 
 const cardStyle: React.CSSProperties = {
@@ -60,6 +61,7 @@ const inlineCodeStyle: React.CSSProperties = {
   fontFamily: 'ui-monospace, "SF Mono", Menlo, monospace',
   fontSize: 12,
   color: '#79c0ff',
+  overflowWrap: 'anywhere',
 }
 
 const linkStyle: React.CSSProperties = {
@@ -99,6 +101,7 @@ function CodeBlock({ children }: { children: string }) {
 }
 
 export default function Help() {
+  const home = useHome()
   useTitle('Help')
   return (
     <div className="help-grid">
@@ -151,8 +154,8 @@ export default function Help() {
             Don't have a bag yet?{' '}
             <Code>pip install rosbag-resurrector</Code> then{' '}
             <Code>resurrector demo --full</Code> generates a synthetic sample at{' '}
-            <Code>~/.resurrector/demo_sample.mcap</Code> — paste{' '}
-            <Code>~/.resurrector/</Code> into the scan input and you're set.
+            <Code>{joinPath(home, 'demo_sample.mcap')}</Code> — paste{' '}
+            <Code>{home}</Code> into the scan input and you're set.
           </p>
         </section>
 

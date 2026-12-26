@@ -1,5 +1,6 @@
 import React from 'react'
 import { Link } from 'react-router-dom'
+import { joinPath, useHome } from '../../lib/useSystemPaths'
 import NotebookPageShell from '../NotebookPageShell'
 import AgentCard from './AgentCard'
 
@@ -28,6 +29,7 @@ const CLI: [string, string][] = [
 ]
 
 export default function HelpPage() {
+  const home = useHome()
   return (
     <NotebookPageShell
       title="Help & Docs"
@@ -43,8 +45,8 @@ export default function HelpPage() {
           </p>
           <p>
             No bag yet? <C>pip install rosbag-resurrector</C> then <C>resurrector demo --full</C>{' '}
-            writes a synthetic sample to <C>~/.resurrector/demo_sample.mcap</C> — scan{' '}
-            <C>~/.resurrector/</C> and you're set.
+            writes a synthetic sample to <C>{joinPath(home, 'demo_sample.mcap')}</C> — scan{' '}
+            <C>{home}</C> and you're set.
           </p>
         </section>
 

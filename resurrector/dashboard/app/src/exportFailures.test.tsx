@@ -218,7 +218,7 @@ describe('trim popover', () => {
   })
 })
 
-const HOLDS = { bags: ['/data/run_1.mcap'], topics: null, sync: null, downsample_hz: null }
+const HOLDS = { bags: ['/data/run_1.mcap'], missing: [], changed: [], topics: null, sync: null, downsample_hz: null }
 const DATASET: Dataset = {
   id: 1, name: 'pick-place', description: '', created_at: '', updated_at: '',
   versions: [

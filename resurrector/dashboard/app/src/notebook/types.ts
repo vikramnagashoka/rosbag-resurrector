@@ -103,6 +103,13 @@ export function nothingFor(type: CellType, nb: Pick<Notebook, 'bagTopics' | 'und
   if (!readable) return 'This bag has no topics with fields to read'
   return type === 'sync' && readable < 2 ? 'Synchronize needs two topics, and this bag has one to read' : null
 }
+// The topics a new cell of this type starts on: those with messages first, or
+// it would open on "no messages in this bag" beside a topic that has some.
+export function startingTopics(nb: Pick<Notebook, 'bagTopics' | 'undecodableTopics'>, type: CellType): string[] {
+  const names = type === 'image' ? imageTopics(nb) : type === 'scene' ? pointcloudTopics(nb) : plottableTopics(nb)
+  const silent = (name: string) => Number(topicMessageCount(nb, name) === 0)
+  return [...names].sort((a, b) => silent(a) - silent(b))
+}
 export function topicMessageCount(nb: Pick<Notebook, 'bagTopics'>, topic: string): number | undefined {
   return nb.bagTopics.find(t => t.name === topic)?.messageCount
 }

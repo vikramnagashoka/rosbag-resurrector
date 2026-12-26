@@ -1,6 +1,6 @@
 import {
   Cell, MOST_SIMILAR, Notebook, OP_PARAM, nextCellId,
-  plottableTopics, imageTopics, pointcloudTopics,
+  plottableTopics, imageTopics, pointcloudTopics, startingTopics,
 } from './types'
 
 // A runnable command in the palette. Each maps to a cell it appends.
@@ -46,7 +46,7 @@ export function buildCatalog(nb: Notebook | null): CommandEntry[] {
     })
   }
 
-  const two = plottableTopics(nb).slice(0, 2)
+  const two = startingTopics(nb, 'sync').slice(0, 2)
   if (two.length >= 2) {
     out.push({
       id: 'sync', cmd: `bf.sync([${two.map(t => `"${t}"`).join(', ')}]).head()`, kind: 'sync',
@@ -55,7 +55,7 @@ export function buildCatalog(nb: Notebook | null): CommandEntry[] {
     })
   }
 
-  const firstPlottable = plottableTopics(nb)[0]
+  const firstPlottable = startingTopics(nb, 'compare')[0]
   if (firstPlottable) {
     out.push({
       id: 'compare', cmd: `compare(bf["${firstPlottable}"], bags)`, kind: 'compare',
@@ -206,7 +206,7 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
     const read = readArgs(sync[1], 'sync', ['topics', 'method', 'tolerance_ms', 'anchor'])
     if (!read || 'problem' in read) return read
     const named = read.args
-    const example = `bf.sync([${plottableTopics(nb).slice(0, 2).map(t => `"${t}"`).join(', ')}])`
+    const example = `bf.sync([${startingTopics(nb, 'sync').slice(0, 2).map(t => `"${t}"`).join(', ')}])`
     const list = /^\[(.*)\]$/s.exec(named.topics ?? '')
     const topics = (list && splitArgs(list[1]) || []).map(readString)
     if (topics.length < 2 || topics.includes(null)) return { problem: `Name two or more topics to align: ${example}` }
@@ -234,7 +234,7 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
     const topic = /^bf\[\s*(["'])(.+?)\1\s*\]$/s.exec(read.args.topic ?? '')?.[2]
     // A cell's header says how many bags it has.
     if (!topic || !/^(bags|\d+ bags?)$/.test(read.args.bags ?? 'bags')) {
-      return { problem: `Name one topic, and choose the bags in the cell: compare(bf["${plottableTopics(nb)[0] ?? '/topic'}"], bags)` }
+      return { problem: `Name one topic, and choose the bags in the cell: compare(bf["${startingTopics(nb, 'compare')[0] ?? '/topic'}"], bags)` }
     }
     const problem = topicProblem(topic, plottableTopics(nb), `${topic} is a camera topic; compare draws number fields.`)
     return problem ? { problem } : cell({ type: 'compare', topic })
@@ -316,7 +316,7 @@ export function matchCommands(text: string, catalog: CommandEntry[], nb: Noteboo
       cmd: `query(${typed.length > 30 ? `${typed.slice(0, 30)}…` : typed})`,
       description: 'Run as a free Polars expression in a query cell',
       keywords: '',
-      makeCell: () => ({ id: nextCellId(), type: 'query', topic: plottableTopics(nb)[0], expression: typed }),
+      makeCell: () => ({ id: nextCellId(), type: 'query', topic: startingTopics(nb, 'query')[0], expression: typed }),
     })
   }
   return rows

@@ -3,7 +3,7 @@
 // converts them (resurrector/dashboard/series.py), since a nanosecond
 // timestamp doesn't fit a JavaScript number.
 
-import type { SeriesLine, TopicSeriesResponse, TransformPreviewResponse } from '../api'
+import type { CompareSeriesResponse, SeriesLine, TopicSeriesResponse, TransformPreviewResponse } from '../api'
 import { count, fmtValue, justAfter, secText } from './format'
 
 export interface Line extends SeriesLine {
@@ -16,9 +16,10 @@ export function toLines(series: Record<string, SeriesLine>): Line[] {
 }
 
 // Columns that count time or messages rather than measure something:
-// header stamps, sequence numbers, where an image's bytes are. One of them on
-// a shared y axis (1.7e9 seconds) flattens every signal into a line.
-const CLOCK_NAME = /((^|[._])stamp([._](sec|secs|nsec|nsecs|nanosec|nanoseconds))?$|(^|[._])(seq|sequence)$|(^|\.)(stamp|time|timestamp)_ns$|^_\w+_data_(offset|length)$|^data_length$)/i
+// header stamps, PX4's timestamp and timestamp_sample, sequence numbers, where
+// an image's bytes are. One of them on a shared y axis (1.7e9 seconds)
+// flattens every signal into a line.
+const CLOCK_NAME = /((^|[._])stamp([._](sec|secs|nsec|nsecs|nanosec|nanoseconds))?$|(^|[._])(seq|sequence)$|(^|\.)timestamp(_\w+)?$|(^|\.)(stamp|time)_ns$|^_\w+_data_(offset|length)$|^data_length$)/i
 const EPOCH_SEC = 1e9
 
 export function isClockName(label: string): boolean {
@@ -123,6 +124,18 @@ export function hasLonePoint({ v }: SeriesLine): boolean {
   return v.some((value, i) => value !== null && (v[i - 1] ?? null) === null && (v[i + 1] ?? null) === null)
 }
 
+// A line as every Plotly chart here draws it. A missing value is a null,
+// which is a gap; a series with a value alone between two gets dots.
+export function trace(line: SeriesLine) {
+  return {
+    type: 'scattergl' as const,
+    mode: hasLonePoint(line) ? 'lines+markers' as const : 'lines' as const,
+    marker: { size: 4 },
+    x: line.t,
+    y: line.v,
+  }
+}
+
 // Index of the point nearest `sec`; times ascend.
 export function nearestIndex(t: number[], sec: number): number {
   let lo = 0, hi = t.length - 1
@@ -179,6 +192,12 @@ export function drawnLine(total: number, downsampled: boolean, lines: Line[]): s
   if (!downsampled) return messages
   const points = Math.max(0, ...lines.map(l => l.t.length))
   return `${messages}, drawn as ${count(points, 'point')} (lows and highs)`
+}
+
+// The same for an overlay, where each line has its own messages.
+export function overlayLine({ totals, downsampled }: CompareSeriesResponse, lines: SeriesLine[]): string {
+  const messages = totals.reduce((sum, n) => sum + n, 0)
+  return drawnLine(messages, downsampled.some(Boolean), [{ label: '', t: lines.flatMap(l => l.t), v: [] }])
 }
 
 // A transform's or query's result as a line. Missing values stay gaps:

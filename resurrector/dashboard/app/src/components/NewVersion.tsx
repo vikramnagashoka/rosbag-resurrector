@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { api, Bag, bagLabel, NewDatasetVersion } from '../api'
 import { LEROBOT_DEFAULT_FPS, isLerobot, rateError, syncAndRateParams } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
-import { useLoad } from '../lib/useLoad'
+import { useBags } from '../lib/useBags'
 import BagPicker from './BagPicker'
 
 // Adds a version to a dataset, for both Datasets pages: which bags, which of
@@ -62,7 +62,7 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   classic?: boolean
 }) {
   const dialog = useDialog(onClose)
-  const { data: bags, problem } = useLoad(() => api.listBags(), [])
+  const { data: bags, problem } = useBags()
   const [version, setVersion] = useState(taken.length ? '' : '1.0')
   const [ids, setIds] = useState<number[]>([])
   const [off, setOff] = useState<string[]>([])          // unticked topics

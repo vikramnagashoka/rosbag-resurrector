@@ -20,8 +20,9 @@ import {
 import { useErrorToast } from '../ErrorToast'
 import { useBagFile } from '../lib/bagFile'
 import { count, scalarText } from '../lib/format'
-import { flatRange, resultLine, VALUE_AXIS } from '../lib/plotSeries'
+import { flatRange, resultLine, trace, VALUE_AXIS } from '../lib/plotSeries'
 import type { Derived } from '../lib/useDerived'
+import Notes from './Notes'
 import { useDialog } from '../lib/useDialog'
 import { enterNumber, OP_PARAM, typedNumber } from '../notebook/types'
 
@@ -297,10 +298,7 @@ export default function TransformEditor({
             <Plot
               data={[
                 {
-                  type: 'scattergl',
-                  mode: 'lines',
-                  x: line.t,
-                  y: line.v,
+                  ...trace(line),
                   line: { color: '#58a6ff', width: 1.2 },
                   hoverinfo: 'skip',
                 },
@@ -328,6 +326,7 @@ export default function TransformEditor({
               {loading ? '' : 'Adjust inputs above to preview the transform.'}
             </div>
           )}
+          {!missing && !error && <Notes classic notes={preview?.notes} />}
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>

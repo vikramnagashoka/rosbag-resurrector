@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { api, TopicDataResponse } from '../api'
 import { useBagFile } from '../lib/bagFile'
 import { cellText, count, fmtTimes } from '../lib/format'
+import Notes from './Notes'
 
 // A topic's messages as recorded, a page at a time: the only way to read
 // text, which has no line to plot. Nothing when its messages have no field
@@ -42,7 +43,8 @@ export default function Messages({ bagId, topic, range, classic = false }: {
   if (error) return <div role="alert" className={classic ? undefined : 'nb-cell-loading'}>{error}</div>
   if (!resp) return <div className={classic ? 'sync-table-foot' : 'nb-cell-loading'}>Loading messages…</div>
   const columns = resp.columns.filter(c => c !== 'timestamp_ns' && !c.startsWith('header.'))
-  if (!columns.length || !resp.data.length) return null
+  if (!resp.data.length) return null
+  if (!columns.length) return <Notes notes={resp.notes} classic={classic} />
 
   const last = offset + resp.data.length
   const times = fmtTimes(resp.t_sec ?? [])
@@ -76,6 +78,7 @@ export default function Messages({ bagId, topic, range, classic = false }: {
         {offset > 0 && page(offset - PAGE, `Earlier ${PAGE}`)}
         {last < resp.total && page(last, `Next ${Math.min(PAGE, resp.total - last)}`)}
       </div>
+      <Notes notes={resp.notes} classic={classic} />
     </div>
   )
 }

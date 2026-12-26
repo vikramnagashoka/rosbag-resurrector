@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react'
-import { api, Bag, Dataset, isOutputInUse, NewDatasetVersion, type ExportLeftovers } from '../api'
+import { api, Dataset, isOutputInUse, NewDatasetVersion, type ExportLeftovers } from '../api'
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useBags } from './useBags'
 import type { ExportProblem } from './useExport'
+import { useAddress } from './useKept'
+import { useOnReturn } from './useOnReturn'
 import { suggestedFolder, useSystemPaths } from './useSystemPaths'
 
 // What the two Datasets pages (classic and notebook) do; they differ in looks.
@@ -12,8 +15,10 @@ type FailedExport = ExportProblem & { name: string; version: string }
 export function useDatasets() {
   const toast = useErrorToast()
   const [datasets, setDatasets] = useState<Dataset[]>([])
-  const [bags, setBags] = useState<Bag[]>([])   // to name a version's bags as the Library does
-  const [selectedName, setSelectedName] = useState<string | null>(null)
+  const bags = useBags().data ?? []   // to name a version's bags as the Library does
+  const [address, setAddress] = useAddress()
+  const selectedName = address.get('dataset')
+  const setSelectedName = (name: string) => setAddress({ dataset: name })
   const [loadError, setLoadError] = useState<string | null>(null)
   const paths = useSystemPaths()
   // Null until it's edited.
@@ -33,18 +38,11 @@ export function useDatasets() {
       setLoadError(e instanceof Error ? e.message : String(e))
     }
   }
-  // Nobody asked for this one, so it fails quietly.
-  const refreshOnFocus = () => { api.listDatasets().then(r => setDatasets(r.datasets), () => {}) }
-
   // Versions can be added in a terminal too, so the list is read again when the
-  // page is back in front, and when a dataset is picked.
-  useEffect(() => {
-    refresh()
-    api.listBags().then(setBags, () => {})
-    window.addEventListener('focus', refreshOnFocus)
-    return () => window.removeEventListener('focus', refreshOnFocus)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  // page is back in front, and when a dataset is picked. Nobody asked for the
+  // first of these, so it fails quietly.
+  useEffect(() => { refresh() }, [])
+  useOnReturn(() => { api.listDatasets().then(r => setDatasets(r.datasets), () => {}) })
 
   function select(name: string) {
     setSelectedName(name)

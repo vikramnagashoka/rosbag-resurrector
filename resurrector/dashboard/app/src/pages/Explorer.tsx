@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { useParams, useSearchParams, Link } from 'react-router-dom'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useParams, useSearchParams, Link } from 'react-router-dom'
 import TopicPlot from '../components/TopicPlot'
 import Messages, { TextFields } from '../components/Messages'
 import Timeline from '../components/Timeline'
@@ -17,6 +17,7 @@ import DensityRibbon from '../components/DensityRibbon'
 import TransformEditor from '../components/TransformEditor'
 import TrimExportPopover from '../components/TrimExportPopover'
 import JupyterButton from '../components/JupyterButton'
+import Notes from '../components/Notes'
 import ExplainPanel from '../components/ExplainPanel'
 import PageProblem from '../components/PageProblem'
 import { api, Annotation, Bag, bagLabel, bagState, TopicSeriesResponse } from '../api'
@@ -24,6 +25,7 @@ import { runWithToast, useErrorToast } from '../ErrorToast'
 import { BagFile, useBagFile } from '../lib/bagFile'
 import { useBagNow } from '../lib/useBagNow'
 import { useDerived, type Derived } from '../lib/useDerived'
+import { HeldView, useKept } from '../lib/useKept'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 import { count, fmtLength, fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
@@ -54,7 +56,8 @@ interface Loaded {
   error: string | null
 }
 
-type Tab = 'plot' | 'sync' | 'images' | 'scene'
+const TABS = ['plot', 'sync', 'images', 'scene'] as const
+type Tab = typeof TABS[number]
 
 export default function Explorer() {
   const { id } = useParams<{ id: string }>()
@@ -84,28 +87,34 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   const bagId = bag.id
   const file = useBagFile()
   const toast = useErrorToast()
-  // What the address opens: a topic, a window of it (start, end), or one
-  // frame (a search result's link). The page keeps the first three up to
-  // date, so a reload or a copied address shows the same view.
+  // What the address opens: a topic, a window of it (start, end), one frame (a
+  // search result's link) and a tab. The page keeps them up to date, so a
+  // reload or a copied address shows the same view. How the view is set up
+  // (derived series, lines shown, the scene) isn't in a copied address.
   const [params, setParams] = useSearchParams()
   const [linked] = useState(() => fromAddress(params, bag))
+  const { state } = useLocation()
+  const [view, setView] = useState<Record<string, unknown>>(() => (linked.topic && state?.view) || {})
+  const keep = useCallback((name: string, value: unknown) => setView(now => ({ ...now, [name]: value })), [])
+  const held = useMemo(() => ({ view, keep }), [view, keep])
 
   const [selectedTopic, setSelectedTopic] = useState<string | null>(linked.topic)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   // The lines picked for this topic; undefined = the default (signals only).
-  const [shown, setShown] = useState<string[] | undefined>(undefined)
+  const [shown, setShown] = useKept<string[] | undefined>('shown', undefined, held)
   const [undecodable, setUndecodable] = useState<string[]>([])
   const [showExport, setShowExport] = useState(false)
-  const [activeTab, setActiveTab] = useState<Tab>('plot')
+  const [activeTab, setActiveTab] = useState<Tab>(linked.tab)
+  const [frame, setFrame] = useState(linked.frame)   // on the images tab
   // The zoomed window, in seconds from the bag's start. Null = all of it.
   const [xRangeSec, setXRangeSec] = useState<{ start: number; end: number } | null>(linked.range)
   const [showExplain, setShowExplain] = useState(false)
 
   // v0.3.1 state
   const [showTransformEditor, setShowTransformEditor] = useState(false)
-  const [derived, setDerived] = useState<Derived[]>([])
-  const nextDerivedId = useRef(0)
-  const { lines: derivedSeries, problems: derivedProblems } = useDerived(derived, xRangeSec)
+  const [derived, setDerived] = useKept<Derived[]>('derived', [], held)
+  const nextDerivedId = useRef(Math.max(-1, ...derived.map(d => d.id)) + 1)
+  const { lines: derivedSeries, problems: derivedProblems, notes: derivedNotes } = useDerived(derived, xRangeSec)
   const [trimRange, setTrimRange] = useState<{ start: number; end: number } | null>(null)
   // When true, the chart's drag-mode switches to box-select so the
   // user's next drag opens the trim popover. Auto-disengages after a
@@ -121,16 +130,29 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   // One from before the file was recorded again would stretch the time axis to it.
   const marks = useMemo(() => annotations.filter(a => a.in_recording), [annotations])
 
-  useEffect(() => {
+  const write = useRef(() => {}), written = useRef(view), writtenAt = useRef(0)
+  write.current = () => {
     const next = new URLSearchParams(params)
-    for (const [name, value] of [['topic', selectedTopic], ['start', xRangeSec?.start], ['end', xRangeSec?.end]] as const) {
+    const now = {
+      topic: selectedTopic, start: xRangeSec?.start, end: xRangeSec?.end,
+      tab: activeTab === firstTab(bag, selectedTopic) ? null : activeTab, frame: isImageTopic && frame ? frame : null,
+    }
+    for (const [name, value] of Object.entries(now)) {
       if (value == null) next.delete(name)
       else next.set(name, String(value))
     }
-    if (selectedTopic !== linked.topic) next.delete('frame')
-    if (next.toString() !== params.toString()) setParams(next, { replace: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTopic, xRangeSec])
+    if (next.toString() === params.toString() && view === written.current) return
+    written.current = view
+    writtenAt.current = Date.now()
+    setParams(next, { replace: true, state: { view } })
+  }
+  useEffect(() => write.current(), [selectedTopic, xRangeSec, activeTab])
+  // Safari lets a page write its address 100 times in 30 s, and a slider moves
+  // more often: at once, then again after a pause.
+  useEffect(() => {
+    const timer = window.setTimeout(() => write.current(), writtenAt.current + 350 - Date.now())
+    return () => window.clearTimeout(timer)
+  }, [frame, view])
 
   useEffect(() => {
     let cancelled = false
@@ -204,7 +226,10 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   const numericColumns = useMemo(() => lines.map(l => l.label), [lines])
 
   // When the user picks an image topic, switch to the images tab.
+  const wasImage = useRef(isImageTopic)
   useEffect(() => {
+    if (wasImage.current === isImageTopic) return
+    wasImage.current = isImageTopic
     if (isImageTopic) setActiveTab('images')
     else if (activeTab === 'images') setActiveTab('plot')
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -217,6 +242,7 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   function selectTopic(name: string) {
     if (name !== selectedTopic) {
       setSelectedTopic(name)
+      setFrame(0)
       setShown(undefined)
       setDerived([])
     }
@@ -274,13 +300,13 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
     if (!selectedTopic && !bag.topics.some(t => t.name === topic)) {
       // Need a topic selected to render anything; pick the first
       // numeric-looking topic.
-      const first = bag.topics.find(t => !IMAGE_TYPES.has(t.message_type) && !undecodable.includes(t.name))
+      const first = bag.topics.find(t => t.message_count > 0 && !IMAGE_TYPES.has(t.message_type) && !undecodable.includes(t.name))
       if (first) setSelectedTopic(first.name)
     }
   }
 
   return (
-    <div>
+    <HeldView.Provider value={held}>
       <div
         style={{
           display: 'flex',
@@ -416,7 +442,7 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
           ) : (
             <>
               <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-                {(['plot', 'sync', 'images', 'scene'] as Tab[]).map(t => {
+                {TABS.map(t => {
                   const enabled =
                     t === 'plot' || (t === 'sync' && true) || (t === 'images' && isImageTopic) || t === 'scene'
                   return (
@@ -528,7 +554,13 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
                           {damagedLine(topicData.damaged)} To save the rest as a bag of its own, use Trim manually.
                         </div>
                       )}
+                      <Notes classic notes={[...topicData.notes ?? [], ...derivedNotes]} />
                       <SeriesPicker lines={lines} on={on} shown={shown} onShown={setShown} />
+                      {on.size > series.length && (
+                        <div style={{ fontSize: 12, color: '#8b949e', marginBottom: 8 }}>
+                          Charts for the first {series.length} of the {on.size} names picked above. Take some out to see the others.
+                        </div>
+                      )}
                       {derived.length > 0 && (
                         <DerivedList derived={derived} onRemove={id => setDerived(prev => prev.filter(d => d.id !== id))} />
                       )}
@@ -595,7 +627,8 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
                   bagId={bagId}
                   topic={selectedTopic}
                   totalFrames={selectedTopicInfo!.message_count}
-                  initialFrame={selectedTopic === linked.topic ? linked.frame : 0}
+                  initialFrame={frame}
+                  onFrame={setFrame}
                 />
               )}
 
@@ -729,9 +762,13 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
           onClose={() => setTrimRange(null)}
         />
       )}
-    </div>
+    </HeldView.Provider>
   )
 }
+
+// Where a topic opens: a camera's on its pictures.
+const firstTab = (bag: Bag, topic: string | null): Tab =>
+  (bag.topics.some(t => t.name === topic && IMAGE_TYPES.has(t.message_type)) ? 'images' : 'plot')
 
 function fromAddress(params: URLSearchParams, bag: Bag) {
   const name = params.get('topic')
@@ -741,6 +778,7 @@ function fromAddress(params: URLSearchParams, bag: Bag) {
     topic,
     range: topic && start >= 0 && end > start && end !== Infinity ? { start, end } : null,
     frame: Number(params.get('frame')) || 0,
+    tab: TABS.find(t => t === params.get('tab') && (t !== 'images' || firstTab(bag, topic) === t)) ?? firstTab(bag, topic),
   }
 }
 

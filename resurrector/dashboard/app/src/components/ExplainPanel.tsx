@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api, ExplainResult } from '../api'
 import { useBagFile } from '../lib/bagFile'
-import { count, fmtRate, fmtSec, fmtWindow, issueText } from '../lib/format'
+import { count, fmtRate, fmtSec, fmtWindow, issueText, whole } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { ExplainNote } from './ExplainNote'
 
@@ -130,7 +130,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
                 {result.evidence.topics.map(t => (
                   <tr key={t.topic} style={{ borderTop: '1px solid #21262d' }}>
                     <td style={{ padding: '4px 8px', color: '#58a6ff', fontFamily: 'monospace' }}>{t.topic}</td>
-                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>{t.count_in_window.toLocaleString()}</td>
+                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>{whole(t.count_in_window)}</td>
                     <td style={{ padding: '4px 8px', textAlign: 'right' }}>
                       {t.rate_in_window_hz != null ? fmtRate(t.rate_in_window_hz) : '—'}
                       {t.starts_sec != null && `, from ${fmtSec(t.starts_sec)}`}

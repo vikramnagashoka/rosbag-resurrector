@@ -174,6 +174,11 @@ export function bagLabel(bag: Pick<Bag, 'path' | 'label'>): string {
   return bag.label ?? (bag.path.split(/[/\\]/).pop() || bag.path)
 }
 
+// What stands after a bag's name in a list when its file isn't the one the list is about.
+export function fileNote(bag: Pick<Bag, 'missing' | 'changed'>): string {
+  return bag.missing ? ' (file missing)' : bag.changed ? ' (changed since its scan)' : ''
+}
+
 // GET /api/bags/{id}/decoders: topics whose message type has no decoder.
 // Every endpoint that reads their fields answers 422 `undecodable_topics`
 // until a folder of .msg definitions is loaded (POST /api/decoders).
@@ -209,6 +214,7 @@ export interface TopicDataResponse {
   limit?: number
   t_sec?: number[]     // of a page of rows: each one's time, seconds from the bag's start
   exact?: Record<string, (string | null)[]>    // integers too long for a JS number, as text
+  notes?: string[]     // what to know about the rows, such as messages that failed to decode
 }
 
 // One line to draw: seconds from the bag's start, and the recorded values.
@@ -232,6 +238,7 @@ export interface TopicSeriesResponse {
   damaged: { start_sec: number; end_sec: number }[]  // parts that can't be read; not in total or series
   file: string                // which version of the bag file this is from
   series: Record<string, SeriesLine>
+  notes?: string[]            // messages that failed to decode
 }
 
 // GET /api/bags/{id}/value: the message recorded nearest to a time, or nulls
@@ -262,6 +269,7 @@ export interface TopicStatsResponse {
   last_sec: number | null
   left_out: Record<string, string>
   fields: FieldStats[]
+  notes?: string[]
 }
 
 export interface SyncedDataResponse extends TopicDataResponse {
@@ -332,6 +340,8 @@ export interface DatasetVersion {
   created_at: string
   export_format: string
   bags: string[]              // paths
+  missing: string[]           // of them, those whose file is gone
+  changed: string[]           // and those with another recording in their place
   topics: string[] | null     // null: every topic of each bag
   sync: { method: string; tolerance_ms: number | null } | null
   downsample_hz: number | null
@@ -366,6 +376,7 @@ export interface SceneTopics {
   pointclouds: string[]
   images: string[]
   markers: string[]
+  silent: string[]   // those of the above without a message
 }
 
 export interface SceneTfEdge {
@@ -385,6 +396,7 @@ export interface SceneTfTree {
   static_count: number
   dynamic_count: number
   ignored: Record<string, number>   // child frame → its transforms with NaN or infinite numbers
+  left_out: string[]   // topics with transforms that aren't read, like /robot1/tf
 }
 
 // What a cloud or marker message is placed with: when it was recorded, and the
@@ -398,6 +410,7 @@ export interface ScenePointCloud extends SceneRecorded {
   frame_id: string
   time_ns: number
   n_points: number
+  n_recorded: number                           // `points` are some of these
   points: [number, number, number][]
   warning?: string
 }
@@ -484,8 +497,10 @@ export interface ExportLeftovers {
 // `*timestamp_sec` is the recorded time in epoch seconds.
 interface SearchHit {
   bag_id: number
-  bag_name: string
+  bag_name: string   // the bag's label in the Library
   bag_path: string
+  missing: boolean   // its file is gone: there is no picture to show
+  changed: boolean   // its file isn't the one whose frames were searched
   topic: string
 }
 
@@ -930,6 +945,7 @@ export interface TransformPreviewResponse {
   head?: Array<{ t_sec: number } & Record<string, unknown>>  // the first messages, as computed
   scalar?: number | string | boolean | null      // an aggregate's one value; data is empty then
   exact?: Record<string, (string | null)[]>      // head or scalar, integers too long for a JS number, as text
+  notes?: string[]
 }
 
 export interface CompareTopicsRequest {
@@ -949,7 +965,10 @@ export interface CompareSeriesResponse {
   bag_ids: number[]
   labels: string[]
   series: Record<string, SeriesLine>[]
+  totals: number[]            // messages per bag
+  downsampled: boolean[]      // per bag, as in TopicSeriesResponse
   diff?: SeriesLine & { column: string }
+  notes?: string[]
 }
 
 export interface SystemPaths {

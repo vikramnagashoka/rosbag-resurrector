@@ -17,11 +17,11 @@ import { api } from '../api'
 import { BagFile } from '../lib/bagFile'
 import SceneViewer from './SceneViewer'
 
-const topics = (over: object = {}) => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/lidar', '/depth'], images: ['/cam'], markers: [], ...over })
+const topics = (over: object = {}) => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/lidar', '/depth'], images: ['/cam'], markers: [], silent: [], ...over })
 beforeEach(() => {
   vi.spyOn(api, 'listSceneTopics').mockResolvedValue(topics())
-  vi.spyOn(api, 'getSceneTfTree').mockResolvedValue({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {} })
-  vi.spyOn(api, 'getScenePointCloud').mockResolvedValue({ frame_id: '', time_ns: 0, n_points: 0, points: [], t_sec: 0, transforms: null })
+  vi.spyOn(api, 'getSceneTfTree').mockResolvedValue({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, left_out: [] })
+  vi.spyOn(api, 'getScenePointCloud').mockResolvedValue({ frame_id: '', time_ns: 0, n_points: 0, n_recorded: 0, points: [], t_sec: 0, transforms: null })
   vi.spyOn(api, 'getCameraFrameAt').mockResolvedValue({ frame_index: 0, dt_ns: 0 } as never)
   vi.spyOn(api, 'getUrdfFromBag').mockResolvedValue({ urdf: '<robot/>', topic: '/robot_description' } as never)
   vi.spyOn(api, 'getUrdfByPath').mockResolvedValue({ urdf: '<robot/>', path: '/r.urdf' } as never)
@@ -45,6 +45,19 @@ it('keeps the part that was hidden and the one that was picked', async () => {
   rerender(scene('3'))
   await answered()
   expect(cloud()).toBe('')
+})
+
+it('says which transforms are not read, also where nothing is drawn', async () => {
+  // Would catch: "No /tf ..." for a bag with /robot1/tf, and not a word about it.
+  const tree = { time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, left_out: ['/robot1/tf'] }
+  vi.mocked(api.getSceneTfTree).mockResolvedValue(tree)
+  for (const t of [topics(), topics({ tf: [], pointclouds: [], images: [] })]) {
+    vi.mocked(api.listSceneTopics).mockResolvedValue(t)
+    const { container, unmount } = render(scene('1'))
+    await answered()
+    expect(container.textContent).toContain('/robot1/tf left out: only /tf and /tf_static are read.')
+    unmount()
+  }
 })
 
 it('keeps the robot model hidden', async () => {

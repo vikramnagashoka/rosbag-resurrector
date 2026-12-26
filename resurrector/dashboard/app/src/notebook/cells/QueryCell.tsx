@@ -4,6 +4,7 @@ import { useBagFile } from '../../lib/bagFile'
 import { cellText, count, fmtTimes, noMessages, scalarText } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
 import Messages from '../../components/Messages'
+import Notes from '../../components/Notes'
 import { isMac } from '../CopyCommand'
 import LineChart from './LineChart'
 
@@ -198,6 +199,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
           )}
         </div>
       )}
+      {!error && <Notes notes={resp?.notes} />}
     </div>
   )
 }

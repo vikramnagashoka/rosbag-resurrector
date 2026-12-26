@@ -49,14 +49,14 @@ const answers: Record<string, () => unknown> = {
   getTopicData: () => ({ topic: '/a', total: 2, downsampled: false, columns: ['timestamp_ns', 'data'], data: rows(), t_sec: [0, 1] }),
   previewTransform: () => ({ topic: '/a', label: `result ${file}`, total: 2, recorded: false, downsampled: false,
     data: [0, 1].map(i => ({ [`result ${file}`]: i })), t_sec: [0, 1] }),
-  compareTopicSeries: () => ({ labels: ['a', 'b'], series: [lines(), lines()] }),
+  compareTopicSeries: () => ({ labels: ['a', 'b'], series: [lines(), lines()], totals: [2, 2], downsampled: [false, false] }),
   getCameraFrameTime: () => ({ t_sec: Number(file), frames: 5 }),
   getCameraFrameAt: () => ({ frame_index: Number(file), dt_ns: 0 }),
-  getSceneTfTree: () => ({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {} }),
-  getScenePointCloud: () => ({ frame_id: 'm', time_ns: 0, n_points: 0, points: [] }),
+  getSceneTfTree: () => ({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, left_out: [] }),
+  getScenePointCloud: () => ({ frame_id: 'm', time_ns: 0, n_points: 0, n_recorded: 0, points: [] }),
   getSceneMarkers: () => ({ markers: [] }),
   getUrdfFromBag: () => ({ urdf: '<robot/>', topic: '/robot_description' }),
-  listSceneTopics: () => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/a'], images: ['/a'], markers: ['/a'] }),
+  listSceneTopics: () => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/a'], images: ['/a'], markers: ['/a'], silent: [] }),
   getFrameIndexStatus: () => ({ bag_id: 1, indexed: true, frame_count: 5, topics_indexed: ['/a'], topics_missing: [] }),
   searchFrames: () => ({ results: [], total: 0 }),
   explainTimeRange: () => ({
@@ -257,7 +257,7 @@ it('the 3D scene keeps what was hidden and picked', async () => {
   await settle()
   const clouds = vi.mocked(api.getScenePointCloud)
   expect(clouds.mock.lastCall![1]).toBe('/a')
-  vi.mocked(api.listSceneTopics).mockResolvedValue({ tf: ['/tf'], tf_static: [], pointclouds: ['/first', '/a'], images: ['/new'], markers: ['/a'] })
+  vi.mocked(api.listSceneTopics).mockResolvedValue({ tf: ['/tf'], tf_static: [], pointclouds: ['/first', '/a'], images: ['/new'], markers: ['/a'], silent: [] })
   file = '2'
   rerender(on(scene()))
   await settle()

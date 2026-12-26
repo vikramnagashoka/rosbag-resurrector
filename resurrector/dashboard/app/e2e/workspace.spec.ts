@@ -700,6 +700,50 @@ test.describe('classic Explorer', () => {
     await page.getByRole('button', { name: 'Delete bookmark halfway', exact: true }).click()
   })
 
+  test('a zoom in value stays when a bookmark is added, until the whole topic is back', async ({ page }) => {
+    // Would catch: a chart that jumps out again for the bookmark's line, or
+    // for more points of the stretch zoomed to; and one that stays zoomed in.
+    const values = () => page.locator('div:not([role=region]) > .js-plotly-plot')
+      .evaluate((el: any) => el._fullLayout.yaxis.range.map((v: number) => Math.round(v * 10)) as number[])
+    const drag = async (x: [number, number]) => {
+      const box = (await plotArea(page).boundingBox())!
+      await page.mouse.move(box.x + box.width * x[0], box.y + box.height * 0.4)
+      await page.mouse.down()
+      await page.mouse.move(box.x + box.width * x[1], box.y + box.height * 0.6, { steps: 8 })
+      await page.mouse.up()
+    }
+    await plot(page, '/ramp')
+    const whole = await values()
+    await drag([0.5, 0.5])   // up and down only
+    await expect.poll(values).not.toEqual(whole)
+    const near = await values()
+    expect(near[1] - near[0]).toBeLessThan((whole[1] - whole[0]) / 4)
+
+    await page.getByRole('button', { name: /Add bookmark/ }).first().click()
+    const dialog = page.getByRole('dialog', { name: 'Add bookmark' })
+    await dialog.getByLabel('Time (sec)').fill('10')
+    await dialog.getByLabel('Note').fill('kept near')
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    const remove = page.getByRole('button', { name: 'Delete bookmark kept near', exact: true })
+    await expect(remove).toBeVisible()
+    await page.waitForTimeout(300)
+    expect(await values()).toEqual(near)
+
+    const more = page.waitForResponse(/topics\/\/ramp\?.*start_sec=/)
+    await drag([0.45, 0.55])
+    await more
+    await expect(zoomed(page)).toBeVisible()
+    await page.waitForTimeout(300)
+    const nearer = await values()
+    expect(nearer[1] - nearer[0]).toBeLessThan((near[1] - near[0]) / 4)
+
+    const box = (await plotArea(page).boundingBox())!
+    await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2)
+    await expect(zoomed(page)).toHaveCount(0)
+    await expect.poll(values).toEqual(whole)
+    await remove.click()
+  })
+
   test('a bookmark by key at the pointer, and by button at a typed time', async ({ page }) => {
     // Would catch: a chart click as the only way to add one, which a keyboard
     // can't do, or the B typed in the search box opening the dialog.

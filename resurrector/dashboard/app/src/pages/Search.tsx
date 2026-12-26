@@ -7,6 +7,7 @@ import { useCliCommand } from '../lib/cliCommand'
 import { copyText } from '../lib/copyText'
 import { count } from '../lib/format'
 import { FIRST_SEARCH_NOTE, frameLink, matchCount, recordedText, secondsText, useSlow } from '../lib/frameSearch'
+import { useOnReturn } from '../lib/useOnReturn'
 import { useTitle } from '../lib/useTitle'
 import { isMac } from '../notebook/CopyCommand'
 
@@ -42,16 +43,14 @@ export default function Search() {
   const visionCap = useCapability('vision')
   const slow = useSlow(loading)
 
-  // Again when the window gets the focus: index-frames runs in a terminal.
-  useEffect(() => {
-    let cancelled = false
-    const ask = () => api.getSearchIndexStatus().then(
-      s => { if (!cancelled) { setStatus(s); setStatusError(null) } },
-      e => { if (!cancelled) setStatusError(String(e?.message ?? e)) })
-    void ask()
-    window.addEventListener('focus', ask)
-    return () => { cancelled = true; window.removeEventListener('focus', ask) }
-  }, [])
+  // Again when the page is back in front: index-frames runs in a terminal.
+  const askStatus = () => {
+    api.getSearchIndexStatus().then(
+      s => { setStatus(s); setStatusError(null) },
+      e => setStatusError(String(e?.message ?? e)))
+  }
+  useEffect(askStatus, [])
+  useOnReturn(askStatus)
 
   useEffect(() => {
     const search = searchFromUrl(params)
@@ -302,20 +301,31 @@ function ResultCard({ hit, frame, children }: { hit: FrameHit | ClipHit; frame: 
         overflow: 'hidden',
       }}
     >
-      <img
-        src={api.frameUrl(hit.bag_id, hit.topic, frame, 240)}
-        alt=""
-        style={{
-          width: '100%',
-          aspectRatio: '4/3',
-          objectFit: 'contain',
-          display: 'block',
-        }}
-      />
+      {hit.missing ? (
+        <div style={{ aspectRatio: '4/3', display: 'grid', placeItems: 'center', color: '#d29922', fontSize: 13 }}>
+          File missing
+        </div>
+      ) : (
+        <img
+          src={api.frameUrl(hit.bag_id, hit.topic, frame, 240)}
+          alt=""
+          style={{
+            width: '100%',
+            aspectRatio: '4/3',
+            objectFit: 'contain',
+            display: 'block',
+          }}
+        />
+      )}
       <div style={{ padding: 8, fontSize: 12, color: '#8b949e' }}>
         <div title={hit.bag_path} style={{ color: '#e1e4e8', fontWeight: 500, marginBottom: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {hit.bag_name}
         </div>
+        {(hit.missing || hit.changed) && (
+          <div style={{ color: '#d29922', marginBottom: 2 }}>
+            {hit.missing ? `It isn't at ${hit.bag_path} any more` : 'Changed since its frames were indexed'}
+          </div>
+        )}
         <div title={hit.topic} style={{ color: '#58a6ff', marginBottom: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {hit.topic}
         </div>

@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { describe, expect, it } from 'vitest'
 import {
   axisLabels, cellText, count, fmtDuration, fmtLength, fmtRate, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, scalarText, secText, shortNames, snapWindow,
@@ -83,6 +84,14 @@ describe('counts', () => {
   it('has one topic, and any other number of topics', () => {
     // Would catch: "1 topics · 1 msgs" and "1 version(s)".
     expect([count(1, 'topic'), count(0, 'topic'), count(12345, 'msg')]).toEqual(['1 topic', '0 topics', '12,345 msgs'])
+  })
+
+  it('writes them one way everywhere', () => {
+    // Would catch: "12.345" beside "12,345" on one page in a German browser.
+    const files = import.meta.glob('../**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true }) as Record<string, string>
+    const sources = Object.entries(files).filter(([name]) => !name.includes('.test.'))
+    expect(sources.length).toBeGreaterThan(80)
+    expect(sources.filter(([, text]) => /toLocaleString\(\)/.test(text)).map(([name]) => name)).toEqual([])
   })
 })
 

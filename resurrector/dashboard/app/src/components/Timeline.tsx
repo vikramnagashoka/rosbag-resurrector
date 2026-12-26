@@ -1,5 +1,5 @@
 import React from 'react'
-import { count, fmtRate, shortNames } from '../lib/format'
+import { count, fmtRate, shortNames, whole } from '../lib/format'
 
 interface Topic {
   name: string
@@ -82,7 +82,7 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
               }} />
             </div>
             <div style={{ width: '140px', fontSize: '11px', color: '#8b949e', textAlign: 'right', flexShrink: 0 }}>
-              {topic.message_count.toLocaleString()}
+              {whole(topic.message_count)}
               {topic.frequency_hz ? ` · ${fmtRate(topic.frequency_hz)}` : ''}
             </div>
           </div>

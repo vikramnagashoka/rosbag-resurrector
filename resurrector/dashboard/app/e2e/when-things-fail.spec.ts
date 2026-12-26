@@ -284,6 +284,15 @@ test('nothing is loaded from the internet', async ({ page, baseURL }) => {
   expect(await page.evaluate(async () => (await document.fonts.load('13px Geist')).length)).toBeGreaterThan(0)
 })
 
+test('the API pages list the endpoints while the internet does not answer', async ({ page, baseURL }) => {
+  // Would catch: a white /docs for as long as the request to the CDN hangs.
+  await page.route(url => !url.href.startsWith(baseURL!), () => { /* no answer */ })
+  for (const path of ['/docs', '/redoc']) {
+    await page.goto(path, { waitUntil: 'commit' })
+    await expect(page.locator('body'), path).toContainText('/api/bags/{bag_id}', { timeout: 10_000 })
+  }
+})
+
 test('a bag that is still being recorded is read now and then, not without a pause', async ({ page }) => {
   // Would catch: a read that finds the file changed asking for the bag again,
   // and that causing the next read, as fast as the server answers.

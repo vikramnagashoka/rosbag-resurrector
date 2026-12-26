@@ -10,7 +10,7 @@ import { describe, it, expect } from 'vitest'
 import * as THREE from 'three'
 import URDFLoader from 'urdf-loader'
 import {
-  drawPoints, framePose, markerNote, markersCenter, poseRobot, Poses, posesCentroid, posesThen, resolveFramePoses, rotation, sceneRoot,
+  cloudCount, drawPoints, framePose, markerNote, markersCenter, poseRobot, Poses, posesCentroid, posesThen, resolveFramePoses, rotation, sceneRoot,
   treeNote, unplaced,
 } from './sceneMath'
 import { SceneMarker, SceneTfTree, SceneTfEdge } from '../api'
@@ -40,7 +40,7 @@ function tree(roots: string[], frames: string[], edges: SceneTfEdge[]): SceneTfT
     roots,
     static_count: edges.filter(e => e.is_static).length,
     dynamic_count: edges.filter(e => !e.is_static).length,
-    ignored: {},
+    ignored: {}, left_out: [],
   }
 }
 
@@ -235,7 +235,7 @@ describe('posesCentroid', () => {
 const treeOf = (...edges: SceneTfEdge[]): SceneTfTree => {
   const frames = [...new Set(edges.flatMap(e => [e.parent_frame, e.child_frame]))]
   const children = new Set(edges.map(e => e.child_frame))
-  return { time_ns: 0, edges, frames, roots: frames.filter(f => !children.has(f)), static_count: 0, dynamic_count: edges.length, ignored: {} }
+  return { time_ns: 0, edges, frames, roots: frames.filter(f => !children.has(f)), static_count: 0, dynamic_count: edges.length, ignored: {}, left_out: [] }
 }
 
 describe('what has a frame of its own', () => {
@@ -261,6 +261,8 @@ describe('what has a frame of its own', () => {
     const tree = treeOf(edge('map', 'base'), edge('world', 'arm'))
     expect(treeNote(tree, resolveFramePoses(tree))).toBe('Nothing connects world, arm to map: not drawn.')
     expect(treeNote(treeOf(edge('map', 'base')), poses)).toBeNull()
+    expect(treeNote({ ...treeOf(), left_out: ['/robot1/tf', '/robot2/tf'] }, new Map())).toBe(
+      '/robot1/tf, /robot2/tf left out: only /tf and /tf_static are read.')
     expect(treeNote({ ...treeOf(edge('map', 'base')), ignored: { odom: 1200, arm: 1 } }, poses)).toBe(
       '1,201 transforms to odom, arm left out: NaN or infinite numbers. The one before holds on.')
   })
@@ -414,4 +416,10 @@ describe('a robot model', () => {
     poseRobot(robot, new Map())
     expect(at(robot)).toEqual([[0, 0, 0], [0, 0, 0.5], [1, 0, 0.5]])
   })
+})
+
+it('a thinned cloud says how many points were recorded', () => {
+  // Would catch: "7,500 pts" for a cloud of 30,000.
+  expect([cloudCount(7500, 30_000), cloudCount(30_000, 30_000), cloudCount(1, 1)])
+    .toEqual(['7,500 of 30,000 pts', '30,000 pts', '1 pt'])
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bagHealth } from './types'
+import { bagHealth, startingTopics } from './types'
 
 describe('bagHealth', () => {
   it.each([
@@ -17,4 +17,19 @@ describe('bagHealth', () => {
     // Would catch: a bag nobody has scored yet shown in red, as a score of 0.
     expect(bagHealth(bag)).toEqual({ tier, label, title })
   })
+})
+
+it('a new cell starts on a topic that has messages', () => {
+  // Would catch: "no messages in this bag" in a cell just opened, beside a
+  // topic with 4,000 of them.
+  const topic = (name: string, messageCount: number, type = 'std_msgs/msg/Float64') => ({ name, messageCount, messageType: type })
+  const nb = { undecodableTopics: ['/odd'], bagTopics: [
+    topic('/a_quiet', 0), topic('/b', 5), topic('/odd', 9), topic('/c', 7),
+    topic('/cam/a', 0, 'sensor_msgs/msg/Image'), topic('/cam/b', 2, 'sensor_msgs/msg/Image'),
+    topic('/pc/a', 0, 'sensor_msgs/msg/PointCloud2'), topic('/pc/b', 2, 'sensor_msgs/msg/PointCloud2'),
+  ] } as any
+  expect(startingTopics(nb, 'plot').slice(0, 2)).toEqual(['/b', '/c'])
+  expect(startingTopics(nb, 'plot')).toContain('/a_quiet')
+  expect(startingTopics(nb, 'plot')).not.toContain('/odd')
+  expect([startingTopics(nb, 'image'), startingTopics(nb, 'scene')]).toEqual([['/cam/b', '/cam/a'], ['/pc/b', '/pc/a']])
 })

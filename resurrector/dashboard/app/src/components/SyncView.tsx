@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { api, SyncedDataResponse } from '../api'
 import { useBagFile } from '../lib/bagFile'
+import { useKept } from '../lib/useKept'
 import SyncTable from './SyncTable'
 
 interface Props {
@@ -11,9 +12,9 @@ interface Props {
 }
 
 export default function SyncView({ bagId, availableTopics, undecodableTopics = [] }: Props) {
-  const [picked, setSelectedTopics] = useState<string[]>([])
+  const [picked, setSelectedTopics] = useKept<string[]>('sync.topics', [])
   const selectedTopics = picked.filter(t => availableTopics.includes(t))   // another file can have others
-  const [method, setMethod] = useState<'nearest' | 'interpolate' | 'sample_and_hold'>('nearest')
+  const [method, setMethod] = useKept<'nearest' | 'interpolate' | 'sample_and_hold'>('sync.method', 'nearest')
   const [data, setData] = useState<SyncedDataResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)

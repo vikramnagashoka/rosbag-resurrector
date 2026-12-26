@@ -7,7 +7,7 @@
 
 import * as THREE from 'three'
 import { SceneMarker, SceneRecorded, SceneTfTree } from '../api'
-import { count, secText } from '../lib/format'
+import { count, secText, whole } from '../lib/format'
 
 /** Frame → where it is in the scene. The first is the frame the scene is drawn from. */
 export type Poses = Map<string, THREE.Matrix4>
@@ -125,6 +125,7 @@ export function treeNote(tree: SceneTfTree, poses: Poses): string | null {
     missing.length && `Nothing connects ${list(missing)} to ${[...poses.keys()][0]}: not drawn.`,
     bad.length && `${count(bad.reduce((sum, [, n]) => sum + n, 0), 'transform')} to ${list(bad.map(([frame]) => frame))} left out: `
       + 'NaN or infinite numbers. The one before holds on.',
+    tree.left_out.length && `${list(tree.left_out)} left out: only /tf and /tf_static are read.`,
   ].filter(Boolean).join(' ') || null
 }
 
@@ -137,6 +138,10 @@ const SHAPES: Record<number, [number, number]> = {
   [ARROW]: [2, 2], [LINE_STRIP]: [2, 1], [LINE_LIST]: [2, 2], [CUBE_LIST]: [1, 1], [SPHERE_LIST]: [1, 1],
   [POINTS]: [1, 1], [TRIANGLE_LIST]: [3, 3], [ARROW_STRIP]: [2, 1],
 }
+// "7,500 of 30,000 pts": a big cloud is drawn thinned.
+export const cloudCount = (drawn: number, recorded: number) =>
+  (drawn < recorded ? `${whole(drawn)} of ${count(recorded, 'pt')}` : count(drawn, 'pt'))
+
 export const ofPoints = (m: SceneMarker) => m.type in SHAPES && (m.type !== ARROW || m.n_points > 0)
 
 const finite = (numbers: number[]) => numbers.every(Number.isFinite)

@@ -221,7 +221,7 @@
   padding: 7px 9px; font-size: 12.5px; color: var(--nb-text);
   cursor: pointer;
 }
-.nb-add-menu button:hover { background: #f1ebdf; }
+.nb-add-menu button:hover, .nb-add-menu button:focus-visible { background: #f1ebdf; }
 .nb-add-glyph { color: var(--nb-accent); font-size: 12px; }
 
 /* Rail "Scan folder" inline form */
@@ -287,7 +287,7 @@
   padding: 1px 5px; background: #fffdf9; min-width: 0; flex: 1;
 }
 .nb-folder-actions { display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity 0.12s ease; }
-.nb-folder-head:hover .nb-folder-actions { opacity: 1; }
+.nb-folder-head:hover .nb-folder-actions, .nb-folder-actions:focus-within { opacity: 1; }
 .nb-folder-btn {
   width: 20px; height: 20px; border-radius: 5px;
   border: 1px solid transparent; background: transparent;
@@ -1244,7 +1244,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 .nb-doc-code {
   font-family: var(--nb-font-mono); font-size: 12px;
   background: var(--nb-field-bg); border: 1px solid var(--nb-border-control);
-  border-radius: 4px; padding: 1px 6px; color: var(--nb-accent);
+  border-radius: 4px; padding: 1px 6px; color: var(--nb-accent); overflow-wrap: anywhere;
 }
 .nb-doc-block {
   background: var(--nb-field-bg); border: 1px solid var(--nb-border-control);

@@ -7,6 +7,7 @@ import { useAtRest } from '../../lib/useAtRest'
 import { ExplainNote } from '../../components/ExplainNote'
 import FirstFew from '../../components/FirstFew'
 import Messages, { TextFields } from '../../components/Messages'
+import Notes from '../../components/Notes'
 import LineChart, { Dot, TimeWindow } from './LineChart'
 import { SERIES_COLORS } from './series'
 
@@ -123,6 +124,7 @@ export default function PlotCell({
       <div className="nb-cell-loading">
         {resp.text.length ? `${topic} holds no numbers to plot. Its messages:` : `No numeric series to plot on ${topic}.`}
         {resp.text.length > 0 && <Messages bagId={bagId} topic={topic} />}
+        <Notes notes={resp.notes} />
         {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
         {leftOut && <div className="nb-plot-note">{leftOut}</div>}
       </div>
@@ -197,6 +199,7 @@ export default function PlotCell({
       {recorded.problem && (
         <div className="nb-plot-note" role="alert">Couldn’t read the value at the cursor: {recorded.problem}</div>
       )}
+      <Notes notes={resp.notes} />
       {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
       {leftOut && <div className="nb-plot-note">{leftOut}</div>}
       <TextFields key={topic} fields={resp.text} bagId={bagId} topic={topic} />

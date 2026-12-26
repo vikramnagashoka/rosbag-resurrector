@@ -10,9 +10,12 @@ export function noun(n: number, what: string): string {
 // What every cell says of a topic with no message to show.
 export const noMessages = (topic: string, where = 'this bag') => `${topic} has no messages in ${where}.`
 
+// "12,345", whatever the browser's language: one page writes numbers one way.
+export const whole = (n: number) => n.toLocaleString('en-US')
+
 // "1 message", "12,345 messages".
 export function count(n: number, what: string): string {
-  return `${n.toLocaleString('en-US')} ${noun(n, what)}`
+  return `${whole(n)} ${noun(n, what)}`
 }
 
 // A topic name in at most `max` characters: its middle goes first, since
