@@ -19,6 +19,8 @@ from unittest.mock import patch
 
 import pytest
 
+from mcap.writer import Writer
+
 from resurrector import BagFrame
 from resurrector.agent import tools
 from resurrector.ingest import convert
@@ -27,6 +29,7 @@ from resurrector.ingest.convert import (
     convert_to_mcap,
     needs_conversion,
 )
+from resurrector.ingest.parser import parse_bag
 from resurrector.ingest.scanner import scan_path
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 
@@ -176,6 +179,23 @@ def recorded_db3(bag: Path, holds_definitions: bool) -> Path:
             db.execute("UPDATE schema SET schema_version = 3, ros_distro = 'humble'")
             db.commit()
     return bag
+
+
+def recorded_ros1(path: Path, n: int, sec: int = 1_700_000_000, chunk: int = 1 << 20) -> Path:
+    """A ``.bag`` with ``n`` messages from ``sec`` on, at 100 Hz."""
+    from rosbags.rosbag1 import Writer
+    from rosbags.typesys import Stores, get_typestore
+
+    store = get_typestore(Stores.ROS1_NOETIC)
+    float64 = store.types["std_msgs/msg/Float64"]
+    path.unlink(missing_ok=True)
+    with Writer(path) as writer:
+        writer.chunk_threshold = chunk
+        topics = [writer.add_connection(t, float64.__msgtype__, typestore=store) for t in ("/v", "/w")]
+        for i in range(n):
+            message = store.serialize_ros1(float64(sec % 100 + i / 100), float64.__msgtype__)
+            writer.write(topics[i % 3 == 0], sec * 10**9 + i * 10**7, message)
+    return path
 
 
 def _empty_db(path: Path) -> Path:
@@ -378,6 +398,59 @@ class TestRos2:
         bag = db3_folder(folder, "trip_0.db3")
         (folder / "trip.db3.mcap").write_bytes(converter.sample.read_bytes())  # newer, not the same time
         assert BagFrame(bag).message_count
+
+
+class TestReplacedRecording:
+    """Would catch: a recording moved into the place of another opening as the
+    old one's MCAP copy, because it was recorded before that copy was made."""
+
+    @pytest.mark.parametrize("new", [(50, 1_700_000_000), (100, 1_700_000_001), (0, 0), (99, 1_700_000_000)],
+                             ids=["shorter", "later", "empty", "one message less"])
+    def test_an_older_bag_beside_mcap_converts_copy(self, tmp_path, monkeypatch, new):
+        monkeypatch.setenv("PATH", str(tmp_path))  # the [ros1] extra converts
+        bag, copy = recorded_ros1(tmp_path / "run.bag", 100), tmp_path / "run.mcap"
+        convert_to_mcap(bag, copy)
+        os.utime(copy)
+        assert parse_bag(bag).path == copy and [f.path.name for f in scan_path(tmp_path)] == ["run.bag"]
+        recorded_ros1(bag, *new)
+        os.utime(bag, (1_600_000_000, 1_600_000_000))
+        assert parse_bag(bag).path.name == "run.bag.mcap"
+        assert [f.path.name for f in scan_path(tmp_path)] == ["run.bag", "run.mcap"]
+        assert parse_bag(bag).get_metadata().message_count == new[0]
+
+    @pytest.mark.parametrize("record", [recorded_ros1, lambda bag, n: recorded_db3(bag, True)], ids=["bag", "db3"])
+    def test_a_copy_that_came_with_another_recording(self, tmp_path, monkeypatch, caplog, record):
+        monkeypatch.setenv("PATH", str(tmp_path))
+        bag = record(tmp_path / ("run.bag" if record is recorded_ros1 else "run"), 3)
+        monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # no converter here
+        copy = convert.converted_path(bag)
+        for start, opens in ((1_700_000_000, True), (1_700_000_005, False)):
+            with open(copy, "wb") as f:
+                w = Writer(f)
+                w.start()
+                channel = w.register_channel("/v", "cdr", w.register_schema("std_msgs/msg/Float64", "ros2msg", b"float64 data"))
+                for i in range(3):
+                    t = start * 10**9 + i * (10**7 if record is recorded_ros1 else 10**8)
+                    w.add_message(channel, t, b"\0\1\0\0" + bytes(8), t)
+                w.finish()
+            if opens:
+                assert parse_bag(bag).path == copy
+            else:
+                with pytest.raises(ConversionError):
+                    parse_bag(bag)
+        assert f"{copy.name} holds another recording than {bag.name}" in caplog.text
+
+    @pytest.mark.parametrize("n, chunk", [(0, 100), (1, 100), (1000, 100), (1000, 1 << 20)])
+    def test_the_index_of_a_bag_is_read_as_rosbags_reads_it(self, tmp_path, n, chunk):
+        from rosbags.rosbag1 import Reader
+
+        bag = recorded_ros1(tmp_path / "run.bag", n, chunk=chunk)
+        with Reader(bag) as reader:
+            times = [t for _, t, _ in reader.messages()]
+        assert convert._ros1_index(bag) == (n, min(times, default=0), max(times, default=0))
+        cut = tmp_path / "cut.bag"
+        cut.write_bytes(bag.read_bytes()[:-30])
+        assert convert._ros1_index(cut) is None
 
 
 class TestAgentTools:
