@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import '../styles/notebook.css'
-import { api, CapabilityMap, Bag, ApiError, bagLabel, bagState, UndecodableTopicInfo } from '../api'
+import { api, Bag, ApiError, bagLabel, bagState, UndecodableTopicInfo } from '../api'
 import {
   Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
   plottableTopics, imageTopics, pointcloudTopics, nothingFor, topicMessageCount,
@@ -23,6 +23,7 @@ import { useBagNow } from '../lib/useBagNow'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
 import { useTitle } from '../lib/useTitle'
+import { useCapabilityCheck } from '../components/InstallBanner'
 import ScanErrors from '../components/ScanErrors'
 import ScanProgress from '../components/ScanProgress'
 import AddBag from './AddBag'
@@ -104,7 +105,7 @@ export default function NotebookWorkspace() {
   // False once the browser refuses to keep notebooks (blocked or full).
   const [storageOk, setStorageOk] = useState(true)
   // Real system status for the rail footer (replaces the old fake bars).
-  const [caps, setCaps] = useState<CapabilityMap | null>(null)
+  const { caps, problem: capsProblem } = useCapabilityCheck()   // for the rail's footer
   const [copied, setCopied] = useState(false)
   // The link, on the page, when it couldn't be put on the clipboard.
   const [shareText, setShareText] = useState<string | null>(null)
@@ -204,15 +205,6 @@ export default function NotebookWorkspace() {
     navigate(`/n/${opened.openId}`, { replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hash, loading, loadError])
-
-  // Real capability status for the rail footer.
-  useEffect(() => {
-    let cancelled = false
-    api.getCapabilities()
-      .then(c => { if (!cancelled) setCaps(c) })
-      .catch(() => { /* footer degrades to "status unavailable" */ })
-    return () => { cancelled = true }
-  }, [])
 
   // ⌘K / Ctrl+K focuses the command bar from anywhere in the workspace.
   useEffect(() => {
@@ -789,7 +781,7 @@ export default function NotebookWorkspace() {
             <span className="nb-status-doctor">capabilities</span>
           </div>
           {capList.length === 0 ? (
-            <div className="nb-status-meta">{caps ? 'no capabilities reported' : 'checking…'}</div>
+            <div className="nb-status-meta">{capsProblem ? `Couldn’t check: ${capsProblem}` : 'checking…'}</div>
           ) : (
             <>
               <div className="nb-status-bar">

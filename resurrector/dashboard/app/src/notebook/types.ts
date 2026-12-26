@@ -15,7 +15,9 @@ export interface Cell {
   topic?: string
   topics?: string[]
   frame?: number
+  // search cell; unset = the slider's own start
   query?: string
+  minSimilarity?: number
   // transform cell: derived-series op on one topic column
   op?: string
   column?: string
@@ -134,6 +136,10 @@ export const OP_PARAM: Record<string, OpParam | undefined> = {
   shift: { name: 'periods', label: 'Periods', initial: 1, step: 1 },
 }
 
+// Where the search cell's similarity slider stands at first, and ends.
+export const LEAST_SIMILAR = 0.15
+export const MOST_SIMILAR = 0.5
+
 // What's typed for an op's number, or null: an empty field isn't a 0.
 export function typedNumber(typed: string): number | null {
   const n = Number(typed)
@@ -161,7 +167,8 @@ export function cellCommand(cell: Cell): string {
       return `bf.sync([${(cell.topics ?? []).map(t => `"${t}"`).join(', ')}]${options}).head()`
     }
     case 'image': return `bf["${cell.topic ?? '…'}"].frame(${cell.frame ?? 0})`
-    case 'search': return `search("${cell.query ?? ''}")`
+    case 'search':
+      return `search(${JSON.stringify(cell.query ?? '')}${cell.minSimilarity == null ? '' : `, min_similarity=${cell.minSimilarity}`})`
     case 'scene': return `bf["${cell.topic ?? '…'}"].scene()`
     case 'transform': {
       const t = cell.topic ?? '…'

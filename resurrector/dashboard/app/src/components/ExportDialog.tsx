@@ -46,6 +46,7 @@ function allExportsTitle(fixable: number, stuck: number): string {
 export default function ExportDialog({ bagId, availableTopics, undecodableTopics = [], imageTopics, onClose }: Props) {
   const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
+  const [presetsProblem, setPresetsProblem] = useState<string | null>(null)
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
   const lerobotCap = caps?.lerobot ?? null
@@ -92,7 +93,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     let cancelled = false
     api.listExportPresets()
       .then(ps => { if (!cancelled) setPresets(ps) })
-      .catch(() => { /* silent — presets are progressive enhancement */ })
+      .catch(e => { if (!cancelled) setPresetsProblem(String(e?.message ?? e)) })
     return () => { cancelled = true }
   }, [])
 
@@ -151,7 +152,9 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
       <div {...dialog} aria-label="Export data" style={dialogStyle} onClick={e => e.stopPropagation()}>
         <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 16 }}>Export Data</h2>
 
-        {/* Preset dropdown — appears only if presets loaded successfully */}
+        {presetsProblem && (
+          <div role="alert" style={{ fontSize: 12, color: '#f85149', marginBottom: 16 }}>No presets: {presetsProblem}</div>
+        )}
         {presets.length > 0 && (
           <div style={{ marginBottom: 16 }}>
             <label htmlFor={presetId} style={labelStyle}>Preset</label>

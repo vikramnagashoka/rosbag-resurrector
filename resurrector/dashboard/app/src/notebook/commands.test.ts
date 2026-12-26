@@ -52,6 +52,7 @@ describe('parseCommand', () => {
     { type: 'image', topic: '/cam', frame: 7 },
     { type: 'scene', topic: '/points' },
     { type: 'search', query: 'gripper' },
+    { type: 'search', query: 'a "red, or blue" box', minSimilarity: 0.25 },
     { type: 'transform', topic: '/imu', op: 'moving_average', column: 'x', params: { window: 9 } },
     { type: 'transform', topic: '/imu', op: 'abs', column: 'x' },
     { type: 'transform', topic: '/imu', expression: 'pl.col("a,b") * 2' },
@@ -104,7 +105,7 @@ describe('parseCommand', () => {
     'bf.sync(["/imu", "/odom"], engine="streaming")',
   ])('refuses an argument it can’t use: %s', text => {
     // Would catch: a cell that ignores part of the command without a word.
-    expect(problemOf(text)).toMatch(/supports|takes no arguments|only once|choose the bags/)
+    expect(problemOf(text)).toMatch(/supports|takes no arguments|only once|choose the bags|is a number/)
   })
 
   it('leaves words, unfinished commands and free expressions alone', () => {

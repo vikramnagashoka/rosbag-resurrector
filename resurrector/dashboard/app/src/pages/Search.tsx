@@ -305,7 +305,7 @@ function ResultCard({ hit, frame, children }: { hit: FrameHit | ClipHit; frame: 
         style={{
           width: '100%',
           aspectRatio: '4/3',
-          objectFit: 'cover',
+          objectFit: 'contain',
           display: 'block',
         }}
       />

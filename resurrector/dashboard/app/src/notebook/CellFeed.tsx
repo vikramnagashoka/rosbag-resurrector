@@ -160,7 +160,7 @@ export default function CellFeed(props: Props) {
               <SearchCell
                 bagId={bagId}
                 bagPath={allBags.find(b => b.id === bagId)?.path}
-                query={cell.query} onOpenFrame={onOpenFrame} onRuntime={rt} onPatch={patch}
+                query={cell.query} minSimilarity={cell.minSimilarity} onOpenFrame={onOpenFrame} onRuntime={rt} onPatch={patch}
               />
             )
             break

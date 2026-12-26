@@ -52,6 +52,7 @@ export default function ExportDialog({
 }) {
   const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
+  const [presetsProblem, setPresetsProblem] = useState<string | null>(null)
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
   const lerobotCap = caps?.lerobot ?? null
@@ -89,7 +90,7 @@ export default function ExportDialog({
     let cancelled = false
     api.listExportPresets()
       .then(ps => { if (!cancelled) setPresets(ps) })
-      .catch(() => { /* presets are progressive enhancement */ })
+      .catch(e => { if (!cancelled) setPresetsProblem(String(e?.message ?? e)) })
     return () => { cancelled = true }
   }, [])
 
@@ -120,6 +121,7 @@ export default function ExportDialog({
       <div {...dialog} aria-label="Export data" className="nb-modal nb-export" onClick={e => e.stopPropagation()}>
         <h2 className="nb-panel-title">Export data</h2>
 
+        {presetsProblem && <div role="alert" className="nb-export-hint">No presets: {presetsProblem}</div>}
         {presets.length > 0 && (
           // A div, not a wrapping <label>: the notes below must not become
           // part of the select's name.

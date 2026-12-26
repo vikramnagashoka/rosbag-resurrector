@@ -885,6 +885,7 @@ test.describe('Frame search results', () => {
     const card = page.locator('a[href*="frame="]')
     await expect(card).toContainText('8.0 s to 10.8 s (2.8 s, 15 frames)')
     await expect(card.locator('img')).toHaveAttribute('src', /\/frame\/80\?/)
+    await expect(card.locator('img')).toHaveCSS('object-fit', 'contain')
     await expect(card).toHaveAttribute('href', /frame=80$/)
     expect(mock.searches.at(-1)!.get('clip_duration')).toBe('3.5')
   })
@@ -952,6 +953,20 @@ test.describe('Frame search results', () => {
     expect(mock.searches.at(-1)!.get('q')).toBe('a forklift')
   })
 
+  test('notebook cell: a kept search runs when the capability check fails', async ({ page, request }) => {
+    // Would catch: a cell that shows its query and nothing else, and
+    // "checking…" in the rail for ever.
+    await mockFrameSearch(page, request)
+    await page.route('**/api/system/capabilities', route => route.fulfill({ status: 500, json: { detail: 'It broke.' } }))
+    await withCameras(page)
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.nb-status-meta')).toHaveText('Couldn’t check: It broke.')
+    await page.locator('.nb-cmd-input').fill('search("a red box")')
+    await page.locator('.nb-cmd-input').press('Enter')
+    await expect(page.locator('.nb-search-controls [role=status]')).toHaveText('Showing the best 24 of 28 matching frames')
+  })
+
   test('notebook cell: how many matched, the rest on request, and the slider decides on the server', async ({ page, request }) => {
     // Would catch: "24 frames matched" when 28 did, an epoch time, and a
     // camera left out of the search without a word.
@@ -980,6 +995,13 @@ test.describe('Frame search results', () => {
     await expect(cards).toHaveCount(15)
     expect(mock.searches.at(-1)!.get('q')).toBe('a red box')
     expect(mock.searches.at(-1)!.get('min_similarity')).toBe('0.25')
+    // The whole picture: the edges of a wide one were cut off.
+    await expect(cards.first().locator('img')).toHaveCSS('object-fit', 'contain')
+
+    // Would catch: the slider back at 0.15 after a reload, and 28 results for 15.
+    await expect(page.locator('.nb-cell-cmd')).toHaveText('search("a red box", min_similarity=0.25)')
+    await page.reload()
+    await expect(count).toHaveText('15 matching frames', { timeout: 10_000 })
 
     mock.fail = NO_MODEL
     await page.locator('.nb-search-row .nb-search-go').click()
@@ -1400,6 +1422,14 @@ async function openClassicExportDialog(page: Page): Promise<Locator> {
   await expect(modal).toBeVisible()
   return modal
 }
+
+test('both export dialogs say why there are no presets', async ({ page }) => {
+  // Would catch: a dialog without its preset picker, and no word about it.
+  await page.route('**/api/export-presets', route => route.fulfill({ status: 500, json: { detail: 'It broke.' } }))
+  for (const open of [openNotebookExportDialog, openClassicExportDialog]) {
+    await expect((await open(page)).getByRole('alert')).toHaveText('No presets: It broke.')
+  }
+})
 
 test.describe('Export dialog with LeRobot format', () => {
   test('notebook dialog disables sync and relabels the rate as fps', async ({ page }) => {

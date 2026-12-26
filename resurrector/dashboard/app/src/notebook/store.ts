@@ -55,7 +55,7 @@ const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.is
 const listOf = <T,>(is: (v: unknown) => v is T) => (v: unknown): v is T[] => Array.isArray(v) && v.every(is)
 
 const CELL_FIELDS: { [K in Exclude<keyof Cell, 'id' | 'type'>]: (v: unknown) => boolean } = {
-  topic: isText, topics: listOf(isText), frame: isNumber, query: isText,
+  topic: isText, topics: listOf(isText), frame: isNumber, query: isText, minSimilarity: isNumber,
   op: isText, column: isText, expression: isText,
   params: v => !!v && typeof v === 'object' && Object.values(v).every(isNumber),
   bagPaths: listOf(isText), method: isText, toleranceMs: isNumber, anchor: isText,

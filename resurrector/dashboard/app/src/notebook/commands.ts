@@ -1,5 +1,5 @@
 import {
-  Cell, Notebook, OP_PARAM, nextCellId,
+  Cell, MOST_SIMILAR, Notebook, OP_PARAM, nextCellId,
   plottableTopics, imageTopics, pointcloudTopics,
 } from './types'
 
@@ -184,10 +184,15 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
   const search = /^search\((.*)\)$/s.exec(typed)
   if (search) {
     if (!imageTopics(nb).length) return { problem: 'This bag has no camera topics to search.' }
-    const read = readArgs(search[1], 'search', ['query'])
+    const read = readArgs(search[1], 'search', ['query', 'min_similarity'])
     if (!read || 'problem' in read) return read
     const query = readString(read.args.query)
-    return query === null ? { problem: 'Put what to look for in quotes: search("a red cup")' } : cell({ type: 'search', query })
+    if (query === null) return { problem: 'Put what to look for in quotes: search("a red cup")' }
+    const least = read.args.min_similarity
+    const minSimilarity = least === undefined ? undefined : readNumber(least)
+    return minSimilarity === null || minSimilarity! < 0 || minSimilarity! > MOST_SIMILAR
+      ? { problem: `min_similarity is a number from 0 to ${MOST_SIMILAR}, such as min_similarity=0.25.` }
+      : cell({ type: 'search', query, minSimilarity })
   }
 
   const health = /^(?:bf)?\.health(?:_report)?\((.*)\)$/s.exec(typed.replace(/\.report\(\)$/, ''))
