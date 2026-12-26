@@ -330,7 +330,10 @@ class DatasetManager:
                 ``ValueError``).
             UnreadableBagError: A bag isn't an MCAP file, or was cut off
                 mid-write (also a ``ValueError``).
-            ValueError: A negative ``sync_config.tolerance_ms``, a rate that
+            TypeError: One text where a list belongs (``topics``, ``tags``),
+                or a ``metadata`` field that isn't text.
+            ValueError: No bags, a negative ``sync_config.tolerance_ms``, an
+                anchor that isn't one of a bag's topics, a rate that
                 isn't above 0 (for LeRobot, a whole number), a time that
                 isn't one or is negative, bags of a LeRobot version that take
                 different topics, or episodes with an action and no
@@ -353,12 +356,13 @@ class DatasetManager:
                 downsample_hz=50,
             )
         """
-        from resurrector.core.export import EXPORT_FORMATS, check_fps
+        from resurrector.core.export import EXPORT_FORMATS, check_fps, warn_unused
         from resurrector.core.sync import SYNC_METHODS, effective_tolerance_ms
         from resurrector.core.transforms import check_rate
 
         check_name("version", version)
         self._check_new_version(dataset_name, version)
+        _check_given(bag_refs, [topics, action_topics, *(br.topics for br in bag_refs)], metadata)
         # Each of these would otherwise be stored and fail only at export.
         missing = [br.path for br in bag_refs if not user_path(br.path).exists()]
         format_ok = export_format in EXPORT_FORMATS
@@ -377,12 +381,6 @@ class DatasetManager:
             check_rate(downsample_hz, "The downsample rate")
             if export_format == "lerobot":
                 check_fps(downsample_hz, "--downsample (downsample_hz)")
-        if export_format not in ("lerobot", "rlds") and action_topics:
-            logger.warning("Action topics only apply to lerobot and rlds versions, so %s does nothing here.",
-                           ", ".join(action_topics))
-        if export_format == "lerobot" and sync_config:
-            logger.warning("A LeRobot version aligns its topics to its own frame grid, so the sync "
-                           "settings do nothing here.")
 
         self._release()  # opening the bags can take a while
         config = {
@@ -408,27 +406,20 @@ class DatasetManager:
             "export_format": export_format,
             "downsample_hz": downsample_hz,
         }
-        _check_version_topics(config)
+        counts = _check_version_topics(config)
+        warn_unused(
+            export_format, max(counts), sync=sync_config is not None, task=metadata.task if metadata else None,
+            action_topics=action_topics,
+            version_bags=[Path(br.path).name for br, n in zip(bag_refs, counts) if n == 1],
+        )
         self._reopen()
         dataset_id = self._check_new_version(dataset_name, version)  # as it is now
-
-        meta_dict = {}
-        if metadata:
-            meta_dict = {
-                "description": metadata.description,
-                "license": metadata.license,
-                "citation": metadata.citation,
-                "tags": metadata.tags,
-                "robot_type": metadata.robot_type,
-                "environment": metadata.environment,
-                "task": metadata.task,
-            }
 
         vid = next_id(self.conn, "dataset_version_id_seq", "dataset_versions")
         self.conn.execute("""
             INSERT INTO dataset_versions (id, dataset_id, version, config_json, metadata_json, export_format)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, [vid, dataset_id, version, json.dumps(config), json.dumps(meta_dict), export_format])
+        """, [vid, dataset_id, version, json.dumps(config), json.dumps(vars(metadata) if metadata else {}), export_format])
 
         self.conn.execute(
             "UPDATE datasets SET updated_at = current_timestamp WHERE id = ?",
@@ -547,7 +538,7 @@ class DatasetManager:
             out = mgr.export_version("pick-place", "1.0", "./datasets")
             print(out)            # ./datasets/pick-place/1.0
         """
-        from resurrector.core.dataset_readme import generate_dataset_readme
+        from resurrector.core.dataset_readme import generate_dataset_readme, read_metadata
         from resurrector.core.export import (
             export_about,
             export_names,
@@ -571,7 +562,7 @@ class DatasetManager:
 
         recorded = json.loads(ver["config_json"])
         config, notes = _settings_used(recorded)
-        metadata = json.loads(ver["metadata_json"]) if ver["metadata_json"] else {}
+        metadata = read_metadata(json.loads(ver["metadata_json"] or "{}"))
         if not metadata.get("description") and ds["description"]:
             metadata["description"] = ds["description"]
         export_format = config.get("export_format", "parquet")
@@ -630,6 +621,7 @@ class DatasetManager:
                 manifest=manifest,
                 listing=about,
                 no_data=no_data,
+                not_synced=[i for i, (_, chosen) in enumerate(episodes) if len(chosen) < 2],
             )
 
         self._store_manifest(ver["id"], manifest)
@@ -689,7 +681,7 @@ class DatasetManager:
 
             no_data = export_rlds(
                 episodes, output_path, sync=synced, task=task, action_topics=action_topics,
-                on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
+                metadata=metadata, on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
             return skipped_by_bag(episodes), no_data
 
         # One directory per bag: exported into one directory, every bag
@@ -955,14 +947,46 @@ def _check_lerobot_topics(config: dict[str, Any]) -> None:
         )
 
 
-def _check_version_topics(config: dict[str, Any]) -> None:
-    """Raise if one of a new version's bags can't be read, has no such
-    time range, or lacks a topic, or if its episodes would have no observation
-    beside the action."""
+def _check_given(bag_refs: list[BagRef], topic_lists: list, metadata: DatasetMetadata | None) -> None:
+    """Raise for no bags, and for a value of the wrong type: it would fail
+    the export, or be read as its letters."""
+    from resurrector.core.export import check_topic_list
+
+    if not bag_refs:
+        raise ValueError(NO_BAGS)
+    for topics in topic_lists:
+        check_topic_list(topics)
+    for name, value in (vars(metadata) if metadata else {}).items():
+        if value is None:
+            continue
+        if name == "tags":
+            if not isinstance(value, (list, tuple)) or not all(isinstance(t, str) for t in value):
+                raise TypeError(f"The metadata's tags must be a list of texts, not {value!r}.")
+        elif not isinstance(value, str):
+            raise TypeError(f"The metadata's {name} must be text, not {value!r}.")
+
+
+NO_BAGS = "The version has no bags. Give it at least one: bag_refs=[BagRef(...)] (--bag)."
+
+
+def _check_anchor(config: dict[str, Any], ref: dict[str, Any], topics: list[str]) -> None:
+    """Raise if the topic a bag's others are synced to isn't one of ``topics``."""
+    anchor = (config.get("sync_config") or {}).get("anchor")
+    if anchor and config.get("export_format") != "lerobot" and len(topics) > 1 and anchor not in topics:
+        raise ValueError(
+            f"The version syncs to {anchor}, which isn't one of the topics it takes from "
+            f"{ref['path']} ({', '.join(topics)}). Create a version with that topic in it, or another anchor."
+        )
+
+
+def _check_version_topics(config: dict[str, Any]) -> list[int]:
+    """How many topics a new version takes from each bag. Raises if a bag
+    can't be read, has no such time range, or lacks a topic or the anchor, or
+    if the episodes would have no observation beside the action."""
     from resurrector.core.export import check_times, with_action_topics
 
     _check_lerobot_topics(config)
-    unknown = []
+    unknown, counts = [], []
     for ref in config["bag_refs"]:
         bf = _open_bag(ref)
         # Its own times and length: a slice's are shorter.
@@ -973,10 +997,13 @@ def _check_version_topics(config: dict[str, Any]) -> None:
         if missing:
             unknown.append((ref["path"], missing, bf.topic_names))
         else:
-            with_action_topics(chosen, config["action_topics"], config["export_format"],
-                               config["sync_config"] is not None)
+            chosen = with_action_topics(list(dict.fromkeys(chosen)), config["action_topics"], config["export_format"],
+                                        config["sync_config"] is not None)
+            _check_anchor(config, ref, chosen)
+            counts.append(len(chosen))
     if unknown:
         raise InvalidDatasetVersionError(unknown_topics=unknown)
+    return counts
 
 
 def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple["BagFrame", list[str]]]:
@@ -987,6 +1014,8 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     """
     from resurrector.core.export import check_export, check_topics, with_action_topics
 
+    if not config["bag_refs"]:  # one from before that was checked
+        raise ValueError(NO_BAGS)
     _check_lerobot_topics(config)
     export_format = config.get("export_format", "parquet")
     sync_cfg = config.get("sync_config")
@@ -1007,12 +1036,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
         topics = check_export(bf, topics, export_format, config.get("downsample_hz"), anchor=anchor)
         check_topics(bf, actions)
         topics = with_action_topics(topics, actions, export_format, sync_cfg is not None)
-        if anchor and export_format != "lerobot" and len(topics) > 1 and anchor not in topics:
-            raise ValueError(
-                f"The version syncs to {anchor}, which isn't one of the topics it takes from "
-                f"{ref['path']} ({', '.join(topics)}), so nothing was exported. Create a "
-                f"version with that topic in it, or another anchor."
-            )
+        _check_anchor(config, ref, topics)
         episodes.append((bf, topics))
     return episodes
 

@@ -71,6 +71,7 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
+from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
 from resurrector.core.topic_names import free_name, renamed, safe_names
 from resurrector.core.transforms import check_rate
@@ -1356,6 +1357,36 @@ def with_action_topics(
             f"the action ({', '.join(dict.fromkeys(action_topics))}). Sync the topics (--sync nearest, sync=True)."
         )
     return topics
+
+
+def warn_unused(
+    format: str, n_topics: int, *, sync: bool, synced: bool = True, split_strategy: str = "time",
+    task: str | None = None, action_topics: Sequence[str] | None = None, version_bags: Sequence[str] | None = None,
+) -> None:
+    """One warning for the export options given that an export of ``n_topics``
+    topics doesn't use. For a dataset version, ``version_bags`` are its bags
+    with fewer than two topics, and ``n_topics`` is the most a bag has."""
+    unused = []
+    if format not in ("lerobot", "rlds"):
+        only = "{} only applies to the lerobot and rlds formats"
+        if task:
+            unused.append(only.format("task") + (
+                ", so it is only on the README and card" if version_bags is not None else ""))
+        if action_topics:
+            unused.append(only.format("action_topics"))
+    if sync and format == "lerobot":
+        unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
+    elif sync and not synced:
+        unused.append("sync_method only applies with sync=True")
+    elif sync and n_topics == 1:  # with none, the export fails and says that
+        unused.append("sync needs two topics or more")
+    elif sync and version_bags:
+        unused.append(f"sync needs two topics or more, and there is one from {some(version_bags)}")
+    if split_strategy != "time":
+        unused.append("split_strategy only applies with a split")
+    if unused:
+        logger.warning("Not used in this %s: %s.", "export" if version_bags is None else "version's data",
+                       "; ".join(unused))
 
 
 def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:

@@ -65,6 +65,7 @@ from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
     LeRobotFrameShapeError,
     MissingExtraError,
 )
+from resurrector.core.export_listing import some
 from resurrector.core.streaming import concat_chunks, quietly
 from resurrector.core.topic_names import renamed, safe_names
 
@@ -778,17 +779,13 @@ def _check_same_features(bags: Sequence[tuple[str, dict[str, dict[str, str]]]]) 
                 said.append(f"has {topic} at {b['image size']} instead of {a['image size']}")
             else:
                 lacks, extra = [f for f in a if f not in b], [f for f in b if f not in a]
-                said += [f"lacks {_some(lacks)} on {topic}"] if lacks else []
-                said += [f"also has {_some(extra)} on {topic}"] if extra else []
+                said += [f"lacks {some(lacks)} on {topic}"] if lacks else []
+                said += [f"also has {some(extra)} on {topic}"] if extra else []
         if said:
             differences.append((bag, said))
     if differences:
         same = [t for t in want if all(have.get(t) == want[t] for _, have in bags)]
         raise EpisodeMismatchError(first, differences, same)
-
-
-def _some(names: Sequence[str], n: int = 5) -> str:
-    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
 
 
 @contextlib.contextmanager
@@ -1015,13 +1012,13 @@ def write_lerobot(
         if rounded:
             logger.warning(
                 "LeRobot keeps numbers as float32, about seven digits. That rounds these fields: %s. Export to "
-                "Parquet to keep them exact.", _some(list(rounded)),
+                "Parquet to keep them exact.", some(list(rounded)),
             )
         if not_finite:
             logger.warning(
                 "The recording has NaN, infinity or a number beyond float32's 3.4e38 in %s, and so the dataset has "
                 "NaN or infinity there. LeRobot's mean and std of such a field are NaN, which turns every value it "
-                "normalizes into NaN. Leave that topic out if you don't need it.", _some(list(not_finite)),
+                "normalizes into NaN. Leave that topic out if you don't need it.", some(list(not_finite)),
             )
 
         try:

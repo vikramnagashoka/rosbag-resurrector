@@ -66,7 +66,15 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from resurrector.core.dataset_readme import has_checksum, loading_code, was_edited, with_checksum
+from resurrector.core.dataset_readme import (
+    cell,
+    citation_section,
+    has_checksum,
+    loading_code,
+    read_metadata,
+    was_edited,
+    with_checksum,
+)
 from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
 from resurrector.core.output_folder import exports_in, note_written, read_listing, settled, some
 from resurrector.core.paths import user_path
@@ -162,10 +170,9 @@ def read_dataset_config(dataset_dir: str | Path) -> tuple[dict[str, Any], dict[s
     """
     raw = _load_json(user_path(dataset_dir) / "dataset_config.json")
     config = raw.get("config")
-    metadata = raw.get("metadata")
     return (
         config if isinstance(config, dict) else raw,
-        metadata if isinstance(metadata, dict) else {},
+        read_metadata(raw.get("metadata")),
     )
 
 
@@ -525,7 +532,7 @@ def build_dataset_card(
 
     # --- YAML frontmatter (what HF renders into the dataset header) ------
     # JSON strings are YAML strings: a tag such as "a: b" stays one.
-    tags = list(dict.fromkeys(["robotics", "ros2", "rosbag", *map(str, metadata.get("tags") or [])]))
+    tags = list(dict.fromkeys(["robotics", "ros2", "rosbag", *metadata.get("tags", [])]))
     fm = [
         "---",
         *(_license_lines(license) if license else []),
@@ -563,7 +570,7 @@ def build_dataset_card(
     overview = [("Format", ", ".join(f"`{f}`" for f in (formats if len(formats) > 1 and not config else [export_format])))]
     for label, key in (("Robot", "robot_type"), ("Task", "task"), ("Environment", "environment")):
         if metadata.get(key):
-            overview.append((label, str(metadata[key]).replace("|", "\\|")))
+            overview.append((label, cell(metadata[key])))
     overview.append(("License", license or "none given: ask the author before you use this data"))
     # An export from before 0.10.0 left no record of its bags and topics;
     # what it holds is counted below instead of "0".
@@ -656,8 +663,7 @@ def build_dataset_card(
                 "",
             ]
 
-    if metadata.get("citation"):
-        body += ["## Citation", "", "```", str(metadata["citation"]).strip(), "```", ""]
+    body += citation_section(metadata)
 
     # Load snippet. A LeRobot v3 dataset (episode metadata, MP4 cameras)
     # isn't a plain HF table; LeRobot's own loader is the way in.

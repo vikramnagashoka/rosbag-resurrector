@@ -111,6 +111,27 @@ def was_edited(text: str) -> bool:
     return _checksum(text[:line.start()] + text[line.end():]) != line[1]
 
 
+def read_metadata(stored: Any) -> dict[str, Any]:
+    """A version's stored metadata: texts, and a list of them as ``tags``.
+    Before 0.10.0 any type was stored, such as one tag as a text."""
+    def text(value) -> str:
+        return "" if value is None else str(value)
+
+    return {
+        k: text(v) if k != "tags" else [text(t) for t in (v if isinstance(v, list) else [v] if v else [])]
+        for k, v in (stored if isinstance(stored, dict) else {}).items()
+    }
+
+
+def cell(value: Any) -> str:
+    """``value`` as one cell of a Markdown table."""
+    return " ".join(str(value).split()).replace("|", "\\|")
+
+
+def citation_section(metadata: dict[str, Any]) -> list[str]:
+    return ["## Citation", "", "```", metadata["citation"].strip(), "```", ""] if metadata.get("citation") else []
+
+
 def generate_dataset_readme(
     output_path: Path,
     dataset_name: str,
@@ -120,6 +141,7 @@ def generate_dataset_readme(
     manifest: dict[str, str],
     listing: dict[str, Any] | None = None,
     no_data: Sequence[int] = (),
+    not_synced: Sequence[int] = (),
 ) -> Path:
     """Generate a README.md in the export directory.
 
@@ -134,6 +156,8 @@ def generate_dataset_readme(
             (``.resurrector-export.json``): which topic each file holds.
         no_data: Places in ``bag_refs`` of the bags with no messages to
             export, which have no episode.
+        not_synced: Places of the bags that only one topic is taken from,
+            so ``sync_config`` has nothing to align there.
 
     Returns:
         Path to the generated README.md.
@@ -162,17 +186,10 @@ def generate_dataset_readme(
         lines.extend([metadata["description"], ""])
 
     # Metadata table
-    meta_rows = []
-    if metadata.get("robot_type"):
-        meta_rows.append(f"| Robot | {metadata['robot_type']} |")
-    if metadata.get("task"):
-        meta_rows.append(f"| Task | {metadata['task']} |")
-    if metadata.get("environment"):
-        meta_rows.append(f"| Environment | {metadata['environment']} |")
-    if metadata.get("license"):
-        meta_rows.append(f"| License | {metadata['license']} |")
-    if metadata.get("tags"):
-        meta_rows.append(f"| Tags | {', '.join(metadata['tags'])} |")
+    rows = {"Robot": metadata.get("robot_type"), "Task": metadata.get("task"),
+            "Environment": metadata.get("environment"), "License": metadata.get("license"),
+            "Tags": ", ".join(metadata.get("tags") or [])}
+    meta_rows = [f"| {name} | {cell(value)} |" for name, value in rows.items() if value]
 
     if meta_rows:
         lines.extend([
@@ -183,17 +200,19 @@ def generate_dataset_readme(
             *meta_rows,
             "",
         ])
+    lines.extend(citation_section(metadata))
 
     # Source bags
     from resurrector.core.dataset import bag_folder_names
     from resurrector.core.export import listed_prefixes, topic_of_file
+    from resurrector.core.export_listing import some
     from resurrector.core.sync import effective_tolerance_ms
 
     folders = None if one_dataset else bag_folder_names(bag_refs)
     lines.extend(["## Source Bags", ""])
     episode = 0
     for i, ref in enumerate(bag_refs):
-        path = re.split(r"[/\\\\]", ref.get("path", "?"))[-1]
+        path = _bag_name(ref)
         if one_dataset and i in no_data:
             line = f"- `{path}` (no messages to export, so no episode)"
         elif one_dataset:
@@ -234,12 +253,17 @@ def generate_dataset_readme(
     if is_lerobot:
         lines.extend(_lerobot_config_lines(output_path, downsample_hz, bool(no_data)))
     else:
-        if sync_cfg:
+        if sync_cfg and len(not_synced) == len(bag_refs):
+            lines.append("- **Sync**: none, as one topic has nothing to align to")
+        elif sync_cfg:
             lines.append(f"- **Sync method**: `{sync_cfg['method']}`")
             tolerance = effective_tolerance_ms(sync_cfg["method"], sync_cfg.get("tolerance_ms"))
             lines.append("- **Sync tolerance**: " + ("no limit" if tolerance is None else f"`{tolerance}ms`"))
             if sync_cfg.get("anchor"):
                 lines.append(f"- **Anchor topic**: `{sync_cfg['anchor']}`")
+            if not_synced:
+                single = some([f"`{_bag_name(bag_refs[i])}`" for i in not_synced])
+                lines.append(f"- **Not synced**, as there is only one topic from it: {single}")
         if downsample_hz:
             lines.append(f"- **Downsampled to**: `{downsample_hz}Hz`")
     lines.append("")
@@ -302,6 +326,10 @@ def generate_dataset_readme(
     # dataset export crash hard on Windows.
     readme_path.write_text(with_checksum("\n".join(lines)), encoding="utf-8")
     return readme_path
+
+
+def _bag_name(ref: dict[str, Any]) -> str:
+    return re.split(r"[/\\]", ref.get("path", "?"))[-1]
 
 
 def _bound(value: str | float | None) -> str:

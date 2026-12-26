@@ -1270,7 +1270,7 @@ class BagFrame:
             # Writes ./splits/train/, ./splits/val/, ./splits/test/
         """
         from resurrector.core.export import (
-            Exporter, apply_topic_filter, check_topic_list, check_topics, resolve_preset,
+            Exporter, apply_topic_filter, check_topic_list, check_topics, resolve_preset, warn_unused,
         )
         from resurrector.core.splits import check_strategy, split_export
         from resurrector.core.sync import SYNC_METHODS
@@ -1323,8 +1323,8 @@ class BagFrame:
             check_strategy(split_strategy, resolved["format"] if split else "parquet")
         check_topics(self, action_topics or [])
         chosen = list(topic_names) if topic_names is not None else self.topic_names
-        self._warn_unused(
-            resolved["format"], n_topics=len({*chosen, *actions}), sync=bool(sync or sync_method),
+        warn_unused(
+            resolved["format"], len({*chosen, *actions}), sync=bool(sync or sync_method),
             synced=resolved["sync"], split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
         )
 
@@ -1358,25 +1358,6 @@ class BagFrame:
             action_topics=action_topics or (),
             overwrite=overwrite,
         )
-
-    @staticmethod
-    def _warn_unused(format: str, *, n_topics: int, sync: bool, synced: bool, split_strategy: str,
-                     task: str | None, action_topics: list[str] | None) -> None:
-        """One warning for the export options given that this export doesn't use."""
-        unused = []
-        if format not in ("lerobot", "rlds"):
-            unused += [f"{name} only applies to the lerobot and rlds formats"
-                       for name, value in (("task", task), ("action_topics", action_topics)) if value]
-        if sync and format == "lerobot":
-            unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
-        elif sync and not synced:
-            unused.append("sync_method only applies with sync=True")
-        elif sync and n_topics == 1:  # with none, the export fails and says that
-            unused.append("sync needs two topics or more")
-        if split_strategy != "time":
-            unused.append("split_strategy only applies with a split")
-        if unused:
-            logger.warning("Not used in this export: %s.", "; ".join(unused))
 
     def __repr__(self) -> str:
         return (
