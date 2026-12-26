@@ -104,12 +104,24 @@ def quietly(items: Iterable[_T]) -> Iterator[_T]:
         yield item
 
 
-def for_expression(df: pl.DataFrame) -> pl.DataFrame:
-    """``df`` to run a polars expression on: UInt64 columns as Int128, where
-    that type exists. In UInt64 ``0 - 1`` is 18446744073709551615, and any
-    value of 2**63 or more compared with ``-1`` is null."""
-    wide = [c for c, dtype in df.schema.items() if dtype == pl.UInt64]
-    return df.with_columns(pl.col(wide).cast(pl.Int128)) if wide and hasattr(pl, "Int128") else df
+_Table = TypeVar("_Table", pl.DataFrame, pl.LazyFrame)
+
+
+def for_expression(df: _Table) -> _Table:
+    """``df`` to run a polars expression on: whole numbers as Int128. In 64
+    bits the sum of six clock times is negative, ``0 - 1`` in UInt64 is
+    18446744073709551615, and polars says nothing of either."""
+    return df.with_columns(pl.selectors.integer().cast(pl.Int128))
+
+
+def fitting(values: pl.Series) -> pl.Series:
+    """Int128 values as Int64 or UInt64, which NumPy, Arrow and Pandas have too, where all of them fit."""
+    if values.dtype != pl.Int128:
+        return values
+    low, high = values.min() or 0, values.max() or 0
+    if -2**63 <= low and high < 2**63:
+        return values.cast(pl.Int64)
+    return values.cast(pl.UInt64) if low >= 0 and high < 2**64 else values
 
 
 def first_whole(values: pl.Series) -> int:

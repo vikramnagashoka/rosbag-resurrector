@@ -9,8 +9,11 @@ out without a word. Every value here is compared with the one written.
 from __future__ import annotations
 
 import json
+import math
+import re
 import subprocess
 import sys
+from itertools import accumulate
 
 import numpy as np
 import polars as pl
@@ -21,7 +24,7 @@ from resurrector.agent import tools
 from resurrector.core import export as export_module
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.transforms import apply_polars_expression, iter_downsample_temporal
+from resurrector.core.transforms import apply_polars_expression, evaluate_message_filter, filter_message, iter_downsample_temporal
 from resurrector.ingest.indexer import BagIndex, index_bag
 from resurrector.ingest.scanner import scan_path
 from tests.fixtures.typed_bag import FLOAT, write_typed_bag
@@ -154,3 +157,82 @@ def test_numpy_and_pandas_say_when_a_gap_rounds_them(tmp_path, caplog):
     caplog.clear()
     view.to_pandas()
     assert "ids.1" in caplog.text
+
+
+CLOCK = 1_700_000_010_000_000_000
+WHOLE = {
+    "timestamp_ns": [CLOCK + i * 10**7 for i in range(2001)], "i": [2**60 + i for i in range(2001)],
+    "u": [2**63 + i for i in range(2001)], "s": [i % 5 for i in range(2001)], "b": [i % 2 == 0 for i in range(2001)],
+}
+T, I, U, S, B = WHOLE.values()
+
+
+@pytest.mark.parametrize("expression, value", [
+    ('pl.col("timestamp_ns").sum()', sum(T)), ('pl.col("i").sum()', sum(I)), ('pl.col("u").sum()', sum(U)),
+    ('pl.col("i").cum_sum()', list(accumulate(I))), ('pl.col("i") * 16', [i * 16 for i in I]),
+    ('16 * pl.col("i")', [i * 16 for i in I]), ('pl.col("i").mul(other=16)', [i * 16 for i in I]),
+    ('pl.col("i") ** 2', [i * i for i in I]), ('pl.col("i").pow(2)', [i * i for i in I]),
+    ('pl.col("i").pow(exponent=2)', [i * i for i in I]), ('pl.col("s") ** 3', [float(s**3) for s in S]),
+    ('pl.col("i") ** 3', [float(i) ** 3 for i in I]), ('2 ** (pl.col("s") + 60)', [2.0 ** (s + 60) for s in S]),
+    ('pl.col("i").product()', math.inf), ('(pl.col("s") * 0 + 2).head(100).product()', 2.0**100),
+    ('-pl.col("i")', [-i for i in I]), ('-pl.col("u")', [-u for u in U]), ('pl.col("s").neg()', [-s for s in S]),
+    ('pl.col("i").len() - 5000', -2999), ('pl.col("i").count().sub(5000)', -2999), ('pl.col("b").sum() - 5000', -3999),
+    ('pl.sum_horizontal("b", "b") - 3', [2 * b - 3 for b in B]), ('pl.col("u").diff()', [None] + [1] * 2000),
+    ('pl.col("u") - pl.col("u").max()', [u - U[-1] for u in U]), ('pl.col("i") // 3', [i // 3 for i in I]),
+    ('pl.col("i") % 7', [i % 7 for i in I]), ('pl.col("i").arg_max()', 2000), ('pl.col("u").arg_max()', 2000),
+    ('pl.col("u").arg_min()', 0), ('pl.col("u")', U), ('pl.col("i").mean()', pytest.approx(sum(I) / 2001, rel=1e-12)),
+    ('pl.col("i").rolling_sum_by("timestamp_ns", "20000000i")', [I[0], *map(sum, zip(I, I[1:]))]),
+    ('pl.col("s").rolling_max_by(by=pl.col("timestamp_ns"), window_size="10000000i")', S),
+    ('pl.when(pl.col("b")).then(pl.col("i") * 100)', [i * 100 if b else None for i, b in zip(I, B)]),
+    # These depend on how many bits the field has.
+    ('(pl.col("s") - 1).bitwise_count_ones().min()', 0), ('pl.col("s").bitwise_count_zeros().max()', 32),
+    ('pl.col("i").reinterpret(signed=False)', I), ('pl.col("s").upper_bound()', 2**31 - 1),
+    ('pl.col("s").ewm_mean_by("timestamp_ns", half_life="10000000i").head(2)', [0.0, 0.5]),
+])
+def test_an_expression_counts_as_python_does(expression, value):
+    """Would catch: a sum of 2,001 clock times of 7499110447442502656, of 3401700020010000000000."""
+    table = pl.DataFrame(WHOLE, schema_overrides={"u": pl.UInt64, "s": pl.Int32})
+    got = apply_polars_expression(table, expression)
+    assert (got.to_list() if isinstance(value, list) else got[0]) == value
+    # Only what 64 bits don't hold has a type that NumPy lacks.
+    whole = [v for v in (value if isinstance(value, list) else [value]) if type(v) is int] or [0]
+    fits = -2**63 <= min(whole) and max(whole) < 2**63 or min(whole) >= 0 and max(whole) < 2**64
+    assert (got.dtype != pl.Int128) == fits
+
+
+@pytest.mark.parametrize("where, holds", [
+    ("n * 16 > 0", True), ("n + n < 0", False), ("-n < 0", True), ("n.neg() < 0", True), ("n.mul(16) < n", False),
+    ("n ** 2 > n", True), ("n.pow(2) < 0", False), ("n ** 3 > n", True), ("n - 2 * n < 0", True)])
+@pytest.mark.parametrize("kind", ["int64", "uint64"])
+def test_a_condition_counts_as_python_does(tmp_path, kind, where, holds):
+    """The same in the bridge's filter and find_events. Would catch: a counter of 2**60 that times 16 is 0."""
+    path = write_typed_bag(tmp_path / "n.mcap", {"/t": ("acme_msgs/msg/N", f"{kind} n\n")},
+                           [(i * STEP, "/t", {"n": 2**60 + i}) for i in range(20)])
+    found = tools.call("find_events", {"bag": str(path), "topic": "/t", "where": where})
+    assert sum(e["messages"] for e in found["events"]) == 20 * holds
+    names = re.sub(r"\bn\b", 'pl.col("n")', where)
+    assert evaluate_message_filter({"n": 2**60}, names) is holds
+
+
+@pytest.mark.parametrize("site", ["transform", "bridge", "find_events"])
+def test_a_crash_inside_polars_is_said_as_an_error(tmp_path, monkeypatch, site):
+    """Its PanicException isn't an Exception. Would catch: a server that hangs up instead of answering."""
+    def crash(*_a, **_k):
+        raise pl.exceptions.PanicException("not implemented")
+
+    path = write_typed_bag(tmp_path / "n.mcap", {"/t": ("acme_msgs/msg/N", "int64 n\n")}, [(0, "/t", {"n": 1})])
+    table = pl.DataFrame({"n": [1]})
+    monkeypatch.setattr(pl.LazyFrame, "collect", crash)
+    if site == "transform":
+        with pytest.raises(ValueError, match="not implemented"):
+            apply_polars_expression(table, 'pl.col("n") + 1')
+    elif site == "bridge":
+        passes, why = filter_message({"n": 1}, 'pl.col("n") > 0')
+        assert not passes and "not implemented" in why
+    else:
+        monkeypatch.undo()
+        whole = pl.DataFrame.select
+        monkeypatch.setattr(pl.DataFrame, "select", lambda self, *a, **k: (
+            crash() if len(a) == 2 and a[0] == "timestamp_ns" else whole(self, *a, **k)))
+        error = tools.call("find_events", {"bag": str(path), "topic": "/t", "where": "n > 0"})["error"]
+        assert error["code"] == "bad_expression" and "not implemented" in error["message"]

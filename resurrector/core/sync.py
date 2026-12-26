@@ -1006,7 +1006,7 @@ def _streaming_schema(
     float column is Float64, with NaN (never null) where a row has no
     match or the source value is null. Under ``interpolate`` Boolean
     columns are widened too (interpolation yields fractions; boundary
-    ``hold`` values are cast to match). Anchor columns keep their dtype.
+    ``sample_and_hold`` values are cast to match). Anchor columns keep their dtype.
     """
     out: dict[str, pl.DataType] = {}
     as_float: list[str] = []

@@ -86,8 +86,8 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 - **Dashboard scans** skip a link that leads out of the folders the dashboard
   may read (`RESURRECTOR_ALLOWED_ROOTS`) and name it. Bags indexed from the
   command line can be read wherever they are.
-- **Sync**: a tolerance you pass limits every method, `hold` and
-  `interpolate` too. Without one, `nearest` uses 50 ms and the others have
+- **Sync**: a tolerance you pass limits every method,
+  `sample_and_hold` and `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was
   recorded, and takes in text and list fields. Dataset versions made before
   0.10.0 keep the rules they were made with.
@@ -156,6 +156,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   infinite values apart from missing ones. Small topics are drawn exactly
   as recorded, and a missing value is a gap in the line. The value at the
   cursor is the one the bag recorded there, on a topic of any length.
+- Expressions count in 128 bits, in the Query cell, bridge filters and
+  `find_events`: a sum of clock times or a 64-bit counter times 16 is exact.
+  The product of a whole column, and powers of 3 and more, are floats.
 - Values have as many digits as tell them apart: a latitude of 47.3977120
   isn't 47.40. Tables keep every digit of a 64-bit counter or a clock, and a
   rate under 1 Hz isn't 0.
@@ -164,7 +167,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   what you type, arguments by name too, or names the one it can't use.
 - Small print in the notebook has a contrast of 4.5:1 or better.
 - The 3D view draws clouds, markers and the robot model where the bag's
-  transforms had them, z up, at the time shown. Markers made of points are
+  transforms had them, z up. A cloud or marker recorded at another time than
+  the one shown says when, and is placed where it was then; a transform with
+  NaN in it is left out, and named. Markers made of points are
   drawn (lines, triangles, dots, cubes, spheres, arrows), up to Max points.
   It says what it can't place or draw, and why. The last of 300 clouds of
   2 MB shows in 0.3 s, was 7.7 s.
@@ -409,7 +414,8 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   sends the ID of an earlier one gets a 409 with `kind: index_rebuilt`.
 - Bad input is a 400, 404 or 422 that names the value.
 - The scene routes take `t_sec`, seconds from the bag's start, and
-  `/scene/markers` takes `max_points`. Exports take `sync_method`, and
+  `/scene/markers` takes `max_points`. Clouds and markers come with their
+  own `t_sec` and the `transforms` of that time. Exports take `sync_method`, and
   `/api/bridge/start` takes `topics` and `loop`.
 
 ## [0.9.0] — 2026-11-25

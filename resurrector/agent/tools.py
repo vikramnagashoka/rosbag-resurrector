@@ -2408,6 +2408,8 @@ class _NoNaN:
 
         if not isinstance(side, pl.Expr):
             return side
+        if not side.meta.root_names():  # a pl.lit: the same for every message
+            return side.fill_nan(None) if pl.select(side).to_series().dtype.is_float() else side
 
         def clean(values):
             if not values.dtype.is_float():
@@ -2432,13 +2434,16 @@ class _NoNaN:
         return int((some & ~matched).sum())
 
 
-def _compile_row_wise(where: str, nan: _NoNaN):
-    """The checked expression for ``where``, and the fields it names."""
+def _compile_row_wise(where: str, nan: _NoNaN, schema=None):
+    """The checked expression for ``where``, and the fields it names. To run
+    it, compile it with the ``schema`` of the table."""
     import ast
 
     import polars as pl
 
-    from resurrector.core.transforms import TOO_DEEP, nan_matches_nothing, validate_polars_expression
+    from resurrector.core.transforms import (
+        TOO_DEEP, names_for, nan_matches_nothing, validate_polars_expression, whole_numbers_dont_wrap,
+    )
 
     if not where.strip():
         raise ToolError("bad_expression", "`where` is empty.", hint=_WHERE_HINT)
@@ -2468,8 +2473,10 @@ def _compile_row_wise(where: str, nan: _NoNaN):
                       and not a.value.startswith("^") and a.value != "*"]
 
     try:
+        if schema is not None:
+            tree = whole_numbers_dont_wrap(tree)
         expr = eval(compile(nan_matches_nothing(tree), "<where>", "eval"),  # noqa: S307 - sandboxed AST
-                    {"__builtins__": {}, "pl": pl, "_no_nan": nan.wrap}, {})
+                    {"__builtins__": {}, "pl": pl, "_no_nan": nan.wrap, **names_for(schema)}, {})
     except Exception as e:  # noqa: BLE001
         raise ToolError("bad_expression", f"{type(e).__name__}: {e}", hint=_WHERE_HINT) from e
     if not isinstance(expr, pl.Expr):
@@ -2524,7 +2531,7 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     open_start: int | None = None
     open_last: int | None = None
     open_count = 0
-    schema = None  # of the last chunk, as the expression saw it
+    schema = None  # of the last chunk, which the expression was compiled for
 
     def close():
         nonlocal total, open_start, open_last, open_count
@@ -2545,15 +2552,14 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
         for chunk in _field_chunks(bf, info, s_ns, stop_ns, names, empty):
             ctx.tick(seen, info.message_count, "find_events")
             seen += chunk.height
-            chunk = for_expression(chunk)
-            if schema not in (None, chunk.schema):
-                # polars keeps the types an expression first ran on.
-                expr, names = _compile_row_wise(where, nan)
-            schema = chunk.schema
+            table = for_expression(chunk)
+            if schema != table.schema:
+                schema = table.schema
+                expr, names = _compile_row_wise(where, nan, schema)
             try:
                 # A scalar predicate still describes every message in the chunk.
-                mask_s = chunk.select("timestamp_ns", expr.alias("_m"))["_m"]
-            except Exception as ex:  # noqa: BLE001
+                mask_s = table.select("timestamp_ns", expr.alias("_m"))["_m"]
+            except (Exception, pl.exceptions.PanicException) as ex:  # noqa: BLE001
                 types = ", ".join(f"{n} is {_kind(chunk.schema[n])}" for n in names[:10])
                 raise ToolError("bad_expression", f"{type(ex).__name__}: {str(ex).split(chr(10))[0]}",
                                 hint=f"{types}. Text needs quotes; bools compare to true or false."
