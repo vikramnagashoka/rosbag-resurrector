@@ -70,7 +70,9 @@ export default function DensityRibbon({
     const z2d: number[][] = []
     const hoverTexts: string[][] = []
     // The middle of each bin, no two of them written the same.
-    const at = fmtTimes(sample?.bins.map((_, i, all) => ((i + 0.5) / all.length) * dur) ?? [], 2)
+    const middle = sample?.bins.map((_, i, all) => ((i + 0.5) / all.length) * dur) ?? []
+    const at = fmtTimes(middle, 2)
+    const lost = middle.map(sec => data.damaged.some(d => sec >= d.start_sec && sec < d.end_sec))
     for (const t of allTopics) {
       const info = data.density[t]
       const row = info.bins
@@ -79,15 +81,21 @@ export default function DensityRibbon({
       const max = Math.max(1, ...row)
       z2d.push(row.map(c => c / max))
       hoverTexts.push(
-        row.map((c, i) => `${plotText(t)}<br>${at[i]}<br>${count(c, 'msg')}`),
+        row.map((c, i) => `${plotText(t)}<br>${at[i]}<br>${lost[i] && !c ? 'damaged, can’t be read' : count(c, 'msg')}`),
       )
     }
     return { topics: allTopics, durationSec: dur, z: z2d, hover: hoverTexts }
   }, [data, highlightTopic])
 
   const shapes = useMemo(() => {
-    if (!zoomRangeSec || !data) return []
+    const damaged = (data?.damaged ?? []).map(d => ({
+      type: 'rect' as const, xref: 'x' as const, yref: 'paper' as const,
+      x0: d.start_sec, x1: d.end_sec, y0: 0, y1: 1,
+      line: { width: 0 }, fillcolor: 'rgba(248, 81, 73, 0.35)',
+    }))
+    if (!zoomRangeSec || !data) return damaged
     return [
+      ...damaged,
       {
         type: 'rect' as const,
         xref: 'x' as const,

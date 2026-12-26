@@ -905,7 +905,7 @@ def test_dashboard_answers_422_for_a_bag_damaged_since_the_scan(bag, client):
     """Would have caught: a 500 with nothing to act on."""
     assert client.post("/api/scan", params={"path": str(bag.parent)}).json()["indexed"] == 1
     damage(bag)
-    for url in ("health", "topics/a", "density", "sync?topics=/a,/b"):
+    for url in ("health", "topics/a", "sync?topics=/a,/b"):
         r = client.get(f"/api/bags/1/{url}")
         assert r.status_code == 422 and "is damaged" in r.json()["detail"], (url, r.text)
 
@@ -942,6 +942,21 @@ def test_a_plot_shows_what_reads_around_the_damage(client, twice):
     # One window clear of the damage has nothing to say about it.
     clear = client.get("/api/bags/1/topics/a", params={"layout": "series", "end_sec": got["damaged"][0]["start_sec"]})
     assert clear.json()["damaged"] == []
+
+
+def test_the_density_strip_counts_around_the_damage(bag, client, twice):
+    """Would catch: no density for a bag with one bad chunk, messages at the
+    edge of a damaged part counted twice or not at all, and a damaged part
+    that looks like a time when nothing was recorded."""
+    got = client.get("/api/bags/1/density", params={"bins": 100}).json()
+    assert [(d["start_sec"], d["end_sec"]) for d in got["damaged"]] == [
+        (pytest.approx(a, abs=0.002), pytest.approx(b, abs=0.002)) for a, b in twice]
+    for topic, row in got["density"].items():
+        bf = BagFrame(bag)
+        edges = [0, *(x for d in got["damaged"] for x in (d["start_sec"], d["end_sec"])), None]
+        good = sum(sum(len(c) for c in bf.time_slice(a, b)[topic].iter_chunks()) for a, b in zip(edges[::2], edges[1::2]))
+        assert row["total"] == sum(row["bins"]) == good > 0, topic
+    assert sum(not n for n in got["density"]["/a"]["bins"]) > 1
 
 
 def test_a_window_that_is_all_damaged_says_so(client, twice):

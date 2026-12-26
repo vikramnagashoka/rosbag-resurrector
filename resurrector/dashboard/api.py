@@ -60,6 +60,7 @@ from resurrector.core.paths import (
 )
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
+from resurrector.core.units import sec_to_ns
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.known_names import fields, only_known_names, only_these, text as text_field, unknown_name
 from resurrector.dashboard.origin_check import OriginCheck
@@ -3251,11 +3252,14 @@ def get_bag_density_api(
     topic: str | None = Query(default=None, description="Single topic; defaults to all"),
 ) -> dict[str, Any]:
     """Per-topic message-count histograms for the timeline ribbon.
+    ``damaged`` lists the parts of the bag that can't be read, in seconds
+    from its start: the counts are of the rest.
 
     Reuse the histogram while the recording version stays the same.
     """
     from resurrector.dashboard.cache import density_cache, file_version
     from resurrector.ingest.density import compute_density
+    from resurrector.ingest.parser import parse_bag
 
     bag = _indexed_bag(bag_id)
     if topic is not None and topic not in {t["name"] for t in bag["topics"]}:
@@ -3268,8 +3272,18 @@ def get_bag_density_api(
         return cached
 
     topics = None if topic is None else [topic]
-    result = compute_density(bag["path"], topics=topics, bins=bins)
-    response = {"bag_id": bag_id, "bins": bins, "density": result}
+
+    def read(start: float | None, end: float | None) -> dict[str, dict]:
+        window = [None if sec is None else parse_bag(bag["path"]).get_metadata().start_time_ns + sec_to_ns(sec)
+                  for sec in (start, end)]
+        return compute_density(bag["path"], topics, bins, *window)
+
+    (result, *others), damaged = _around_damage(read, None, None)
+    for part in others:
+        for name, counted in part.items():
+            result[name]["bins"] = [a + b for a, b in zip(result[name]["bins"], counted["bins"])]
+            result[name]["total"] += counted["total"]
+    response = {"bag_id": bag_id, "bins": bins, "density": result, "damaged": damaged}
     density_cache.set(cache_key, response)
     return response
 

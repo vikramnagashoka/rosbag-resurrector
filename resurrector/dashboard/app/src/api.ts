@@ -908,6 +908,8 @@ export interface DensityResponse {
   bag_id: number
   bins: number
   density: Record<string, DensityBucket>
+  // The parts of the bag that can't be read, in seconds from its start.
+  damaged: { start_sec: number; end_sec: number }[]
 }
 
 export interface TrimResponse extends ExportLeftovers {

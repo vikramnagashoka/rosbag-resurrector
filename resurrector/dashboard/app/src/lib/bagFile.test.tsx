@@ -62,7 +62,7 @@ const answers: Record<string, () => unknown> = {
   explainTimeRange: () => ({
     narrative: `about file ${file}`, source: 'rule_based', note: null, start_sec: 0, end_sec: 1,
     evidence: { totals: { messages_in_window: 1, active_topics: 1, silent_topics: [] }, topics: [], health_issues: [] } }),
-  getDensity: () => ({ bag_id: 1, bins: 1, density: { '/a': { bins: [1], start_time_ns: 0, end_time_ns: 1 } } }),
+  getDensity: () => ({ bag_id: 1, bins: 1, damaged: [], density: { '/a': { bins: [1], start_time_ns: 0, end_time_ns: 1 } } }),
   getBagDecoders: () => ({ undecodable: file === '1' ? [] : [{ topic: '/b' }] }),
   listAnnotations: () => ({ annotations: [] }),
   listScanJobs: () => ({ jobs: [] }),

@@ -160,6 +160,10 @@ test.describe('Explorer', () => {
       await expect(note).toContainText('from 14.000 s to 20.001 s')
       const drawn = await page.locator('div:not([role=region]) > .js-plotly-plot').evaluate((el: any) => [el.data[0].x[0], el.data[0].x.at(-1)])
       expect(drawn).toEqual([0, 13.99])
+      // Would catch: the strip of messages over time left out for such a bag.
+      const strip = page.getByRole('region', { name: 'Messages over time, per topic' }).locator('.js-plotly-plot')
+      await expect(strip).toBeVisible({ timeout: 15_000 })
+      expect(await strip.evaluate((el: any) => [el.layout.shapes[0].x0, el.layout.shapes[0].x1])).toEqual([14, 20.001])
 
       await page.getByRole('button', { name: 'Trim manually…' }).click()
       const dialog = page.getByRole('dialog', { name: 'Trim and export' })

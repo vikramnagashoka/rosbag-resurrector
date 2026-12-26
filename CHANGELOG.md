@@ -202,8 +202,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   for a new version, and see what each version holds.
 - A topic of text shows its messages, in the notebook and the Explorer.
 - Plot lines break where a topic was silent, and so does a line around a
-  damaged part of a bag; the rest is drawn. A health finding's time opens a
-  plot of that moment.
+  damaged part of a bag; the rest is drawn, and the Explorer's strip of
+  messages over time marks that part. A health finding's time opens a plot
+  of that moment.
 - Every point is at the time it was recorded, in overlays and with many fields
   too. What is drawn in part says so: 7,500 of 30,000 points of a cloud, or
   2,000 points for 20,002 messages.
