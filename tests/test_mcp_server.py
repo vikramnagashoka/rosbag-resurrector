@@ -11,6 +11,7 @@ the same server as a subprocess over stdio.
 
 from __future__ import annotations
 
+import inspect
 import base64
 import io
 import json
@@ -237,6 +238,15 @@ class TestCalls:
         if tools.REGISTRY[name].read_only:
             # Same process cache, so the second path reads what the first wrote.
             assert data == tools.call(name, args, tools.make_context(tmp_path / "out"))
+
+    async def test_a_null_argument_is_its_default(self, demo_bag, tmp_path):
+        """Hosts send null for the arguments a model leaves out. The SDK's own check refused ``limit: null``."""
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            for name, args in _calls(demo_bag, demo_bag.parent).items():
+                params = inspect.signature(tools.REGISTRY[name].fn).parameters
+                nulls = {k: None for k, p in params.items() if p.default is not p.empty}
+                if args and tools.REGISTRY[name].read_only:
+                    assert _ok(await c.call_tool(name, {**nulls, **args})) == _ok(await c.call_tool(name, args)), name
 
     async def test_get_frame_returns_the_jpeg_as_image_content(self, demo_bag, tmp_path):
         from PIL import Image

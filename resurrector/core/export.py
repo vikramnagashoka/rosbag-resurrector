@@ -1540,15 +1540,18 @@ def bag_label(bag_frame) -> str | Path:
 
 def check_topic_list(topics: Sequence[str] | None) -> None:
     """Raise TypeError for one name where a list of them belongs, which
-    would otherwise be read as its letters."""
+    would otherwise be read as its letters, and ValueError for a list with
+    none: only None is every topic."""
     if isinstance(topics, str):
         raise TypeError(f"topics must be a list of topic names, not one string: pass [{topics!r}].")
+    if isinstance(topics, (list, tuple, set, frozenset, dict)) and not topics:
+        raise ValueError("No topics selected. Name at least one, or leave topics out for all of them.")
 
 
 def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
     """Raise :class:`TopicNotFoundError` if any of ``topics`` isn't in the
     bag, or :class:`UndecodableTopicError` if one's fields can't be read."""
-    check_topic_list(topics)
+    check_topic_list(topics or None)
     available = bag_topic_names(bag_frame)
     known = set(available)
     missing = [t for t in topics if t not in known]

@@ -40,7 +40,13 @@ def user_path(path: str | os.PathLike) -> Path:
     notebook or a config passes it on, and opening it as is fails or, for
     an output, writes into a new folder named ``~``. A name that only
     starts with the character (``~$draft.mcap``) is left alone.
+
+    Raises:
+        ValueError: ``path`` is empty text, which Python reads as the
+            working folder: ``scan("")`` scanned it.
     """
+    if not os.fspath(path):
+        raise ValueError("The path is empty.")
     return Path(os.path.expanduser(path))
 
 
@@ -159,18 +165,36 @@ def resolve_allowed_roots() -> list[Path]:
     return list(dict.fromkeys(p for p in defaults if p is not None))
 
 
+def cannot_be_listed(path: str | os.PathLike, variable: str = ALLOWED_ROOTS_ENV) -> str | None:
+    """Why ``path`` can't be in a variable that lists paths, or None: they are
+    split at each ``:`` (``;`` on Windows), and a name can have one."""
+    if os.pathsep not in str(path):
+        return None
+    return (f"{path} has {os.pathsep!r} in its name, which separates the paths in {variable}. "
+            f"Rename it, or give the folder above it.")
+
+
+def _folder_of(path: str | os.PathLike) -> Path:
+    target = Path(path).resolve()
+    if not target.is_dir() and (target.exists() or target.suffix) and not _is_filesystem_root(target.parent):
+        target = target.parent
+    return target
+
+
+def how_to_allow(path: str | os.PathLike, start: str) -> str:
+    """The end of every text about a folder that isn't allowed: ``start`` ("Start
+    again with") and :func:`allowed_roots_with`, or why no setting can allow it."""
+    return cannot_be_listed(_folder_of(path)) or f"{start} {allowed_roots_with(path)}"
+
+
 def allowed_roots_with(path: str | os.PathLike) -> str:
     """``RESURRECTOR_ALLOWED_ROOTS`` with the folders allowed now and the one
     ``path`` is in, as this machine's shell sets it.
 
-    Every text that says how to allow a folder gives this. The variable
-    replaces the list, so "add the folder to it" took the home folder away
-    from whoever had not set it before.
+    The variable replaces the list, so "add the folder to it" took the home
+    folder away from whoever had not set it before.
     """
-    target = Path(path).resolve()
-    if not target.is_dir() and (target.exists() or target.suffix) and not _is_filesystem_root(target.parent):
-        target = target.parent
-    roots = dict.fromkeys([*resolve_allowed_roots(), target])
+    roots = dict.fromkeys(r for r in [*resolve_allowed_roots(), _folder_of(path)] if not cannot_be_listed(r))
     outer = [r for r in roots if not any(r != other and is_within(r, other) for other in roots)]
     return invocation.env_setting(ALLOWED_ROOTS_ENV, os.pathsep.join(map(str, outer)))
 
@@ -215,7 +239,8 @@ def validate_path(path_str: str | os.PathLike) -> Path:
     roots = resolve_allowed_roots()
     if not any(is_within(resolved, root) for root in roots):
         raise PathNotAllowedError(
-            str(resolved), reason="outside_roots", allowed_roots=roots, setting=allowed_roots_with(resolved))
+            str(resolved), reason="outside_roots", allowed_roots=roots,
+            how=how_to_allow(resolved, "To allow it as well, start again with"))
     return resolved
 
 

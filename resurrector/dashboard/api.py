@@ -51,14 +51,14 @@ from resurrector.core.exceptions import (
     UnreadableBagError,
 )
 from resurrector.core.paths import (
-    DB_PATH_ENV, HOME_ENV, allowed_roots_with, default_index_path, is_within, output_base,
+    DB_PATH_ENV, HOME_ENV, default_index_path, how_to_allow, is_within, output_base,
     resolve_allowed_roots, resurrector_home, user_path, validate_definitions_path, validate_path,
     working_folder,
 )
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.docs_page import add_docs
-from resurrector.dashboard.known_names import fields, only_known_names
+from resurrector.dashboard.known_names import fields, only_known_names, only_these, text as text_field
 from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.dashboard.same_index import SameIndex, check_index
 from resurrector.dashboard.series import (
@@ -212,6 +212,8 @@ def _validate_path(path_str: str, validate=validate_path) -> Path:
 
     See :func:`~resurrector.core.paths.resolve_allowed_roots` for the roots.
     """
+    if not str(path_str).strip():
+        raise HTTPException(400, "Enter a path.")  # it would be the folder the dashboard runs in
     try:
         return validate(_typed_path(path_str))
     except PathNotAllowedError as e:
@@ -509,7 +511,7 @@ def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[str, An
     Returns the indexed bag's id + path.
     """
     payload = fields(payload, "name", "duration_sec")
-    name = str(payload.get("name", f"demo_{int(__import__('time').time())}")).strip()
+    name = text_field(payload, "name", f"demo_{int(time.time())}").strip()
     try:
         duration_sec = float(payload.get("duration_sec", 5.0))
     except (TypeError, ValueError):
@@ -862,6 +864,7 @@ def _topics_asked(bag: dict[str, Any], names: str) -> list[str]:
 
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}")
 def get_topic_data(
+    request: Request,
     bag_id: int,
     topic_name: str,
     start_sec: float | None = None,
@@ -921,6 +924,7 @@ def get_topic_data(
     asked, topic_name = topic_name, _topic_called(bag, topic_name)
     if all(t["name"] != topic_name for t in bag["topics"]):
         if m := _FRAME_SUBROUTE.match(asked):
+            only_these(request, "width")
             return get_frame_image(
                 bag_id=bag_id,
                 topic_name=m.group("topic"),
@@ -928,10 +932,12 @@ def get_topic_data(
                 width=width,
             )
         if asked.endswith(_THUMB_SUBROUTE):
+            only_these(request)
             return get_topic_thumbnail(
                 bag_id=bag_id,
                 topic_name=asked.removesuffix(_THUMB_SUBROUTE),
             )
+    only_these(request, "start_sec", "end_sec", "limit", "offset", "max_points", "layout")
 
     from resurrector.dashboard.cache import (
         file_version, get_topic_cache, set_topic_cache, topic_cache_key,
@@ -1579,7 +1585,7 @@ def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     from resurrector.ingest.custom_decoders import load_decoders, loaded_paths
 
-    raw = str(fields(payload, "path").get("path") or "").strip()
+    raw = text_field(fields(payload, "path"), "path").strip()
     if not raw:
         raise HTTPException(400, "'path' is required: a folder of .msg files")
     target = _validate_path(raw, validate_definitions_path)
@@ -1655,7 +1661,7 @@ def export_bag(
 
     from resurrector.core.bag_frame import BagFrame
     bf = BagFrame(bag["path"])
-    topic_list = _topics_asked(bag, topics) if topics else None
+    topic_list = None if topics is None else _topics_asked(bag, topics)
     try:
         with _core_notes() as said:
             output_path = bf.export(
@@ -1791,7 +1797,7 @@ def _leads_outside(bag: Path) -> str | None:
         if not any(is_within(file, root) for root in roots):
             what = "it's a link" if file == bag else f"{file.name} is a link"
             return (f"{what} to {file.resolve()}, outside the folders the dashboard may read. Scan that folder "
-                    f"in a terminal, or start the dashboard again with {allowed_roots_with(file)}")
+                    f"in a terminal. {how_to_allow(file, 'Or start the dashboard again with')}")
     return None
 
 
@@ -1986,7 +1992,7 @@ def submit_scan_job(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     from resurrector.core.jobs import get_job_manager
 
-    path = fields(payload, "path").get("path")
+    path = text_field(fields(payload, "path"), "path")
     if not path:
         raise HTTPException(400, "'path' is required")
     # Checked up front so a bad path fails the request, not silently the job.
@@ -2413,10 +2419,10 @@ def create_annotation_api(
     ``t_sec``. Annotations show up as Plotly markers on the Explorer page
     and persist across reloads.
     """
-    fields(payload, "text", "t_sec", "timestamp_ns", "topic")
+    payload = fields(payload, "text", "t_sec", "timestamp_ns", "topic")
     if "text" not in payload or not ("timestamp_ns" in payload or "t_sec" in payload):
         raise HTTPException(400, "Body must include 'text' and 't_sec' (or 'timestamp_ns')")
-    text = str(payload["text"]).strip()
+    text, topic = text_field(payload, "text").strip(), text_field(payload, "topic") or None
     if not text:
         raise HTTPException(400, "Annotation text cannot be empty")
     field = "timestamp_ns" if "timestamp_ns" in payload else "t_sec"
@@ -2440,11 +2446,11 @@ def create_annotation_api(
         if not 0 <= ts <= _INT64_MAX:
             raise HTTPException(400, f"'{field}' is outside any time a recording can have.")
         aid = index.add_annotation(
-            bag_id, ts, text, topic=payload.get("topic"),
+            bag_id, ts, text, topic=topic,
         )
         return {"id": aid, "bag_id": bag_id, "timestamp_ns": ts,
                 **_note_time(ts, start, end), "text": text,
-                "topic": payload.get("topic")}
+                "topic": topic}
     finally:
         index.close()
 
@@ -2457,7 +2463,7 @@ def update_annotation_api(
 
     Returns 404 if the annotation id doesn't exist.
     """
-    text = str(fields(payload, "text").get("text", "")).strip()
+    text = text_field(fields(payload, "text"), "text").strip()
     if not text:
         raise HTTPException(400, "Annotation text cannot be empty")
     index = _get_index()
@@ -2515,18 +2521,19 @@ def create_dataset_api(payload: dict[str, Any]) -> dict[str, Any]:
     unique; collisions return 409, and a name that can't be a folder
     (``a/b``) 400.
     """
-    name = str(fields(payload, "name", "description").get("name", "")).strip()
+    payload = fields(payload, "name", "description")
+    name, description = text_field(payload, "name").strip(), text_field(payload, "description")
     if not name:
         raise HTTPException(400, "'name' is required")
     mgr = _get_dataset_manager()
     try:
         try:
-            ds_id = mgr.create(name, description=payload.get("description") or "")
+            ds_id = mgr.create(name, description=description)
         except DatasetExistsError as e:
             raise HTTPException(409, str(e))
         except ValueError as e:  # InvalidNameError
             raise HTTPException(400, str(e))
-        return {"name": name, "description": payload.get("description", ""), "id": ds_id}
+        return {"name": name, "description": description, "id": ds_id}
     finally:
         mgr.close()
 
@@ -2605,9 +2612,9 @@ def create_dataset_version_api(
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
 
-    fields(payload, "version", "bag_refs", "topics", "action_topics", "sync_config", "export_format", "downsample_hz",
-           "metadata")
-    version = str(payload.get("version", "")).strip()
+    payload = fields(payload, "version", "bag_refs", "topics", "action_topics", "sync_config", "export_format",
+                     "downsample_hz", "metadata")
+    version = text_field(payload, "version").strip()
     if not version:
         raise HTTPException(400, "'version' is required")
     if "bag_refs" not in payload:
@@ -2637,7 +2644,7 @@ def create_dataset_version_api(
                 topics=payload.get("topics"),
                 action_topics=payload.get("action_topics"),
                 sync_config=sync_cfg,
-                export_format=payload.get("export_format", "parquet"),
+                export_format=text_field(payload, "export_format", "parquet"),
                 downsample_hz=payload.get("downsample_hz"),
                 metadata=metadata,
             )
@@ -2702,7 +2709,7 @@ def export_dataset_version_api(
     (``ExportError.suggested_formats``), since a version's format is fixed.
     """
     payload = fields(payload, "output_dir", "overwrite")
-    output_dir = _output_folder(payload.get("output_dir", "./datasets"))
+    output_dir = _output_folder(text_field(payload, "output_dir", "./datasets"))
     overwrite = _flag(payload, "overwrite")
     mgr = _get_dataset_manager()
     try:
@@ -2944,7 +2951,7 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
 
     cmd = _bridge_command(mode)
     if mode == "playback":
-        bag_path = payload.get("bag_path")
+        bag_path = text_field(payload, "bag_path")
         if not bag_path:
             raise HTTPException(400, "'bag_path' is required for playback mode")
         bag_file = _validate_path(bag_path)
@@ -3196,7 +3203,7 @@ def get_bag_density_api(
     from resurrector.ingest.density import compute_density
 
     bag = _indexed_bag(bag_id)
-    if topic and topic not in {t["name"] for t in bag["topics"]}:
+    if topic is not None and topic not in {t["name"] for t in bag["topics"]}:
         raise HTTPException(404, f"Topic '{topic}' not found")
 
     version = file_version(bag["path"], require_change_time=True)
@@ -3205,7 +3212,7 @@ def get_bag_density_api(
     if cached is not None:
         return cached
 
-    topics = [topic] if topic else None
+    topics = None if topic is None else [topic]
     result = compute_density(bag["path"], topics=topics, bins=bins)
     response = {"bag_id": bag_id, "bins": bins, "density": result}
     density_cache.set(cache_key, response)
@@ -3238,7 +3245,7 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     from resurrector.core.trim import trim_to_format
 
     required = "start_sec", "end_sec", "topics", "format", "output_path"
-    fields(payload, *required, "overwrite")
+    payload = fields(payload, *required, "overwrite")
     if missing := sorted(set(required) - set(payload)):
         raise HTTPException(400, f"Missing required fields: {missing}")
 
@@ -3254,9 +3261,9 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     if not topics_in:
         raise HTTPException(400, "'topics' must contain at least one topic")
 
-    format_str = str(payload["format"])
+    format_str = text_field(payload, "format")
     one_file = format_str in ("mcap", "mp4")
-    output_path = _output_path(payload["output_path"], "a file name" if one_file else "an output folder",
+    output_path = _output_path(text_field(payload, "output_path"), "a file name" if one_file else "an output folder",
                                own=_jupyter_folder())
     if one_file and output_path.is_dir():
         raise HTTPException(400, f"{output_path} is a folder. Add a file name.")
@@ -3333,11 +3340,12 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
         apply_transform,
     )
 
-    fields(payload, "bag_id", "topic", "op", "column", "params", "expression", "max_points", "start_sec", "end_sec")
+    payload = fields(payload, "bag_id", "topic", "op", "column", "params", "expression", "max_points", "start_sec",
+                     "end_sec")
     if "op" in payload and "expression" in payload:
         raise HTTPException(400, "Provide either 'op' (menu) or 'expression', not both.")
     bag_id = payload.get("bag_id")
-    topic = payload.get("topic")
+    topic = text_field(payload, "topic")
     if bag_id is None or not topic:
         raise HTTPException(400, "'bag_id' and 'topic' are required")
     max_points = _whole(payload.get("max_points", 1000), "max_points", 3, 1_000_000)
@@ -3347,7 +3355,7 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
 
     bag = _indexed_bag(_whole(bag_id, "bag_id"))
     bf = BagFrame(bag["path"])
-    view = _topic_view(bf, str(topic))
+    view = _topic_view(bf, topic)
     if not view.message_count:
         raise HTTPException(400, f"{topic} has no messages in this bag.")
     start_sec, end_sec = payload.get("start_sec"), payload.get("end_sec")
@@ -3373,13 +3381,13 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     label = "result"
     try:
         if "op" in payload:
-            column = payload.get("column")
+            column = text_field(payload, "column")
             if not column:
                 raise HTTPException(400, "'column' is required for menu transforms")
-            result = apply_transform(df, str(column), str(payload["op"]), **params)
+            result = apply_transform(df, column, text_field(payload, "op"), **params)
             label = result.name
         elif "expression" in payload:
-            result = apply_polars_expression(df, str(payload["expression"]), alias=label)
+            result = apply_polars_expression(df, text_field(payload, "expression"), alias=label)
         else:
             raise HTTPException(400, "Provide either 'op' (menu) or 'expression'")
     except (ValueError, TypeError) as e:  # TypeError: a parameter the op doesn't take
@@ -3486,9 +3494,9 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
         align_bags_by_offset, difference_of_bags, series_of_bags, unique_labels,
     )
 
-    fields(payload, "bag_ids", "topic", "offsets_sec", "labels", "max_points_per_bag", "layout", "diff")
+    payload = fields(payload, "bag_ids", "topic", "offsets_sec", "labels", "max_points_per_bag", "layout", "diff")
     bag_ids = payload.get("bag_ids")
-    topic = payload.get("topic")
+    topic = text_field(payload, "topic")
     if not isinstance(bag_ids, list) or not bag_ids:
         raise HTTPException(400, "'bag_ids' must be a non-empty list of bag IDs")
     bag_ids = [_whole(i, "bag_ids") for i in bag_ids]
@@ -3509,7 +3517,7 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     layout = payload.get("layout", "rows")
     if layout not in ("rows", "series"):
         raise HTTPException(400, "'layout' must be 'rows' or 'series'")
-    diff = payload.get("diff")
+    diff = text_field(payload, "diff")
     if diff and (len(bag_ids) != 2 or layout != "series"):
         raise HTTPException(400, "'diff' compares two bags, with layout 'series'")
 

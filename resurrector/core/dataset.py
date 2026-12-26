@@ -338,7 +338,7 @@ class DatasetManager:
                 mid-write (also a ``ValueError``).
             TypeError: One text where a list belongs (``topics``, ``tags``),
                 or a ``metadata`` field that isn't text.
-            ValueError: No bags, a negative ``sync_config.tolerance_ms``, an
+            ValueError: No bags, an empty list of topics, a negative ``sync_config.tolerance_ms``, an
                 anchor that isn't one of a bag's topics, a rate that
                 isn't above 0 (for LeRobot, a whole number), a time that
                 isn't one or is negative, bags of a LeRobot version that take
@@ -368,7 +368,7 @@ class DatasetManager:
 
         check_name("version", version)
         self._check_new_version(dataset_name, version)
-        _check_given(bag_refs, [topics, action_topics, *(br.topics for br in bag_refs)], metadata)
+        _check_given(bag_refs, [topics, action_topics or None, *(br.topics for br in bag_refs)], metadata)
         # Each of these would otherwise be stored and fail only at export.
         missing = [br.path for br in bag_refs if not user_path(br.path).exists()]
         format_ok = export_format in EXPORT_FORMATS
@@ -953,8 +953,8 @@ def _check_lerobot_topics(config: dict[str, Any]) -> None:
 
 
 def _check_given(bag_refs: list[BagRef], topic_lists: list, metadata: DatasetMetadata | None) -> None:
-    """Raise for no bags, and for a value of the wrong type: it would fail
-    the export, or be read as its letters."""
+    """Raise for no bags or an empty list of topics, and for a value of the
+    wrong type: it would fail the export, or be read as its letters."""
     from resurrector.core.export import check_topic_list
 
     if not bag_refs:

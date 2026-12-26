@@ -413,7 +413,7 @@ def scan(
 
     from resurrector.core.exceptions import DamagedBagError, bag_problem
     from resurrector.ingest.indexer import BagIndex, index_bag
-    from resurrector.ingest.scanner import BAG_EXTENSIONS
+    from resurrector.ingest.scanner import BAG_EXTENSIONS, say_missing
     from resurrector.cli.formatters import create_progress
 
     def skip(p: Path, e: OSError) -> None:
@@ -445,6 +445,10 @@ def scan(
     new = index.to_read(files, frame_offsets=not skip_frame_index)
     index.close()
     unchanged = f", {len(files) - len(new)} unchanged" if len(new) < len(files) else ""
+    reading = {f.path for f in new}
+    for f in files:
+        if f.path not in reading:
+            say_missing(f.path)  # as opening it does
     failed = skipped
     indexed = 0
     try:
@@ -847,6 +851,7 @@ def _qc_failures(bags: list, names: dict[str, str]) -> list[str]:
 
 def _print_qc(report, names: dict[str, str]) -> None:
     """The QC report as text. ``names`` is what to call each bag (``short_names``)."""
+    from resurrector.core.bag_text import length_text
 
     def line(issue, indent: str, bag: str = "", topics: str = "") -> None:
         color = {"error": "red", "warning": "yellow", "info": "cyan"}[issue.severity]
@@ -871,7 +876,7 @@ def _print_qc(report, names: dict[str, str]) -> None:
         table.add_row(
             rich_escape(names[b.bag_path]),
             f"[{score_color}]{b.health_score}[/{score_color}]",
-            f"{b.duration_sec:.1f}s",
+            length_text(b.duration_sec),
             f"{b.message_count:,}",
             str(b.n_topics),
             str(len(b.issues)),
@@ -973,6 +978,7 @@ def list_bags(
     """
     from resurrector.cli.formatters import print_bag_list
     from resurrector.ingest.indexer import _parse_date_to_ns, has_changed, is_missing
+    from resurrector.ingest.scanner import say_missing
 
     for option, date in (("--after", after), ("--before", before)):
         if date is not None:
@@ -990,6 +996,8 @@ def list_bags(
         index.close()
     for bag in bags:
         bag["missing"], bag["changed"] = is_missing(bag["path"]), has_changed(bag)
+        if not bag["missing"]:
+            say_missing(Path(bag["path"]))
     if json_output is not None:
         emit_json(_list_payload(bags, total), json_output, "Bag list")
         return
@@ -2223,6 +2231,7 @@ def tag(
 
     from resurrector.ingest.indexer import is_missing
     from resurrector.ingest.parser import resolve_bag_path
+    from resurrector.ingest.scanner import say_missing
 
     try:
         # A ROS 2 recording folder is indexed as the .mcap file inside it.
@@ -2237,6 +2246,7 @@ def tag(
             raise _stop(f"Bag file not found: {path}")
         index.close()
         raise _stop(f"Bag not found in index. Run {_command('scan', path, db=db)} first.")
+    say_missing(in_index)
 
     bag_id = bag["id"]
     # Before anything is written: a tag to remove that isn't there is a typo.
@@ -2294,7 +2304,7 @@ def quicklook(
 
       resurrector quicklook experiment.mcap --json -
     """
-    from resurrector.core.bag_text import rate_text
+    from resurrector.core.bag_text import length_text, rate_text
     from resurrector.core.topic_groups import classify_topics
     from rich.text import Text
     from resurrector.cli.formatters import format_size, health_badge, panel, topic_health_icon
@@ -2318,7 +2328,7 @@ def quicklook(
     header.append(f"  Health: ", style="dim")
     header.append_text(badge)
     header.append(
-        f"  Duration: {meta.duration_sec:.1f}s  "
+        f"  Duration: {length_text(meta.duration_sec)}  "
         f"Size: {format_size(recording_size(bf.path))}  "
         f"Topics: {len(meta.topics)}  "
         f"Messages: {meta.message_count:,}",
@@ -4268,6 +4278,7 @@ def mcp_cmd(
     import os as _os
 
     from resurrector.agent.server import port_problem, quiet_stdout, run as run_server
+    from resurrector.core.paths import cannot_be_listed
     from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders, load_env_decoders
 
     if http and (problem := port_problem(port)):
@@ -4286,8 +4297,9 @@ def mcp_cmd(
                 raise _stop(f"Can't load decoders from {p}: {e}")
             # Recorded so the terminal commands in timeout_risk hints load the same
             # definitions (and so share this server's cache keys).
-            prior = _os.environ.get(ENV_VAR, "").strip()
-            _os.environ[ENV_VAR] = _os.pathsep.join(x for x in (prior, str(Path(p).resolve())) if x)
+            prior, loaded = _os.environ.get(ENV_VAR, "").strip(), str(Path(p).resolve())
+            if not cannot_be_listed(loaded):
+                _os.environ[ENV_VAR] = _os.pathsep.join(x for x in (prior, loaded) if x)
 
     print(f"resurrector mcp {__version__} ({'http' if http else 'stdio'})", file=_sys.stderr)
     run_server(str(out) if out else None, http=http, port=port)

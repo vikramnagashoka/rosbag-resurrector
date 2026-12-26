@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rate_text, rates_apart, short_repr
+from resurrector.core.bag_text import length_text, rate_text, rates_apart, short_repr, time_text, window_text
 from resurrector.core.capabilities import load_extra
 from resurrector.core.exceptions import DamagedBagError, InvalidTimeWindowError, bag_problem
 from resurrector.core.units import sec_to_ns
@@ -86,6 +86,8 @@ def gather_evidence(
     - ``health_issues``: health findings whose time range overlaps the window, errors first,
       with ``start_sec`` (seconds into the bag) for those that have a time
     - ``health_note``: only when health couldn't be checked, why
+    - ``bag_note``: only for a recording that lacks one of its files, which one: true of the
+      whole recording, so not a finding of this window
     - ``totals``: window message count, most/least active topic
 
     Memory-bounded: per-topic counting streams message timestamps
@@ -111,10 +113,13 @@ def gather_evidence(
 
     # Health issues overlapping the window.
     overlapping: list[dict[str, Any]] = []
-    health_note = None
+    health_note = bag_note = None
     try:
         report = bf.health_report()
         for issue in report.issues:
+            if issue.check_name == "missing_file":
+                bag_note = issue.message
+                continue
             s = issue.start_time_sec
             e = issue.end_time_sec
             # An issue with no time range is bag-global → include it, unless
@@ -155,10 +160,10 @@ def gather_evidence(
     return {
         "bag_path": str(bag_path),
         "window": {
-            "start_sec": round(start_sec, 3),
-            "end_sec": round(end_sec, 3),
-            "duration_sec": round(win_dur, 3),
-            "bag_duration_sec": round(bag_dur, 3),
+            "start_sec": round(start_sec, 6),
+            "end_sec": round(end_sec, 6),
+            "duration_sec": round(win_dur, 6),
+            "bag_duration_sec": round(bag_dur, 6),
         },
         "totals": {
             "messages_in_window": total_in_window,
@@ -169,6 +174,7 @@ def gather_evidence(
         "health_issues": overlapping,
         "health_score": (report.score if report is not None else None),
         **({"health_note": health_note} if health_note else {}),
+        **({"bag_note": bag_note} if bag_note else {}),
     }
 
 
@@ -330,8 +336,8 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
     w = evidence["window"]
     totals = evidence["totals"]
     lines = [
-        f"In the window {w['start_sec']:.2f}s–{w['end_sec']:.2f}s "
-        f"({w['duration_sec']:.2f}s of a {w['bag_duration_sec']:.1f}s bag), "
+        f"In the window {window_text(w)} "
+        f"({time_text(w['duration_sec'], w['duration_sec'])} of a {length_text(w['bag_duration_sec'])} bag), "
         f"{_counted(totals['messages_in_window'], 'message')} "
         f"{'was' if totals['messages_in_window'] == 1 else 'were'} recorded across "
         f"{_counted(totals['active_topics'], 'topic')}."
@@ -364,6 +370,8 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
             lines.append(f"  - and {len(issues) - 5} more")
     else:
         lines.append(evidence.get("health_note") or "No health findings overlap this window.")
+    if evidence.get("bag_note"):
+        lines.append(evidence["bag_note"])
 
     return "\n".join(lines)
 

@@ -194,6 +194,25 @@ class TestHowToAllowAFolder:
         for ok in before:
             validate_path(ok)
 
+    @pytest.mark.skipif(os.pathsep != ":", reason="folder names with the separator of this system")
+    def test_a_name_the_list_cannot_hold(self, refused, elsewhere, tmp_path):
+        """Followed as it was, the advice allowed two other folders."""
+        pytest.importorskip("fastapi")
+        from resurrector.agent import tools
+        from resurrector.dashboard.api import _leads_outside
+
+        _, before = refused
+        bag = elsewhere / "run 10:30" / "run.mcap"
+        bag.parent.mkdir()
+        bag.write_bytes(b"")
+        link = before[0] / "odd.mcap"
+        link.symlink_to(bag)
+        with pytest.raises(PathNotAllowedError) as e:
+            validate_path(bag)
+        hint = tools.call("bag_summary", {"bag": str(bag)}, tools.make_context(tmp_path / "out"))["error"]["hint"]
+        for text in (str(e.value), hint, _leads_outside(link)):
+            assert "has ':' in its name" in text and "RESURRECTOR_ALLOWED_ROOTS=" not in text, text
+
     def test_names_each_folder_once_and_no_more_than_needed(self, elsewhere, monkeypatch):
         inside = elsewhere / "user" / "bags"
         monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", os.pathsep.join(map(str, [inside, elsewhere / "user", inside])))

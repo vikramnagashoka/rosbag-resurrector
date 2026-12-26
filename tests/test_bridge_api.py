@@ -264,7 +264,7 @@ class TestBridgeCliFatalErrors:
 
 
 class TestBridgeStart:
-    @pytest.mark.parametrize("port", [80, 0, 1023, 65536, 99999, None, "", "9090", 9090.5, True])
+    @pytest.mark.parametrize("port", [80, 0, 1023, 65536, 99999, "", "9090", 9090.5, True])
     def test_a_port_that_cannot_work_is_named_at_once(self, bridge_env, port):
         # Would catch: 80 answered "already in use", 99999 a 500, and a blank
         # port a 10 s wait (DM-31).
@@ -284,7 +284,7 @@ class TestBridgeStart:
             )
         assert r.status_code == 409 and f"Port {port} is already in use" in r.json()["detail"]
 
-    @pytest.mark.parametrize("speed", [0, -1, "fast", None, 50, 0.01])
+    @pytest.mark.parametrize("speed", [0, -1, "fast", 50, 0.01])
     def test_what_is_not_a_speed(self, bridge_env, speed):
         r = TestClient(dash_api.app).post("/api/bridge/start", json={
             "mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": _free_port(), "speed": speed,

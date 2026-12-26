@@ -167,13 +167,17 @@ def trim_to_mcap(
         EarlierExportError: ``output_path`` is there already (a
             ``FileExistsError``).
         ValueError: The output is the source bag itself or doesn't end in
-            .mcap (``BagEndingError``), or the range is empty or has a NaN.
+            .mcap (``BagEndingError``), the range is empty or has a NaN, or
+            ``topics`` is an empty list.
         TopicNotFoundError: One of ``topics`` isn't in the bag.
         EmptyExportError: No message in the range, so no file is written.
             (A latched topic on its own still gets its message from before.)
     """
     from mcap.writer import Writer
 
+    from resurrector.core.export import check_topic_list
+
+    check_topic_list(topics)
     start_sec, end_sec = _checked_range(start_sec, end_sec)
 
     source = user_path(source_path)

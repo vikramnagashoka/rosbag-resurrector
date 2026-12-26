@@ -11,6 +11,7 @@ What every command needs is done here, so a new command can't forget it:
 - An option typed without its value (``--sync -f parquet``). Click takes the
   next option for the value, and then blames the word after it, or writes to
   a folder named ``--overwrite``.
+- An empty path (``scan "$BAGS"`` with no BAGS set), which is the current folder to Python.
 - A file to write that the command also reads (:func:`~resurrector.cli.writing.check_outputs`).
 - The examples in ``--help``: one command per line. Markdown, which Typer
   reads docstrings as, runs them together into one paragraph.
@@ -32,7 +33,7 @@ from rich.markup import escape
 from typer.core import TyperCommand
 
 from resurrector.cli.console import Console, tolerant_streams
-from resurrector.cli.writing import check_outputs
+from resurrector.cli.writing import check_outputs, files_named
 from resurrector.core.paths import user_path
 
 err_console = Console(stderr=True, soft_wrap=True, highlight=False)
@@ -69,18 +70,30 @@ def _fail(e: Exception, values: dict[str, Any]) -> None:
 
 
 class _Command(TyperCommand):
+    fn: Callable  # what the command runs
+
     def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
-        options = {name: p for p in self.get_params(ctx) for name in (*p.opts, *p.secondary_opts)
-                   if name.startswith("-")}
+        params = self.get_params(ctx)
+        options = {name: p for p in params for name in (*p.opts, *p.secondary_opts) if name.startswith("-")}
+        arguments = [p for p in params if not p.opts[0].startswith("-")]
+        paths = files_named(self.fn)
+        empty = "it's empty. A variable in the command may not be set."
         words = iter(args)
         for word in words:
             if word == "--":
                 break
-            if (option := options.get(word)) is None or option.is_flag or option.count:
+            name, given, value = word.partition("=")
+            if (option := options.get(name if given else word)) is None or option.is_flag or option.count:
+                if not word and arguments and all(p.name in paths for p in arguments):
+                    raise typer.BadParameter(empty, ctx=ctx, param_hint=arguments[0].name.upper())
                 continue
-            value = next(words, "")
-            if value.split("=")[0] in options:
-                raise typer.BadParameter(f"it needs a value, and {value} is another option.", ctx=ctx, param_hint=word)
+            if not given:
+                value = next(words, None)
+                if value is not None and value.split("=")[0] in options:
+                    raise typer.BadParameter(
+                        f"it needs a value, and {value} is another option.", ctx=ctx, param_hint=word)
+            if value == "" and option.name in paths:
+                raise typer.BadParameter(empty, ctx=ctx, param_hint=name)
         return super().parse_args(ctx, args)
 
 
@@ -113,7 +126,8 @@ class App(typer.Typer):
                         raise  # EPIPE: `| head` closed the pipe, which Click ends quietly
                     _fail(e, kw)
 
-            super(App, self).command(*args, **{"help": _help(fn.__doc__), "cls": _Command, **kwargs})(run)
+            cls = type("_Command", (_Command,), {"fn": staticmethod(fn)})
+            super(App, self).command(*args, **{"help": _help(fn.__doc__), "cls": cls, **kwargs})(run)
             return fn
 
         return decorate

@@ -196,6 +196,19 @@ class TestInstallProject:
                                                      decoders=[tmp_path / "nope"]))
         assert any("--decoders" in r for r in plan.refusals)
 
+    @pytest.mark.skipif(os.pathsep != ":", reason="folder names with the separator of this system")
+    def test_a_folder_the_list_cannot_hold_refuses(self, env, tmp_path):
+        """``--allow /data/a:b`` allowed /data/a and a folder called b."""
+        odd = tmp_path / "a:b"
+        odd.mkdir()
+        for option in ("allow", "bags", "decoders"):
+            plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"], **{option: [odd]}))
+            assert any(f"--{option}" in r and "has ':' in its name" in r for r in plan.refusals), (option, plan.refusals)
+        inside = env["ws"] / "c:d"  # a project in a folder that is allowed anyway
+        inside.mkdir()
+        plan = inst.plan_install(inst.InstallOptions(workspace=inside, hosts=["claude"], allow=[env["ws"]]))
+        assert not plan.refusals
+
     def test_installs_whatever_skills_ship(self, env, monkeypatch, tmp_path):
         src = tmp_path / "skills"
         for name in ("resurrector-a", "resurrector-b", "resurrector-c", "resurrector-d"):

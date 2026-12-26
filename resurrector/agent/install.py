@@ -81,7 +81,9 @@ from typing import Any, Callable, Iterator
 
 from resurrector.core import invocation
 from resurrector.core.exceptions import AgentConfigError, AgentInstallError
-from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, home_root, resurrector_home, temp_root
+from resurrector.core.paths import (
+    ALLOWED_ROOTS_ENV, HOME_ENV, cannot_be_listed, home_root, is_within, resurrector_home, temp_root,
+)
 
 HOSTS = ("claude", "codex", "cursor", "vscode")
 HOST_NAMES = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "vscode": "VS Code Copilot"}
@@ -450,6 +452,7 @@ class ServerSpec:
 
 def server_spec(t: Target, s: Settings, existing: ExistingEntry) -> ServerSpec:
     roots = _dedupe([*existing.roots, *default_roots(s.workspace, s.scope), *s.allow])
+    roots = [r for r in roots if not cannot_be_listed(r)]  # refused, unless another of them holds it
     user_timeout = s.tool_timeout or existing.user_timeout
     env = {INSTALLED_BY_ENV: installed_by_value(user_timeout), ALLOWED_ROOTS_ENV: os.pathsep.join(roots)}
     # The shell's RESURRECTOR_HOME, so the server keeps its cache, call log and
@@ -1614,15 +1617,22 @@ def plan_install(o: InstallOptions) -> Plan:
     for flag, paths in (("--allow", o.allow), ("--bags", o.bags)):
         for a in paths:
             p = Path(_abs(a))
+            if problem := cannot_be_listed(p):
+                plan.refusals.append(f"{flag} {problem}")
             if not p.exists():
                 plan.notes.append(f"{flag} {p}: not there now (an unmounted drive?); allowed anyway.")
             allow.append(str(p))
     allow = _dedupe(allow)
+    listed = [r for r in [*default_roots(ws, scope), *allow] if r != SERVER_CWD_ROOT and not cannot_be_listed(r)]
+    if scope == "project" and (problem := cannot_be_listed(ws)) and not any(is_within(ws, Path(r)) for r in listed):
+        plan.refusals.append(f"The project folder {problem} (--allow)")
     decoders = []
     for d in o.decoders:
         p = Path(_abs(d))
         if not p.exists():
             plan.refusals.append(f"--decoders {p}: no such file or folder.")
+        elif problem := cannot_be_listed(p, DECODERS_ENV):
+            plan.refusals.append(f"--decoders {problem}")
         decoders.append(str(p))
 
     if o.out is not None and Path(_abs(o.out)).is_file():

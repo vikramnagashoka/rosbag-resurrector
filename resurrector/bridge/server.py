@@ -38,7 +38,7 @@ from resurrector.bridge.protocol import (
 )
 from resurrector.bridge.recorder import BridgeRecorder, check_recording
 from resurrector.dashboard.docs_page import add_docs
-from resurrector.dashboard.known_names import fields, only_known_names, unknown_name
+from resurrector.dashboard.known_names import fields, only_known_names, text as text_field, unknown_name
 from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.ingest.latched import LatchedMessages, is_latched
 from resurrector.ingest.parser import Message, TopicInfo
@@ -581,7 +581,8 @@ class BridgeServer:
             CLI tooling, custom alert pipelines) all converge through this
             single endpoint.
             """
-            text = str(fields(payload, "topic", "timestamp_ns", "text", "kind").get("text", "")).strip()
+            payload = fields(payload, "topic", "timestamp_ns", "text", "kind")
+            text = text_field(payload, "text").strip()
             if not text:
                 return JSONResponse({"error": "'text' is required"}, 400)
             try:
@@ -590,8 +591,7 @@ class BridgeServer:
                 return JSONResponse({"error": "'timestamp_ns' is required"}, 400)
             except (TypeError, ValueError, OverflowError):
                 return JSONResponse({"error": "'timestamp_ns' must be integer"}, 400)
-            topic = str(payload.get("topic", ""))
-            kind = str(payload.get("kind", "annotation"))
+            topic, kind = text_field(payload, "topic"), text_field(payload, "kind", "annotation")
             n = await bridge.broadcast_event(topic, ts_ns, text, kind)
             return {"status": "broadcast", "subscribers": n}
 

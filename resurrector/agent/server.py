@@ -580,6 +580,8 @@ def _server_class():
                 return _error_result("invalid_arguments",
                                      "; ".join(f"{k}: Unexpected keyword argument" for k in unexpected),
                                      f"{name} takes {params}. Its input schema lists them.")
+            if spec is not None:
+                arguments = tools.given(spec, arguments)
             state = {"asked": False, "started": False}
             token = _CALL_STATE.set(state)
             started = time.monotonic()

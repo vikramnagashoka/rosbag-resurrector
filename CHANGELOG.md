@@ -90,6 +90,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - **Dashboard scans** skip a link that leads out of the folders the dashboard
   may read (`RESURRECTOR_ALLOWED_ROOTS`) and name it. Bags indexed from the
   command line can be read wherever they are.
+- **Expressions** take numbers, text, operators and Polars methods on
+  columns, in the Query cell, bridge filters, `find_events` and
+  `apply_polars_expression`. Anything else, such as `map_elements` with a
+  Python function, is refused.
 - **Sync**: a tolerance you pass limits every method,
   `sample_and_hold` and `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was
@@ -162,10 +166,12 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   cursor is the one the bag recorded there, on a topic of any length.
 - Expressions count in 128 bits, in the Query cell, bridge filters and
   `find_events`: a sum of clock times or a 64-bit counter times 16 is exact.
-  The product of a whole column, and powers of 3 and more, are floats.
+  Where 128 bits might not hold the result, as in the product of a whole
+  column or a power of 3 and more, it is a float.
 - Values have as many digits as tell them apart: a latitude of 47.3977120
   isn't 47.40. Tables keep every digit of a 64-bit counter or a clock, rows
-  1 ms apart have different times, and a rate under 1 Hz isn't 0.
+  1 ms apart have different times, a rate under 1 Hz isn't 0, and a
+  recording of 40 ms isn't 0.0 s long, on the command line too.
 - Notebooks, cells and folders are kept in the browser, and can be renamed
   and filtered. The Share link holds the notebook, and the command bar runs
   what you type, arguments by name too, or names the one it can't use.
@@ -342,7 +348,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   and a file that is something else is refused. An index you may read but
   not write can still be listed and searched.
 - An output file that can't be written is refused before the work starts. An
-  option that does nothing in a run is named.
+  option that does nothing in a run is named, and an empty path (a variable
+  that isn't set) is an error, not the current folder.
 - `doctor` and each feature say when an extra is installed but doesn't load,
   and why.
 - `watch` indexes the bags already in the folder, waits until a bag stops
@@ -427,7 +434,7 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   sends the ID of an earlier one gets a 409 with `kind: index_rebuilt`.
 - Bad input is a 400, 404 or 422 that names the value. So is a parameter,
   a body field or a bridge command field that doesn't exist, with the name
-  it's closest to.
+  it's closest to. A body field that is null counts as not given.
 - The scene routes take `t_sec`, seconds from the bag's start, and
   `/scene/markers` takes `max_points`. Clouds and markers come with their
   own `t_sec` and the `transforms` of that time. Exports take `sync_method`, and

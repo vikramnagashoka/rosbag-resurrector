@@ -91,6 +91,28 @@ def test_every_command_names_it(trip, tmp_path, caplog, command):
     assert len(shown) == 1 or SAYS in result.stdout, (shown, result.output)
 
 
+def test_commands_that_read_only_the_index_name_it_too(trip, tmp_path, caplog):
+    """The second scan reads no bag, and list and tag never do."""
+    db = str(tmp_path / "i.db")
+    assert CliRunner().invoke(app, ["scan", str(trip), "--db", db]).exit_code == 0
+    for command in (["scan", str(trip)], ["list"], ["tag", str(trip / "trip_0.mcap")]):
+        caplog.clear()
+        scanner.SAID.get().clear()  # a new process
+        assert CliRunner().invoke(app, [*command, "--db", db]).exit_code == 0
+        assert caplog.text.count(SAYS) == 1, command
+
+
+def test_it_is_not_the_cause_of_what_happened_in_a_window(trip, tmp_path):
+    from resurrector.core.copilot import gather_evidence
+    from resurrector.core.report import build_incident_report
+
+    evidence = gather_evidence(trip / "trip_0.mcap", 0.1, 0.4)
+    assert SAYS in evidence["bag_note"] and evidence["health_issues"] == []
+    data = build_incident_report(trip / "trip_0.mcap", 0.1, 0.4)
+    assert (data["probable_cause"], data["probable_cause_text"]) == ("unknown", None)
+    assert data["narrative"].count(SAYS) == 1 and "No health findings overlap" in data["narrative"]
+
+
 def test_opening_the_folder_names_it(trip):
     with pytest.raises(NotABagError, match="split into 2 MCAP files.*trip_1.mcap, which isn't in the folder"):
         BagFrame(trip)

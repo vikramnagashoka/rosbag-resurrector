@@ -31,12 +31,30 @@ def short_names(paths: Iterable[str | os.PathLike]) -> dict[str, str]:
     return names
 
 
+def length_text(sec: float) -> str:
+    """How long something lasts: ``4.2s``, and under a second with the two
+    digits that count, so a bag of 40 ms isn't ``0.0s`` long."""
+    return f"{rate_text(sec)}s"
+
+
+def time_text(sec: float, span: float = 1.0) -> str:
+    """A time in a window of ``span`` seconds, with enough decimals to tell its
+    two ends apart (``timeDigits`` in the dashboard's format.ts)."""
+    return f"{sec:.{2 if span >= 1 else 3 if span >= 0.1 else 4 if span >= 0.01 else 6}f}s"
+
+
 def rate_text(hz: float) -> str:
     """A rate as text, without the unit: one decimal, and under 1 Hz two
     digits that count, so a camera with a frame every 80 s isn't at 0.0 Hz."""
     if hz >= 0.95 or not hz > 0:
         return f"{hz:.1f}"
     return f"{hz:.{1 - math.floor(math.log10(hz))}f}".rstrip("0")
+
+
+def window_text(window: dict[str, float]) -> str:
+    """``14.00s–15.20s``"""
+    start, end = window["start_sec"], window["end_sec"]
+    return f"{time_text(start, end - start)}–{time_text(end, end - start)}"
 
 
 def short_repr(self: Any) -> str:

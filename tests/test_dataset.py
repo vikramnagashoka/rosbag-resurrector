@@ -780,16 +780,20 @@ class TestDashboardDatasetRoutes:
             "sync_config": {"method": "nearest", "tolerance_ms": tolerance}})
         assert r.status_code == 400 and "0 or more" in r.json()["detail"], r.text
 
-    def test_null_export_format_is_refused(self, client, healthy_bag):
-        # Would catch: "export_format": null stored, failing only at export,
-        # or refused with a 409 Conflict (InvalidDatasetVersionError is a
-        # ValueError, and the route answered every ValueError with 409).
+    @pytest.mark.parametrize("given, status", [(None, 200), ("None", 400), ("", 400), (5, 400)])
+    def test_an_export_format_is_one_that_exists(self, client, healthy_bag, given, status):
+        # Would catch: "export_format": null stored as it is, failing only at
+        # export, and a wrong one answered with a 409 Conflict (InvalidDatasetVersionError
+        # is a ValueError, and the route answered every ValueError with 409).
         client.post("/api/datasets", json={"name": "ds"})
         r = client.post("/api/datasets/ds/versions",
                         json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}],
-                              "export_format": None})
-        assert r.status_code == 400, r.text
-        assert "Unknown export format 'None'" in r.json()["detail"]
+                              "export_format": given})
+        assert r.status_code == status, r.text
+        if status == 200:
+            assert client.get("/api/datasets/ds").json()["versions"][0]["export_format"] == "parquet"
+        else:
+            assert "Unknown export format" in r.json()["detail"]
 
     @pytest.mark.parametrize("field, value", [
         ("sync_config", {"method": "nearest", "tolerence_ms": 25}),

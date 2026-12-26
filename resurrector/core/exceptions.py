@@ -757,14 +757,14 @@ class PathNotAllowedError(ResurrectorError, ValueError):
         ``"traversal"`` (a ``..`` component), ``"invalid"`` (a null
         character, which no file name can have) or ``"outside_roots"``.
     allowed_roots : list
-    setting : str
-        What to set to allow it as well, see
-        :func:`~resurrector.core.paths.allowed_roots_with`.
+    how : str
+        How to allow it as well, see
+        :func:`~resurrector.core.paths.how_to_allow`.
     """
 
-    def __init__(self, path: str, reason: str, allowed_roots: list | None = None, setting: str = ""):
+    def __init__(self, path: str, reason: str, allowed_roots: list | None = None, how: str = ""):
         self.path = path
-        self.setting = setting
+        self.how = how
         self.reason = reason
         self.allowed_roots = list(allowed_roots or [])
         if reason == "traversal":
@@ -776,8 +776,7 @@ class PathNotAllowedError(ResurrectorError, ValueError):
             message = (
                 f"Path '{path}' is outside the allowed roots. "
                 f"Currently allowed: {roots_str}. "
-                + (f"To allow it as well, start again with {setting}" if setting else
-                   "RESURRECTOR_ALLOWED_ROOTS replaces that list")
+                + (how or "RESURRECTOR_ALLOWED_ROOTS replaces that list")
             )
         super().__init__(message)
 

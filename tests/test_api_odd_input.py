@@ -102,7 +102,7 @@ def test_a_time_far_past_the_bag_is_its_end(client, url, rows):
     ("/api/transforms/preview", {"bag_id": 1, "topic": "/ramp", "column": "data", "op": "derivative"}, [
         {"bag_id": "abc"}, {"bag_id": [1]}, {"bag_id": True}, {"max_points": "abc"}, {"max_points": 2},
         {"max_points": 1.5}, {"params": [1]}, {"op": "moving_average", "params": {"window": "abc"}},
-        {"op": "moving_average", "params": {"window": 0}}, {"op": "shift", "params": {"periods": None}},
+        {"op": "moving_average", "params": {"window": 0}}, {"op": "shift", "params": {"periods": "x"}},
         {"op": "scale", "params": {"factor": [1]}}, {"topic": "/none"}]),
     ("/api/compare/topics", {"bag_ids": [1, 1], "topic": "/ramp"}, [
         {"bag_ids": ["abc", 1]}, {"bag_ids": [[1], 1]}, {"offsets_sec": 5}, {"offsets_sec": [1]},
@@ -111,7 +111,7 @@ def test_a_time_far_past_the_bag_is_its_end(client, url, rows):
     ("/api/bags/1/annotations", {"text": "x", "t_sec": 1}, [
         {"t_sec": 1e30}, {"t_sec": -1e10}, {"t_sec": "abc"}, {"timestamp_ns": 2**63}, {"timestamp_ns": -1}]),
     ("/api/system/generate-demo-bag", {"name": "d", "duration_sec": 0.5}, [
-        {"duration_sec": "abc"}, {"duration_sec": None}, {"duration_sec": float("nan")}, {"duration_sec": [1]},
+        {"duration_sec": "abc"}, {"duration_sec": float("nan")}, {"duration_sec": [1]},
         {"name": "x" * 3000}, {"name": "a\0b"}]),
     ("/api/bags/1/trim", {"start_sec": 0, "end_sec": 1, "topics": ["/ramp"], "format": "csv"}, [
         {"output_path": "a\0b"}]),

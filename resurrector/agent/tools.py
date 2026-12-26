@@ -44,6 +44,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import heapq
+import inspect
 import json
 import logging
 import math
@@ -81,9 +82,9 @@ from resurrector.core.exceptions import (
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
 from resurrector.core.paths import (
-    ALLOWED_ROOTS_ENV, DB_PATH_ENV, HOME_ENV, allowed_roots_with, default_index_path, lands_on_filesystem_root, resolve_allowed_roots,
+    ALLOWED_ROOTS_ENV, DB_PATH_ENV, HOME_ENV, allowed_roots_with, cannot_be_listed, default_index_path, lands_on_filesystem_root, resolve_allowed_roots,
     resurrector_home,
-    validate_definitions_path, validate_path,
+    user_path, validate_definitions_path, validate_path,
     working_folder,
 )
 from resurrector.ingest.convert import (
@@ -712,6 +713,14 @@ class _CoreWarnings(logging.Handler):
 _warned: contextvars.ContextVar[_CoreWarnings] = contextvars.ContextVar("resurrector_agent_warnings")
 
 
+def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
+    """``args`` without the nulls that stand for an argument's default, which many hosts send for each one
+    they leave out."""
+    params = inspect.signature(spec.fn).parameters
+    return {k: v for k, v in args.items()
+            if v is not None or k not in params or params[k].default is inspect.Parameter.empty}
+
+
 def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None = None) -> dict[str, Any]:
     """Run tool ``name`` with ``args``; always returns a dict (a result or ``{"error": ...}``)."""
     import pydantic
@@ -730,7 +739,7 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
         try:
             refresh_decoders(ctx)
             with contextlib.redirect_stdout(sys.stderr), _CoreWarnings() as warned:
-                result = pydantic.validate_call(spec.fn)(**args)
+                result = pydantic.validate_call(spec.fn)(**given(spec, args))
             if notes := warned.notes(result):
                 rest = spec.trim_hint("notes", NOTE_CAP, result) if callable(spec.trim_hint) else spec.trim_hint
                 budget.put_list(result, "notes", notes, NOTE_CAP, rest or budget.TRIM_HINT)
@@ -872,7 +881,7 @@ class _AgentBagFrame(BagFrame):
 
 
 def _resolve(path: str, validate: Callable[[str], Path] = validate_path) -> Path:
-    p = os.path.expanduser(path)
+    p = str(user_path(path))
     ctx = _current.get(None)
     if ctx is not None and ctx.surface == COMMAND_SURFACE:
         return Path(p).resolve()
@@ -1084,6 +1093,8 @@ def _raise_timeout_hint(need: int) -> str:
 def _allow_hint(path: str | None = None) -> str:
     """How to allow the folder ``path`` is in, or without one, any folder."""
     ctx = _current.get(None)
+    if path is not None and (problem := cannot_be_listed(path)):
+        return problem
     if ctx is not None and ctx.surface == "cli" and path is not None:
         # `agent install --allow` changes host configs, not this command's roots.
         start = "Set" if os.environ.get(ALLOWED_ROOTS_ENV, "").strip() else "Run it from that folder (cd there first), or set"
@@ -1564,12 +1575,12 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     ctx = _ctx()
     topic_terms, text_terms, index_terms = _split_query(query)
     limit = max(1, min(int(limit), 200))
-    if not path and working_folder() is None:
+    if path is None and working_folder() is None:
         # path_not_allowed here would suggest allowing "/".
         raise ToolError("invalid_arguments", "This process runs in / or a deleted folder, so there is no "
                         "working folder to search.", hint="Pass path: a folder under one of allowed_roots.",
                         allowed_roots=[str(r) for r in resolve_allowed_roots()])
-    root = _resolve(path or os.getcwd())
+    root = _resolve(os.getcwd() if path is None else path)
     if not root.exists():
         raise ToolError("not_found", f"No such folder: {root}", hint=_NO_PATH_HINT)
     files: list[Path] = []
