@@ -32,7 +32,7 @@ import pyarrow as pa
 from resurrector import __version__
 from resurrector.core.exceptions import ConversionError, DamagedBagError, UnreadableBagError, bag_problem
 from resurrector.core.invocation import command_prefix
-from resurrector.core.paths import default_index_path, resurrector_home, user_path
+from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
 from resurrector.ingest.parser import BagMetadata, TopicInfo
@@ -98,10 +98,9 @@ def index_problem(path: Path, error: Exception, db_flag: str = "", option: str =
              if p.exists() or p == path}
     rebuild = " && ".join([*aside.values(), f"{command_prefix()} scan FOLDER{db_flag}"])
     if "not a valid DuckDB" in text or _NOT_OURS in text:
-        # Another path may well hold someone's data: no advice to move that.
-        ours = path.absolute() == (resurrector_home() / "index.db").absolute()
+        # It may be someone's data, or an index that lost its first bytes.
         return "it isn't a resurrector index", (
-            f"Pass another path with {option}" + (f", or start a new one: {rebuild}" if ours else "."))
+            f"Pass another path with {option}. If it was your index, start a new one: {rebuild}")
     if len(aside) == 2:  # what the .wal adds may be all that is damaged
         return "it's damaged", ("Put the changes made last aside, which may be all that is damaged, and try again: "
                                 f"{aside[Path(f'{path}.wal')]}")
