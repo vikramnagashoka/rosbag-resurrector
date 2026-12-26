@@ -107,11 +107,17 @@ def quietly(items: Iterable[_T]) -> Iterator[_T]:
 _Table = TypeVar("_Table", pl.DataFrame, pl.LazyFrame)
 
 
-def for_expression(df: _Table) -> _Table:
+def for_expression(df: _Table, beside: Iterable[str] = ()) -> _Table:
     """``df`` to run a polars expression on: whole numbers as Int128. In 64
     bits the sum of six clock times is negative, ``0 - 1`` in UInt64 is
-    18446744073709551615, and polars says nothing of either."""
-    return df.with_columns(pl.selectors.integer().cast(pl.Int128))
+    18446744073709551615, and polars says nothing of either. The columns
+    ``beside`` are there as they were as well, as :func:`kept_beside` calls them."""
+    return df.with_columns(pl.selectors.integer().cast(pl.Int128),
+                           *(pl.col(name).alias(kept_beside(name)) for name in beside))
+
+
+def kept_beside(name: str) -> str:
+    return f"{name} (as recorded)"
 
 
 def fitting(values: pl.Series) -> pl.Series:

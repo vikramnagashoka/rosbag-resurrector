@@ -14,13 +14,14 @@ from __future__ import annotations
 import difflib
 import functools
 import math
+import operator
 import re
 from typing import Any, Iterable, Iterator
 
 import numpy as np
 import polars as pl
 
-from resurrector.core.streaming import as_floats, concat_chunks, first_whole, fitting, for_expression
+from resurrector.core.streaming import as_floats, concat_chunks, first_whole, fitting, for_expression, kept_beside
 from resurrector.ingest.parser import flatten_into
 
 
@@ -240,8 +241,8 @@ def laser_scan_to_cartesian(
 #   1. apply_transform(df, column, op, **params) — common menu operations
 #      (derivative / integral / moving_average / low_pass / scale / abs / shift)
 #   2. apply_polars_expression(df, expr) — escape hatch for power users
-#      who want a Polars expression. Sandboxed against arbitrary code
-#      execution by parsing through a strict allowlisted namespace.
+#      who want a Polars expression. Only what validate_polars_expression
+#      lists runs: numbers, text, operators and polars methods on columns.
 # ---------------------------------------------------------------------------
 
 
@@ -368,13 +369,26 @@ def apply_transform(
     raise AssertionError(f"unreachable: {op}")  # pragma: no cover
 
 
-# Polars expression sandbox. We allow only a small allowlist of names so
-# someone typing into the dashboard textbox can't `__import__('os').system(...)`.
-# pl.col(...), pl.lit(...), arithmetic, common methods. Everything else raises.
-
+# An expression is Python code that comes from a text field, a request or a
+# message, so only what is listed here runs: numbers, text, operators, and
+# polars methods on columns.
 _SAFE_PL_NAMES = {
     "col", "lit", "when", "concat_str", "min_horizontal", "max_horizontal",
-    "sum_horizontal", "mean_horizontal",
+    "sum_horizontal", "mean_horizontal", "any_horizontal", "all_horizontal",
+}
+_SELECTORS = {
+    "all", "alpha", "alphanumeric", "array", "binary", "boolean", "by_dtype", "by_index", "by_name", "categorical",
+    "contains", "date", "datetime", "decimal", "digit", "duration", "ends_with", "enum", "exclude", "first", "float",
+    "integer", "last", "list", "matches", "nested", "numeric", "signed_integer", "starts_with", "string", "struct",
+    "temporal", "time", "unsigned_integer",
+}
+_DTYPES = {name for name, kind in vars(pl).items()
+           if isinstance(kind, type) and issubclass(kind, pl.DataType)} - {"Object", "DataType", "Unknown"}
+# Polars methods that call a Python function, load a library, read or write a
+# file, or print. Nothing can follow one of these either.
+_NOT_OF_A_COLUMN = {
+    "deserialize", "ext", "from_json", "inspect", "map", "map_batches", "map_elements", "map_fields", "meta", "pipe",
+    "register_plugin", "rolling_map",
 }
 
 
@@ -457,30 +471,32 @@ def nan_matches_nothing(tree):
     return tree
 
 
-_WHOLE_OPS = {"Add": "add", "Sub": "sub", "Mult": "mul", "FloorDiv": "floordiv", "Mod": "mod"}
+_WHOLE_OPS = {"Add": "add", "Sub": "sub", "Mult": "mul", "FloorDiv": "floordiv", "Mod": "mod", "LShift": "lshift"}
+_BIT_OPS = {"BitAnd": "and_", "BitOr": "or_", "BitXor": "xor"}
 
 
 def whole_numbers_dont_wrap(tree):
-    """The expression ``tree`` with its arithmetic in 128 bits, for a table from
-    :func:`~resurrector.core.streaming.for_expression`. :func:`names_for` has what it calls.
+    """The expression ``tree`` with its arithmetic and its calls replaced by calls of what :func:`names_for` has,
+    for a table from :func:`~resurrector.core.streaming.for_expression`.
 
-    Polars counts in 32 bits without a sign, so ``x.len() - 5000`` of 2,000
-    messages would be 4294964296: ``_wide`` widens what a method returned
-    before anything is added to it. What doesn't fit in 128 bits either, a
-    product of all messages or a power of 3 or more, is a float. The rest is
-    what polars has no Int128 for: a minus sign, the time a window goes by,
-    and on 1.33 ``arg_max``.
+    Polars counts in as many bits as a value has and says nothing when they
+    run out: ``x.len() - 5000`` of 2,000 messages would be 4294964296.
     """
     import ast
 
     instead: dict[ast.AST, ast.AST] = {}
 
-    def call(node, name, *args):
-        return ast.copy_location(ast.Call(ast.copy_location(ast.Name(name, ast.Load()), node), list(args), []), node)
+    def call(node, name, *args, **given):
+        args = [a if isinstance(a, ast.AST) else ast.Constant(a) for a in args]
+        made = ast.Call(ast.Name(name, ast.Load()), args, given.get("keywords", []))
+        for part in (made, made.func, *args):
+            if not hasattr(part, "lineno"):
+                ast.copy_location(part, node)
+        return made
 
-    def wide(side):
-        column = isinstance(side, ast.Call) and isinstance(side.func, ast.Attribute) and side.func.attr == "col"
-        return call(side, "_wide", side) if isinstance(side, ast.Call) and not column else side
+    def counted(side) -> bool:  # beside a number or a result, & and | are of numbers, not of conditions
+        return isinstance(side, ast.Constant) or isinstance(side, ast.Call) and isinstance(side.func, ast.Name) and (
+            side.func.id in ("_worked", "_power", "_minus", "_called"))
 
     # From the leaves up, without recursion: a long sum is a deep tree.
     for node in reversed(list(ast.walk(tree))):
@@ -490,114 +506,296 @@ def whole_numbers_dont_wrap(tree):
             elif value in instead:
                 setattr(node, name, instead[value])
         if isinstance(node, ast.BinOp):
-            if isinstance(node.op, ast.Pow):
+            op = type(node.op).__name__
+            if op == "Pow":
                 instead[node] = call(node, "_power", node.left, node.right)
-            elif type(node.op).__name__ in _WHOLE_OPS:
-                node.left, node.right = wide(node.left), wide(node.right)
-        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            if not isinstance(node.operand, ast.Constant):
+            elif op in _WHOLE_OPS or op in _BIT_OPS and (counted(node.left) or counted(node.right)):
+                instead[node] = call(node, "_worked", _WHOLE_OPS.get(op) or _BIT_OPS[op], node.left, node.right)
+        elif isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.USub) and not isinstance(node.operand, ast.Constant):
                 instead[node] = call(node, "_minus", node.operand)
+            elif isinstance(node.op, ast.UAdd):
+                instead[node] = node.operand
+            elif isinstance(node.op, ast.Invert):
+                node.operand = call(node, "_own", node.operand)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             of, name, given = node.func.value, node.func.attr, [*node.args, *(k.value for k in node.keywords)]
-            if name in _WHOLE_OPS.values():
-                node.func.value, node.args = wide(of), [wide(a) for a in node.args]
-                for keyword in node.keywords:
-                    keyword.value = wide(keyword.value)
+            if isinstance(of, ast.Name) and name == "col":
+                if not all(isinstance(a, ast.Constant) and _is_plain(a.value) for a in given):
+                    instead[node] = call(node, "_columns", *node.args)
+            elif isinstance(of, ast.Attribute) and of.attr == "selectors":
+                instead[node] = call(node, "_selected", node)
+            elif name in _WHOLE_OPS.values() and len(given) == 1:
+                instead[node] = call(node, "_worked", name, of, *given)
             elif name == "pow" and len(given) == 1:
                 instead[node] = call(node, "_power", of, *given)
             elif name == "neg" and not given:
                 instead[node] = call(node, "_minus", of)
-            elif name in ("product", "cum_prod"):
-                node.func.value = call(of, "_float", of)
-            elif name in ("arg_min", "arg_max"):
-                node.func.value = call(of, "_ordered", of)
-            elif name.endswith("_by") and name.startswith(("rolling_", "interpolate_", "ewm_")):
-                if name.startswith("ewm_"):
-                    node.func.value = call(of, "_float", of)
-                node.args[:1] = [call(a, "_time", a) for a in node.args[:1]]
-                for keyword in node.keywords:
-                    if keyword.arg == "by":
-                        keyword.value = call(keyword.value, "_time", keyword.value)
-            elif name.startswith("bitwise_") or name in ("reinterpret", "lower_bound", "upper_bound"):
-                node.func.value = call(of, "_own", of)
+            else:
+                if name in ("product", "cum_prod", "interpolate_by", "ewm_mean_by"):
+                    of = call(of, "_float", of)
+                elif name in ("arg_min", "arg_max"):
+                    of = call(of, "_ordered", of)
+                elif name.startswith("bitwise_") or name in ("not_", "reinterpret", "lower_bound", "upper_bound"):
+                    of = call(of, "_own", of)
+                if name.endswith("_by") and name.startswith(("rolling_", "interpolate_", "ewm_")):
+                    node.args[:1] = [call(a, "_time", a) for a in node.args[:1]]
+                    for keyword in node.keywords:
+                        if keyword.arg == "by":
+                            keyword.value = call(keyword.value, "_time", keyword.value)
+                instead[node] = call(node, "_called", of, name, *node.args, keywords=node.keywords)
     return tree
 
 
-def names_for(schema, own=None) -> dict[str, Any]:
-    """What an expression from :func:`whole_numbers_dont_wrap` calls, for a table with
-    these columns. ``own``: the types they had before :func:`for_expression`."""
-    columns = pl.LazyFrame(schema=schema)
-
-    def whole(side) -> bool:
-        if not isinstance(side, pl.Expr):
-            return type(side) is int
-        return all(t.is_integer() for t in columns.select(side).collect_schema().dtypes())
-
-    def wide(side):
-        return side.cast(pl.Int128) if isinstance(side, pl.Expr) and whole(side) else side
-
-    def as_recorded(side):  # what depends on how many bits there are
-        name = next((n for n in own or () if side.meta.eq(pl.col(n))), None)
-        return side if name is None else side.cast(own[name])
-
-    def narrow(side):
-        return side.cast(pl.Int64) if whole(side) else side
-
-    def in_order(values):  # any 64 bits as those of Int64, the lowest first
-        return pl.select((values - pl.lit((values.min() or 0) + 2**63, pl.Int128)).cast(pl.Int64)).to_series()
-
-    def power(base, exponent):
-        if not (whole(base) and whole(exponent)):
-            return base ** exponent
-        if type(exponent) is int and 0 <= exponent <= 2:
-            return wide(base) ** exponent
-        base = base.cast(pl.Float64) if isinstance(base, pl.Expr) else float(base)
-        return base ** (exponent.cast(pl.Float64) if isinstance(exponent, pl.Expr) else float(exponent))
-
-    return {
-        "_wide": wide, "_power": power,
-        "_minus": lambda side: wide(side) * -1 if isinstance(side, pl.Expr) else -side,
-        "_float": lambda side: side.cast(pl.Float64) if whole(side) else side,
-        "_ordered": lambda side: (side.map_batches(in_order, return_dtype=pl.Int64)
-                                  if side.meta.root_names() and whole(side) else side),
-        "_own": as_recorded,
-        "_time": lambda by: narrow(pl.col(by) if isinstance(by, str) else by),
-    }
+def _is_plain(name) -> bool:
+    """Whether ``pl.col(name)`` is one column: not ``*`` nor a pattern."""
+    return isinstance(name, str) and name != "*" and not name.startswith("^")
 
 
-def _made(code, own, nan: bool = True) -> Any:
-    """What the compiled expression stands for on :func:`for_expression` of a table with these columns.
-    ``nan``: whether they can hold one; arithmetic can make one either way."""
-    columns = for_expression(pl.LazyFrame(schema=own))
+# These add up many values. A topic has fewer than 2**40 messages.
+_ADD_UP = {"sum", "cum_sum", "rolling_sum", "rolling_sum_by", "dot", "sum_horizontal", "mean_horizontal"}
 
-    def no_nan(side):
-        if not isinstance(side, pl.Expr):
+
+class _Numbers:
+    """What an expression from :func:`whole_numbers_dont_wrap` calls, for a
+    table whose columns have the types ``own`` before
+    :func:`~resurrector.core.streaming.for_expression`. ``None``: they aren't
+    known yet, and only what the expression says is checked.
+
+    A whole number is worked out in 128 bits. ``most`` keeps how large each
+    can get, from the types of the columns it is made of; where 128 bits may
+    not be enough (the square of a clock time, summed), it is a float.
+    """
+
+    def __init__(self, own, nan: bool = True):
+        self.nan = nan  # whether a column can hold one; arithmetic can make one either way
+        self.own = None if own is None else dict(own)
+        self.columns = for_expression(pl.LazyFrame(schema=own or {}))
+        self.most: dict[int, tuple[Any, int]] = {}  # by id, with the expression, so that the id stays its own
+        self.types: dict[int, tuple[Any, list]] = {}
+        self.beside: set[str] = set()  # the columns that for_expression is to keep as they were, too
+        self.every = False  # whether it can use columns that its root_names() don't say
+
+    # What a value is.
+
+    def kinds(self, side) -> list:
+        """The types of an expression's columns."""
+        if id(side) not in self.types:
+            self.types[id(side)] = side, self.columns.select(side).collect_schema().dtypes()
+        return self.types[id(side)][1]
+
+    def whole(self, side, booleans: bool = False) -> bool:
+        if isinstance(side, pl.Expr) and not isinstance(side, pl.selectors.Selector):
+            return self.own is not None and all(
+                t.is_integer() or booleans and t == pl.Boolean for t in self.kinds(side))
+        return type(side) is int or booleans and type(side) is bool
+
+    def largest(self, value) -> int:
+        """No whole number in ``value`` is further from 0."""
+        if isinstance(value, (bool, int)):
+            return abs(value)
+        if isinstance(value, dict):
+            return self.largest([*value, *value.values()])
+        if isinstance(value, (list, tuple, set)):
+            return max(map(self.largest, value), default=0)
+        if isinstance(value, str):  # .then("speed") is the column
+            return _largest(self.own[value]) if self.own and value in self.own else 0
+        known = self.most.get(id(value), (None, 0))[1]
+        if not isinstance(value, pl.Expr) or self.own is None:
+            return known
+        kinds = self.kinds(value)
+        if pl.Int128 in kinds:
+            if known:
+                return known
+            # As wide as the columns it is made of were.
+            names = value.meta.root_names()
+            kinds = [t for n, t in self.own.items() if t.is_integer() and (n in names or not names)]
+        return max((_largest(t) for t in kinds), default=0)
+
+    def keep(self, made, largest: int, kinds: list | None = None):
+        self.most[id(made)] = made, largest
+        if kinds:
+            self.types[id(made)] = made, kinds
+        return made
+
+    # The same value in another type.
+
+    def wide(self, side):
+        return side.cast(pl.Int128) if isinstance(side, pl.Expr) and self.whole(side) else side
+
+    def real(self, side):
+        if isinstance(side, (list, tuple)):
+            return [self.real(s) for s in side]
+        if isinstance(side, str):
+            side = pl.col(side)
+        return side.cast(pl.Float64) if isinstance(side, pl.Expr) else float(side)
+
+    def as_float(self, side):
+        return side.cast(pl.Float64) if self.whole(side) else side
+
+    def as_recorded(self, side):  # for what depends on how many bits there are
+        name = self.column(side)
+        return side if name is None else side.cast(self.own[name])
+
+    def time(self, by):  # the types that a window can go by
+        by = self.as_recorded(pl.col(by) if isinstance(by, str) else by)
+        ready = (pl.Int64, pl.Int32, pl.UInt64, pl.UInt32)
+        return by.cast(pl.Int64) if self.whole(by) and self.kinds(by)[0] not in ready else by
+
+    def ordered(self, side):  # polars 1.33 has no arg_max of Int128: any 64 bits as those of Int64, the lowest first
+        def in_order(values):
+            return pl.select((values - pl.lit((values.min() or 0) + 2**63, pl.Int128)).cast(pl.Int64)).to_series()
+
+        return (side.map_batches(in_order, return_dtype=pl.Int64)
+                if side.meta.root_names() and self.whole(side) else side)
+
+    def no_nan(self, side):
+        if not isinstance(side, pl.Expr) or self.own is None or not self.nan and self.column(side):
             return side
-        if not nan and any(side.meta.eq(pl.col(name)) for name in side.meta.root_names()):
-            return side  # a column as it is
         # fill_nan takes numbers only, so the type decides.
-        floats = any(t.is_float() for t in columns.select(side).collect_schema().dtypes())
-        return side.fill_nan(None) if floats else side
+        return side.fill_nan(None) if any(t.is_float() for t in self.kinds(side)) else side
 
-    return eval(code, {"__builtins__": {}, "pl": pl, "_no_nan": no_nan, **names_for(columns.collect_schema(), own)}, {})
+    # Columns are asked for by the types they were recorded with.
+
+    def column(self, side) -> str | None:
+        """The name, if ``side`` is a column as it is."""
+        names = side.meta.root_names() if isinstance(side, pl.Expr) else []
+        return names[0] if len(names) == 1 and names[0] in (self.own or ()) and side.meta.eq(pl.col(names[0])) else None
+
+    def names(self, *what) -> list[str]:
+        return pl.LazyFrame(schema=self.own).select(*what).collect_schema().names()
+
+    def columns_of(self, *what):
+        if self.own is None:
+            return pl.col(*what)
+        names = self.names(pl.col(*what))
+        self.every = self.every or len(names) != 1
+        return pl.col(names[0] if len(names) == 1 else names)
+
+    def selected(self, selector):
+        self.every = True
+        return selector if self.own is None else pl.selectors.by_name(*self.names(selector))
+
+    # What the expression does.
+
+    def called(self, of, name: str, /, *args, **given):
+        if name == "rolling":
+            return self.rolling(of, *args, **given)
+        if name == "exclude" and self.own is not None:
+            args = [n for a in _flat(args) for n in (
+                self.names(pl.col(a)) if isinstance(a, (type, pl.DataType)) else [a])]
+            if not args:
+                return of
+        largest = max(map(self.largest, (of, args, given)))
+        if name == "dot" or name.endswith("_horizontal"):
+            largest = self.largest([*args, *given.values()]) * (self.largest(of) if name == "dot" else 1)
+        elif of is not pl and not isinstance(of, pl.Expr) and id(of) not in self.most:
+            largest = 2**127  # .list or .struct: what is in there isn't known
+        if name in _ADD_UP:
+            largest *= 2**40
+            if largest >= 2**127:
+                if name == "dot" or name.endswith("_horizontal"):
+                    args = [self.real(a) for a in args]
+                    given = {k: self.real(v) if k in ("other", "exprs") else v for k, v in given.items()}
+                of = self.as_float(of)
+        elif name == "diff":
+            largest *= 2
+        return self.keep(getattr(of, name)(*args, **given), largest)
+
+    def rolling(self, of, index_column, **given):
+        # polars 1.33 takes only a name there, and no version an Int128.
+        name = index_column if isinstance(index_column, str) else self.column(index_column)
+        if self.own is not None and name in self.own and self.own[name].is_integer():
+            self.beside.add(name)
+            self.columns = for_expression(pl.LazyFrame(schema=self.own), self.beside)
+            index_column = kept_beside(name)
+        return self.keep(of.rolling(index_column, **given), self.largest(of))
+
+    def worked(self, name: str, a, b):
+        do = getattr(operator, name)
+        if not (isinstance(a, pl.Expr) or isinstance(b, pl.Expr)):
+            if name == "lshift" and type(a) is type(b) is int and b >= 0:
+                return a * self.power(2, b)
+            if name == "mul" and not all(isinstance(v, (int, float)) for v in (a, b)):
+                raise TypeError("only numbers can be multiplied")  # "a" * 10**10 would take all the memory
+            return do(a, b)
+        chosen = [isinstance(v, pl.selectors.Selector) for v in (a, b)]
+        if all(chosen):
+            return do(a, b)  # a set of columns without some
+        a, b = (v.as_expr() if c else v for v, c in zip((a, b), chosen))
+        if not (self.whole(a, booleans=True) and self.whole(b, booleans=True)):
+            real = any(type(v) is float or isinstance(v, pl.Expr) and self.own is not None and any(
+                t.is_float() for t in self.kinds(v)) for v in (a, b))
+            return self.keep(do(a, b), 0, [pl.Float64] if real else None)
+        most = self.largest(a), self.largest(b)
+        largest = most[0] * most[1] if name == "mul" else most[0] if name == "floordiv" else sum(most)
+        if largest >= 2**127:
+            return do(self.real(a), self.real(b))
+        kinds = [pl.Int128] if self.whole(a) or self.whole(b) else [pl.Boolean] if name in _BIT_OPS.values() else None
+        return self.keep(do(self.wide(a), self.wide(b)), largest, kinds)
+
+    def power(self, base, exponent):
+        base = base.as_expr() if isinstance(base, pl.selectors.Selector) else base
+        if not (isinstance(base, pl.Expr) or isinstance(exponent, pl.Expr)):
+            if type(base) is int and type(exponent) is int and base.bit_length() * exponent > 4096:
+                raise OverflowError(f"{base} ** {exponent} is too large a number")
+            return base ** exponent
+        if not (self.whole(base) and self.whole(exponent)):
+            return base ** exponent
+        if type(exponent) is int and 0 <= exponent < 127:
+            largest = self.largest(base) ** exponent
+            if largest < 2**127:
+                return self.keep(self.wide(base) ** exponent, largest, [pl.Int128])
+        return self.real(base) ** self.real(exponent)
+
+    def minus(self, side):
+        return self.worked("mul", side, -1) if isinstance(side, pl.Expr) and self.whole(side) else -side
 
 
-def _compiled(expr_str: str):
-    """The code of an expression that passed the sandbox. ``ValueError`` if it doesn't."""
-    tree = validate_polars_expression(expr_str)
+def _flat(values) -> list:
+    return [v for value in values for v in (_flat(value) if isinstance(value, (list, tuple)) else [value])]
+
+
+def _largest(kind) -> int:
+    """How far from 0 a number of this type can be."""
+    if not kind.is_integer():
+        return 1 if kind == pl.Boolean else 2**127
+    bits = int(str(kind).lstrip("UInt"))
+    return 2**bits - 1 if kind.is_unsigned_integer() else 2 ** (bits - 1)
+
+
+def make_expression(code, own, no_nan=None, nan: bool = True) -> tuple[Any, _Numbers]:
+    """What the code from :func:`compile_expression` stands for, on a table whose columns have the types
+    ``own``, and what it needs of :func:`~resurrector.core.streaming.for_expression` (``beside``).
+
+    ``own=None`` checks what the expression says by itself. ``no_nan`` makes
+    NaN null on each side of a comparison; without one, :meth:`_Numbers.no_nan` does.
+    ``nan``: whether the columns can hold one.
+    """
+    n = _Numbers(own, nan)
+    return eval(code, {  # noqa: S307 - validate_polars_expression let it through
+        "__builtins__": {}, "pl": pl, "_no_nan": no_nan or n.no_nan, "_worked": n.worked, "_power": n.power,
+        "_minus": n.minus, "_called": n.called, "_float": n.as_float, "_own": n.as_recorded, "_time": n.time,
+        "_ordered": n.ordered, "_columns": n.columns_of, "_selected": n.selected,
+    }, {}), n
+
+
+def compile_expression(tree):
+    """The code of a ``tree`` that passed :func:`validate_polars_expression`, for :func:`make_expression`."""
     try:
-        return compile(_grouped(nan_matches_nothing(whole_numbers_dont_wrap(tree))), "<expression>", "eval")
+        return compile(whole_numbers_dont_wrap(_grouped(nan_matches_nothing(tree))), "<expression>", "eval")
     except (MemoryError, RecursionError) as e:  # Python 3.10 goes down the tree with what is left of its stack
         raise ValueError(TOO_DEEP) from e
 
 
 def validate_polars_expression(expr_str: str):
-    """AST-walk a Polars expression string to enforce the sandbox.
+    """The syntax tree of an expression that may run: numbers, text and
+    operators, ``pl.col(...)`` with the others of ``_SAFE_PL_NAMES``, and polars
+    methods on those.
 
-    Raises ``ValueError`` for any sandbox violation (forbidden name,
-    attribute access on something other than ``pl``, import statement,
-    pl.* function not in the allowlist). Returns the parsed AST so
-    callers can avoid double-parsing.
+    Raises ``ValueError`` for anything else: another name, an attribute that
+    starts with ``_``, a method that calls a function or touches a file, and
+    methods of anything but a column (``"{0}".format(pl)``).
 
     Use this directly when you want to validate a user-supplied
     expression before applying it (e.g. at WS subscribe time, before
@@ -610,41 +808,56 @@ def validate_polars_expression(expr_str: str):
 
     import ast
 
+    allowed = (
+        ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Call, ast.keyword, ast.Attribute, ast.Name,
+        ast.Constant, ast.List, ast.Tuple, ast.Set, ast.Dict,
+        ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.expr_context,
+    )
     tree = parse_expression(expr_str)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            if node.id != "pl":
+    nodes = list(ast.walk(tree))
+    for node in nodes:
+        if isinstance(node, ast.Name) and node.id != "pl":
+            raise ValueError(
+                f"Disallowed name in expression: {node.id!r}. Write a "
+                f"column as pl.col(\"{node.id}\"); 'pl' is the only name there is."
+            )
+    columns = set()  # what methods can be called on
+    for node in reversed(nodes):  # a method's column before the method
+        if not isinstance(node, allowed) or isinstance(node, ast.Call) and not isinstance(node.func, ast.Attribute):
+            raise ValueError(f"{ast.unparse(node)[:60]!r} can't be used in an expression: it takes numbers, text, "
+                             "operators, and polars methods on pl.col(\"...\")")
+        if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare)):
+            columns.add(node)
+        elif isinstance(node, ast.Call):
+            if node.func in columns or _of_pl(node.func) in _SAFE_PL_NAMES:
+                columns.add(node)
+            else:
+                name = ast.unparse(node.func)
                 raise ValueError(
-                    f"Disallowed name in expression: {node.id!r}. Write a "
-                    f"column as pl.col(\"{node.id}\"); 'pl' is the only name there is."
-                )
-        if isinstance(node, ast.Attribute):
-            # pl.col, pl.col().rolling_mean, etc. — allow attribute walks but
-            # check if the leftmost is something other than 'pl'.
-            base = node
-            while isinstance(base, ast.Attribute):
-                base = base.value
-            if isinstance(base, ast.Name) and base.id != "pl":
-                raise ValueError(
-                    f"Attribute access not allowed on: {base.id!r}"
-                )
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            raise ValueError("import statements are not allowed")
-        if isinstance(node, ast.Call):
-            # pl.col(...) and similar — guard top-level pl.<name> calls
-            # against the allowlist of "well known polars functions".
-            if (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "pl"
-                and node.func.attr not in _SAFE_PL_NAMES
-            ):
-                raise ValueError(
-                    f"pl.{node.func.attr} is not in the allowlist: "
+                    f"{name} is not in the allowlist: "
                     f"{', '.join('pl.' + n for n in sorted(_SAFE_PL_NAMES))}. "
                     f"Methods chained on pl.col(...) all work, like pl.col(\"x\").mean()."
                 )
+        elif isinstance(node, ast.Attribute):
+            of, name = node.value, node.attr
+            if name.startswith("_") or name in _NOT_OF_A_COLUMN and of in columns:
+                raise ValueError(f".{name} isn't allowed in an expression, which can only work out values. "
+                                 "It has no functions, files or names that start with _.")
+            if (of in columns or _of_pl(of) == "col"
+                    or _of_pl(of) == "selectors" and name in _SELECTORS):
+                columns.add(node)
+            elif not isinstance(of, ast.Name) or name not in {*_SAFE_PL_NAMES, *_DTYPES, "selectors"}:
+                what = ast.unparse(node)
+                raise ValueError(f"{what if len(what) < 60 else '.' + name} is not in the allowlist: methods work on "
+                                 "columns, like pl.col(\"x\").mean()")
     return tree
+
+
+def _of_pl(node) -> str | None:
+    """``name`` for the syntax tree of ``pl.name``."""
+    import ast
+
+    return node.attr if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) else None
 
 
 def apply_polars_expression(
@@ -652,8 +865,8 @@ def apply_polars_expression(
 ) -> pl.Series:
     """Evaluate a user-supplied Polars expression and return the result Series.
 
-    The expression runs in a strict namespace exposing only ``pl`` (with
-    a name allowlist) — no builtins, no module access. Examples:
+    It takes what :func:`validate_polars_expression` lets through: numbers,
+    text, operators and polars methods on columns. Examples:
 
     .. code-block:: python
 
@@ -663,18 +876,21 @@ def apply_polars_expression(
 
     NaN matches no comparison: ``pl.col("x") > 0.9`` is null for it, and
     ``pl.col("x").is_nan()`` finds it. Whole numbers are worked out in 128
-    bits, and the result has that type when 64 don't hold it.
+    bits, and the result has that type when 64 don't hold it. Where 128
+    might not hold it (a product of a column, a power of 3 and more), it's a
+    float.
 
     Raises ``ValueError`` if the expression uses a forbidden name or the
     Polars evaluation fails. Never raises raw ``SyntaxError`` /
     ``AttributeError`` — those are wrapped so the API can return clean
     400 responses.
     """
-    code = _compiled(expr_str)
+    code = compile_expression(validate_polars_expression(expr_str))
 
     try:
-        table = for_expression(df.lazy())  # the columns that the expression doesn't use are left as they are
-        result_df = table.select(_made(code, df.schema)).collect()
+        expr, needs = make_expression(code, df.schema)
+        # Lazily, the columns that the expression doesn't use are left as they are.
+        result_df = for_expression(df.lazy(), needs.beside).select(expr).collect()
     except (Exception, pl.exceptions.PanicException) as e:  # noqa: BLE001
         raise ValueError(f"expression error: {_expression_problem(e, df)}") from e
 
@@ -745,20 +961,23 @@ def evaluate_message_filter(msg_data: dict, expr_str: str, timestamp_ns: int | N
     return filter_message(msg_data, expr_str, explain=False, timestamp_ns=timestamp_ns)[0]
 
 
-_checked = functools.lru_cache(maxsize=256)(_compiled)
+@functools.lru_cache(maxsize=256)
+def _checked(expr_str: str):
+    return compile_expression(validate_polars_expression(expr_str))
 
 
 @functools.lru_cache(maxsize=256)
-def _expression(expr_str: str, columns: tuple, nan: bool) -> tuple[Any, pl.Expr | None]:
-    """What a filter's text stands for, and the columns to widen for it. Kept:
+def _expression(expr_str: str, columns: tuple, nan: bool) -> tuple[Any, Any]:
+    """What a filter's text stands for, and what makes a message's table the one for it. Kept:
     with an ``.is_in()`` of 2,000 values, making it takes 80 times as long as
     using it, and the bridge uses it for every message."""
     schema = dict(columns)
-    expr = _made(_checked(expr_str), schema, nan)
-    used = expr.meta.root_names() if isinstance(expr, pl.Expr) else []
-    every = any(name == "*" or name.startswith("^") for name in used)
-    whole = [name for name, t in schema.items() if t.is_integer() and (every or name in used)]
-    return expr, pl.col(whole).cast(pl.Int128) if whole else None
+    expr, needs = make_expression(_checked(expr_str), schema, nan=nan)
+    used = list(schema) if needs.every or not isinstance(expr, pl.Expr) else expr.meta.root_names()
+    if not needs.beside and not any(schema[name].is_integer() for name in used if name in schema):
+        return expr, lambda table: table
+    kept = [name for name in schema if name in used or name in needs.beside]
+    return expr, lambda table: for_expression(table.select(kept), needs.beside)
 
 
 def filter_message(
@@ -788,8 +1007,8 @@ def filter_message(
     try:
         df = pl.DataFrame([row])
         nan = any(v != v for v in row.values())
-        expr, whole = _expression(expr_str, tuple(df.schema.items()), nan)
-        result_df = (df if whole is None else df.with_columns(whole)).select(expr)
+        expr, ready = _expression(expr_str, tuple(df.schema.items()), nan)
+        result_df = ready(df).select(expr)
     except (Exception, pl.exceptions.PanicException) as e:
         # Polars errors (column not found in this particular message,
         # type mismatch, malformed input) → fail-closed for THIS

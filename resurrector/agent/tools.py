@@ -2448,7 +2448,7 @@ def _compile_row_wise(where: str, nan: _NoNaN, schema=None):
     import polars as pl
 
     from resurrector.core.transforms import (
-        TOO_DEEP, names_for, nan_matches_nothing, validate_polars_expression, whole_numbers_dont_wrap,
+        TOO_DEEP, compile_expression, make_expression, validate_polars_expression,
     )
 
     if not where.strip():
@@ -2479,10 +2479,7 @@ def _compile_row_wise(where: str, nan: _NoNaN, schema=None):
                       and not a.value.startswith("^") and a.value != "*"]
 
     try:
-        if schema is not None:
-            tree = whole_numbers_dont_wrap(tree)
-        expr = eval(compile(nan_matches_nothing(tree), "<where>", "eval"),  # noqa: S307 - sandboxed AST
-                    {"__builtins__": {}, "pl": pl, "_no_nan": nan.wrap, **names_for(schema)}, {})
+        expr, _ = make_expression(compile_expression(tree), schema, no_nan=nan.wrap)
     except Exception as e:  # noqa: BLE001
         raise ToolError("bad_expression", f"{type(e).__name__}: {e}", hint=_WHERE_HINT) from e
     if not isinstance(expr, pl.Expr):
@@ -2559,8 +2556,8 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
             ctx.tick(seen, info.message_count, "find_events")
             seen += chunk.height
             table = for_expression(chunk)
-            if schema != table.schema:
-                schema = table.schema
+            if schema != chunk.schema:
+                schema = chunk.schema
                 expr, names = _compile_row_wise(where, nan, schema)
             try:
                 # A scalar predicate still describes every message in the chunk.

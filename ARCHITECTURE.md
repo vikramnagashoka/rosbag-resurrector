@@ -243,8 +243,9 @@ corrupts the dashboard's index.
 - **`dashboard/api.py` is a 3,600-line monolith.** Splitting it is cosmetic
   next to the streaming work, which is exactly why it hasn't happened — but it
   taxes every new endpoint now.
-- **The query sandbox is per-topic.** Free-form Polars expressions operate on
-  one topic's frame; cross-topic joins still route through `sync()`. A
+- **Expressions are per-topic.** They are Polars expressions limited to a list
+  (numbers, text, operators, methods on columns; `validate_polars_expression`)
+  and operate on one topic's frame; cross-topic joins still route through `sync()`. A
   multi-topic query surface is the natural next extension.
 - **Visual baselines are macOS-only.** The e2e visual suite runs locally, not
   in CI, until Linux baselines land — so the maintainer is the gate for pixel

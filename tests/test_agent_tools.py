@@ -247,7 +247,7 @@ class TestEvents:
     @pytest.mark.parametrize("where, says", [
         ('__import__("os").system("true")', "__import__() isn't something"),
         ("abs(linear_acceleration.x) > 1", "abs() isn't something"),
-        ('pl.col("linear_acceleration.x").map_elements(1) > 1', ".map_elements() isn't one of the methods"),
+        ('pl.col("linear_acceleration.x").map_elements(1) > 1', ".map_elements isn't allowed in an expression"),
         ("linear_acceleration.x >", "`where` is not a valid expression: invalid syntax."),
         ("not " * 20_000 + "linear_acceleration.x > 1", "`where` is nested too deep to be read"),
         ("linear_acceleration.x" + " + 1" * 20_000 + " > 1", "`where` is nested too deep to be read"),

@@ -70,7 +70,7 @@ class TestSandboxRejectsBadExpressions:
             evaluate_message_filter({"x": 1}, "__import__('os').system('rm -rf /')")
 
     def test_rejects_unknown_module(self):
-        with pytest.raises(ValueError, match="Attribute access not allowed"):
+        with pytest.raises(ValueError, match="Disallowed name in expression: 'os'"):
             evaluate_message_filter({"x": 1}, "os.system('whoami')")
 
     def test_rejects_top_level_call_outside_allowlist(self):
