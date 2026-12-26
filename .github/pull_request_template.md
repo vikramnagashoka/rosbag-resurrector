@@ -13,6 +13,8 @@
 - Agent / MCP: a real host run, the question asked and the answer given.
 - Performance: before / after numbers and the command that produced them.
 - Internal: the tests, and that they fail without the change.
+- Bug fix: also the general mistake, every other place it could be (see
+  AGENTS.md, "Fixing a bug"), and what each one gave when you ran it.
 CI's "Evidence check" fails while this section only holds these comments. -->
 
 ## Devil's advocate
