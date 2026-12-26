@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  axisLabels, cellText, count, fmtDuration, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, scalarText, shortNames, snapWindow,
+  axisLabels, cellText, count, fmtDuration, fmtRate, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, scalarText, shortNames, snapWindow,
 } from './format'
 
 describe('values', () => {
@@ -37,6 +37,12 @@ describe('values', () => {
       .toEqual(['1700000000.123456', '1700000000123456', '4182345.678901', '0.3', '0', 'ok', '—'])
     expect(cellText(9007199254740992, '9007199254740993')).toBe('9007199254740993')
     expect(fmtValue(1700000000123456)).toBe('1,700,000,000,123,456')
+  })
+
+  it('never writes a rate as none', () => {
+    // Would catch: "5 · 0Hz" for a topic with a message every 80 seconds.
+    expect([200, 99.96, 1, 0.94, 0.5, 0.1, 0.0125, 0].map(fmtRate))
+      .toEqual(['200.0 Hz', '100.0 Hz', '1.0 Hz', '0.94 Hz', '0.5 Hz', '0.1 Hz', '0.013 Hz', '0.0 Hz'])
   })
 
   it('writes the one value of an aggregate', () => {

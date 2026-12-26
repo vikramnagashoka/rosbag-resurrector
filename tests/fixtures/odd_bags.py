@@ -8,7 +8,7 @@
   latitude changes in its fifth decimal) at a constant altitude; ``/steady``,
   0.3 times the time, whose derivative is 0.3 but for its rounding;
   ``/dropouts``, 1.5 with every tenth value infinite and every other tenth
-  missing; and three topics without a message, ``/quiet``, ``/quiet_too``
+  missing; ``/slow``, a message every 4 s; and three topics without a message, ``/quiet``, ``/quiet_too``
   and the camera ``/dark``.
 - ``first_take`` and ``second_take``: one file, recorded twice. 5 s at 10 Hz
   of ``/level``, 1 in the first and 2 in the second, with a silence that the
@@ -80,6 +80,7 @@ def write_odd_bags(folder: Path) -> None:
              {"latitude": 47.397712 + i * 6e-7, "longitude": 8.545612 + i * 1e-7, "altitude": 488.3}),
             (i * 100_000_000, "/steady", "f64", 0.3 * (i / 10)),
             (i * 100_000_000, "/dropouts", "f64", {3: math.inf, 7: math.nan}.get(i % 10, 1.5)),
+            *([(i * 100_000_000, "/slow", "f64", float(i))] if i % 40 == 0 else []),
         )],
         "many_fields": [row for i in range(101) for row in (
             (i * 100_000_000, "/many", "many", {f"q{n:02}": float(n) for n in range(14)}),

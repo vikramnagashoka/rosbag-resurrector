@@ -4,7 +4,7 @@ import { knownBag, withBag } from './knownBag'
 // How the notebook writes numbers that are easy to write wrong, against
 // tests/fixtures/odd_bags.py's hard_numbers: a drone that moves 6 m, a slope
 // whose derivative is 0.3 but for its rounding, infinite and missing values,
-// and topics without a message.
+// a topic with a message every 4 s, and topics without one.
 
 let root: string
 test.beforeAll(async ({ request }) => { root = (await knownBag(request)).root })
@@ -130,5 +130,24 @@ test('each of fourteen lines has one dot, at the cursor', async ({ page, request
     await hover(0.8)
     await expect.poll(() => cell.locator('circle').evaluateAll(dots => dots.map(d => d.getAttribute('cx'))))
       .toEqual(Array(14).fill('800'))
+  })
+})
+
+test('a slow topic has a rate', async ({ page, request }) => {
+  // Would catch: "3 · 0Hz" beside a topic with a message every 4 seconds.
+  await withBag(request, root, 'hard_numbers', 'slow', async ({ id }) => {
+    await page.goto(`/classic/bag/${id}?topic=/slow`)
+    await expect(page.getByText('3 · 0.25 Hz', { exact: true })).toBeVisible()
+    await expect(page.getByText('101 · 10.0 Hz', { exact: true })).toHaveCount(3)
+
+    const plot = page.locator('div:not([role=region]) > .js-plotly-plot .nsewdrag').first()
+    const box = (await plot.boundingBox())!
+    await page.mouse.move(box.x + 5, box.y + 40)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width - 5, box.y + 40, { steps: 8 })
+    await page.mouse.up()
+    await page.getByRole('button', { name: /^Explain/ }).click()
+    const row = page.getByRole('row', { name: /^\/slow / }).getByRole('cell')
+    await expect(row.last()).toHaveText('0.25 Hz')
   })
 })

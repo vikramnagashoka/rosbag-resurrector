@@ -84,6 +84,10 @@ export function cellText(value: unknown, exact?: string | null): string {
   return typeof value === 'number' ? fmtRecorded(value) : String(value)
 }
 
+// A topic's rate, as the findings write it: under 1 Hz with two digits that
+// count, so a camera with a frame every 80 s isn't at 0 Hz.
+export const fmtRate = (hz: number) => `${hz >= 0.95 || !hz ? hz.toFixed(1) : Number(hz.toPrecision(2))} Hz`
+
 // Decimals that tell two times apart in a window this long.
 export function timeDigits(spanSec: number): number {
   if (spanSec >= 1) return 2
