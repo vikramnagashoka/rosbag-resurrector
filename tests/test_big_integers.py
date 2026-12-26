@@ -223,6 +223,8 @@ def test_a_crash_inside_polars_is_said_as_an_error(tmp_path, monkeypatch, site):
     path = write_typed_bag(tmp_path / "n.mcap", {"/t": ("acme_msgs/msg/N", "int64 n\n")}, [(0, "/t", {"n": 1})])
     table = pl.DataFrame({"n": [1]})
     monkeypatch.setattr(pl.LazyFrame, "collect", crash)
+    if site == "bridge":  # from polars 2 on, a select of a DataFrame goes another way
+        monkeypatch.setattr(pl.DataFrame, "select", crash)
     if site == "transform":
         with pytest.raises(ValueError, match="not implemented"):
             apply_polars_expression(table, 'pl.col("n") + 1')

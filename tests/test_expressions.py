@@ -183,6 +183,14 @@ SMALL = pl.DataFrame({
 }, schema_overrides={"u": pl.UInt8, "s": pl.Int32})
 
 
+def _alike(got, want) -> bool:
+    if isinstance(got, list) and isinstance(want, list):
+        return len(got) == len(want) and all(map(_alike, got, want))
+    if isinstance(got, float) and isinstance(want, (int, float)):
+        return got == pytest.approx(want, rel=1e-12, abs=1e-12, nan_ok=True)
+    return got == want or repr(got) == repr(want)
+
+
 @pytest.mark.filterwarnings("ignore")
 def test_every_method_gives_what_polars_gives():
     """With numbers that can't overflow, on every method there is. Would catch: one that polars
@@ -197,15 +205,17 @@ def test_every_method_gives_what_polars_gives():
             for column in "iusfb":
                 text = f'pl.col("{column}").{name}({given})'
                 try:
-                    want = SMALL.select(eval(text, {"pl": pl})).to_series().to_list()
+                    want = SMALL.lazy().select(eval(text, {"pl": pl})).collect().to_series().to_list()
                 except (Exception, pl.exceptions.PanicException):  # noqa: BLE001 - polars has no such thing itself
                     continue
                 checked += 1
                 try:
                     got = apply_polars_expression(SMALL, text).to_list()
+                    if name.startswith(("top_k", "bottom_k")):  # in any order
+                        got, want = sorted(got), sorted(want)
                 except ValueError as e:
                     got = str(e)
-                if got != want and repr(got) != repr(want):  # NaN isn't itself
+                if not _alike(got, want):
                     wrong.append((text, got, want))
     assert not wrong
     assert checked > 700

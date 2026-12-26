@@ -388,7 +388,7 @@ _DTYPES = {name for name, kind in vars(pl).items()
 # file, or print. Nothing can follow one of these either.
 _NOT_OF_A_COLUMN = {
     "deserialize", "ext", "from_json", "inspect", "map", "map_batches", "map_elements", "map_fields", "meta", "pipe",
-    "register_plugin", "rolling_map",
+    "pipe_with_dtype", "register_plugin", "rolling_map",
 }
 
 
