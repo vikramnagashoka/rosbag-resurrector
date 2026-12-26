@@ -76,6 +76,8 @@ def files_named(command: Callable) -> dict[str, tuple[str, bool]]:
     annotations, not from Click's parameters, which differ between Typer's versions."""
     named = {}
     for name, hint in get_type_hints(command, include_extras=True).items():
+        # Python 3.10 has Optional[Annotated[...]] for one whose default is None.
+        hint = next((h for h in (hint, *get_args(hint)) if get_origin(h) is Annotated), hint)
         if get_origin(hint) is Annotated and (hint.__origin__ is Path or Path in get_args(hint.__origin__)):
             info = hint.__metadata__[0]
             # In Annotated the first name given to typer.Option is still in ``default``.

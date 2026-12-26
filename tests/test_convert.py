@@ -164,6 +164,7 @@ def db3_folder(root: Path, *files: str) -> Path:
 
 def recorded_db3(bag: Path, holds_definitions: bool) -> Path:
     """A small rosbag2 folder: as ROS 2 Iron writes it, or as Humble does, without definitions."""
+    pytest.importorskip("rosbags")
     from rosbags.rosbag2 import StoragePlugin, Writer
     from rosbags.typesys import Stores, get_typestore
 
@@ -183,6 +184,7 @@ def recorded_db3(bag: Path, holds_definitions: bool) -> Path:
 
 def recorded_ros1(path: Path, n: int, sec: int = 1_700_000_000, chunk: int = 1 << 20) -> Path:
     """A ``.bag`` with ``n`` messages from ``sec`` on, at 100 Hz."""
+    pytest.importorskip("rosbags")
     from rosbags.rosbag1 import Writer
     from rosbags.typesys import Stores, get_typestore
 
@@ -442,6 +444,7 @@ class TestReplacedRecording:
 
     @pytest.mark.parametrize("n, chunk", [(0, 100), (1, 100), (1000, 100), (1000, 1 << 20)])
     def test_the_index_of_a_bag_is_read_as_rosbags_reads_it(self, tmp_path, n, chunk):
+        pytest.importorskip("rosbags")
         from rosbags.rosbag1 import Reader
 
         bag = recorded_ros1(tmp_path / "run.bag", n, chunk=chunk)
