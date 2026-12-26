@@ -64,7 +64,7 @@ def test_typer_requirement_needs_no_extra(pyproject):
 @pytest.mark.parametrize("name, too_old, oldest, breaks", [
     ("polars", "1.32.3", "1.33.0", "find_events can't compare a mode with a list of texts"),
     ("duckdb", "1.2.1", "1.2.2", "scanning a bag again fails on its primary key"),
-    ("mcap", "1.1.1", "1.2.1", "a file without a chunk index reads as empty"),
+    ("mcap", "1.3.1", "1.4.0", "a file whose chunks have no message index reads as empty"),
     ("typer", "0.17.0", "0.18.0", "--help runs its examples together"),
     ("pyarrow", "15.0.2", "16.0.0", "a text column whose type changes can't be written"),
 ])

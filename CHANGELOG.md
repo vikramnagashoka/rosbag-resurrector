@@ -148,7 +148,7 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - **Time windows**: the start is included and the end isn't, except that a
   window ending where the bag ends keeps the last message. The dashboard
   shows seconds from the bag's start everywhere.
-- **Minimum versions**: polars 1.33, duckdb 1.2.2, pyarrow 16, mcap 1.2.1 and
+- **Minimum versions**: polars 1.33, duckdb 1.2.2, pyarrow 16, mcap 1.4 and
   typer 0.18. pip updates them with the upgrade; a project that pins an older
   one has to move the pin. PyYAML is installed too.
 - **Extras**: `[watch]` and `[vision-openai]` still install, but aren't

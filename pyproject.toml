@@ -37,7 +37,9 @@ classifiers = [
 # dependencies" job installs exactly these: pip keeps an older release that a
 # user already has, so one that doesn't work must not satisfy them.
 dependencies = [
-    "mcap>=1.2.1",
+    # 1.4.0 is the first release that reads chunks without a message index:
+    # older ones skip them, and the topic is empty without an error.
+    "mcap>=1.4.0",
     "mcap-ros2-support>=0.5.0",
     "polars>=1.33.0",
     "pandas>=2.0.0",
