@@ -23,7 +23,7 @@ from typing import Any, Callable
 from mcap.records import Schema
 
 from resurrector.core.capabilities import (
-    FROZEN_ROS2_FIX, ROS2_INSTALL_DOCS, ros2_setup_script, sourced_ros_distro,
+    FROZEN_ROS2_FIX, ROS2_INSTALL_DOCS, import_problem, ros2_setup_script, sourced_ros_distro,
 )
 from resurrector.core.invocation import frozen_name, install_kind
 from resurrector.ingest.parser import Message, TopicInfo, _choose_decoder, _decode_with, _FailureLog
@@ -38,11 +38,7 @@ _MAX_LATCHED = 100  # per topic: every static broadcaster's last message fits
 
 def is_rclpy_available() -> bool:
     """Check if rclpy is importable."""
-    try:
-        import rclpy  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return import_problem("rclpy") is None
 
 
 def rclpy_problem() -> str | None:
@@ -50,7 +46,7 @@ def rclpy_problem() -> str | None:
     try:
         import rclpy  # noqa: F401
         return None
-    except ImportError as e:
+    except Exception as e:  # one built for another Python can fail in any way
         why = str(e).splitlines()[0]
     return f"Live mode requires rclpy, the ROS 2 Python client. {_ros2_fix(why)}"
 

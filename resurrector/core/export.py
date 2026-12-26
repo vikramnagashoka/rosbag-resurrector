@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequenc
 import numpy as np
 import polars as pl
 
+from resurrector.core.capabilities import load_extra
 from resurrector.core.invocation import command_prefix, quote_arg
 from resurrector.core.paths import user_path
 from resurrector.ingest.images import to_display, to_png, value_range
@@ -1117,10 +1118,7 @@ class Exporter:
 
             Exporter().export_video(bf["/camera/rgb"], "preview.mp4", fps=10)
         """
-        try:
-            import cv2
-        except ImportError:
-            raise MissingExtraError("vision-lite", "Video export", "OpenCV")
+        cv2 = load_extra("cv2", "vision-lite", "Video export", "OpenCV")
         from resurrector.core.output_folder import output_file, refuse_to_replace_file
 
         if fps is not None and not fps > 0:
@@ -2573,11 +2571,7 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     A store that takes the place of one that people added arrays to is
     written in that one's Zarr format, or theirs couldn't be read in it.
     """
-    try:
-        import zarr
-    except ImportError:
-        raise _zarr_error()
-
+    zarr = load_extra("zarr", "all-exports", "Zarr export", "the zarr package")
     filepath = output_path / f"{name}.zarr"
     filepath.parent.mkdir(parents=True, exist_ok=True)
     # Zarr 3 writes from a thread of its own. After a Ctrl-C it would go on

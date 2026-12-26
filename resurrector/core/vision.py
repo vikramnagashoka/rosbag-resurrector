@@ -23,7 +23,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from resurrector.core.exceptions import ClipModelError, MissingExtraError, UnsupportedImageEncodingError
+from resurrector.core.capabilities import load_extra
+from resurrector.core.exceptions import ClipModelError, UnsupportedImageEncodingError
 from resurrector.core.paths import user_path
 from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest.images import to_display
@@ -271,10 +272,7 @@ class CLIPEmbedder:
         """
         if self._model is not None:
             return
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as e:
-            raise MissingExtraError("vision", "Semantic search") from e
+        SentenceTransformer = load_extra("sentence_transformers", "vision", "Semantic search").SentenceTransformer
         # The cache first: with a plain load, the hub is asked about a cached
         # model every time, and without internet that load fails.
         try:

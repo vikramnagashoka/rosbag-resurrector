@@ -16,18 +16,52 @@ clutters the response shape.
 """
 from __future__ import annotations
 
+import importlib
 import os
 import platform
 import shutil
 from dataclasses import dataclass
 from importlib.util import find_spec
+from types import ModuleType
 from typing import Any
 
+from resurrector.core.exceptions import MissingExtraError
 from resurrector.core.paths import ROS_INSTALL_ROOT
 
 ROS2_INSTALL_DOCS = "https://docs.ros.org/en/jazzy/Installation.html"
 ROS2_INSTALL = f"Install ROS 2 (which provides rclpy). See {ROS2_INSTALL_DOCS}"
 MCAP_RELEASES = "https://github.com/foxglove/mcap/releases"
+
+
+def import_problem(name: str) -> str | None:
+    """Why the package ``name`` can't be imported, or None if it can. One that
+    is there may still fail, with any exception: a system library it needs is
+    missing, or it was built for another Python. Installing it again won't help."""
+    try:
+        importlib.import_module(name)
+    except ModuleNotFoundError as e:
+        if e.name == name:
+            return f"{name} not installed"
+        why = e
+    except Exception as e:
+        why = e
+    else:
+        return None
+    return f"{name} is installed, but fails to load: {(str(why).splitlines() or [type(why).__name__])[0]}"
+
+
+def load_extra(name: str, extra: str, feature: str, needs: str = "") -> ModuleType:
+    """The package ``name`` of the extra ``extra``.
+
+    Raises:
+        MissingExtraError: It isn't installed.
+        ImportError: It is, and fails to load.
+    """
+    if problem := import_problem(name):
+        if problem.endswith("not installed"):
+            raise MissingExtraError(extra, feature, needs)
+        raise ImportError(f"{feature} can't run: {problem}")
+    return importlib.import_module(name)
 
 
 def sourced_ros_distro() -> str | None:
@@ -109,11 +143,7 @@ def _vision_available() -> bool:
 
 
 def _bridge_live_available() -> bool:
-    try:
-        import rclpy  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return import_problem("rclpy") is None
 
 
 def _all_exports_available() -> bool:
@@ -171,20 +201,12 @@ def ros1_convert_install() -> dict[str, Any]:
 
 def _publish_available() -> bool:
     """Publishing to the HuggingFace Hub needs huggingface_hub."""
-    try:
-        import huggingface_hub  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return find_spec("huggingface_hub") is not None
 
 
 def _copilot_available() -> bool:
     """The 'Ask your bag' copilot needs the anthropic SDK."""
-    try:
-        import anthropic  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return find_spec("anthropic") is not None
 
 
 def _lerobot_available() -> bool:

@@ -6,7 +6,6 @@ what's missing. Designed to be the first thing a new user runs.
 
 from __future__ import annotations
 
-import importlib
 import importlib.util
 import os
 import platform
@@ -63,11 +62,13 @@ def _check_python() -> CheckResult:
 
 
 def _check_module(name: str, feature: str, fix: str, tier: str = "core") -> CheckResult:
-    try:
-        importlib.import_module(name)
-        return CheckResult(feature, "pass", f"{name} available", tier=tier)
-    except ImportError:
-        return CheckResult(feature, "warn", f"{name} not installed", fix, tier=tier)
+    from resurrector.core.capabilities import import_problem
+
+    if problem := import_problem(name):
+        if problem.endswith("not installed"):
+            return CheckResult(feature, "warn", problem, fix, tier=tier)
+        return CheckResult(feature, "fail", problem, tier=tier)  # what it names is missing, not the package
+    return CheckResult(feature, "pass", f"{name} available", tier=tier)
 
 
 def _owner(path: Path) -> str:
@@ -523,7 +524,7 @@ def _check_extra(module: str, feature: str, extra: str) -> CheckResult:
 
     install = extra_install(extra)
     r = _check_module(module, feature, install.command, tier="optional")
-    if r.status != "pass":
+    if r.fix_hint:
         r.note = install.note
     return r
 

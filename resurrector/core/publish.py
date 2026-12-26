@@ -66,6 +66,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from resurrector.core.capabilities import load_extra
 from resurrector.core.dataset_readme import (
     cell,
     citation_section,
@@ -777,11 +778,7 @@ def publish_dataset(
     if dry_run:
         return result
 
-    try:
-        from huggingface_hub import HfApi
-    except ImportError:
-        from resurrector.core.exceptions import MissingExtraError
-        raise MissingExtraError("publish", "Publishing", "the huggingface_hub package")
+    HfApi = load_extra("huggingface_hub", "publish", "Publishing", "the huggingface_hub package").HfApi
 
     try:
         api = HfApi(token=token)

@@ -35,7 +35,7 @@ import pytest
 from typer.testing import CliRunner
 
 from resurrector.core import hidden_folder
-from resurrector.core.exceptions import FolderInUseError, NotADatasetError, PublishError
+from resurrector.core.exceptions import FolderInUseError, MissingExtraError, NotADatasetError, PublishError
 from resurrector.core.publish import (
     PublishResult,
     build_dataset_card,
@@ -212,17 +212,8 @@ class TestPublishDataset:
             publish_dataset("/no/such/dir", "me/x", dry_run=True)
 
     def test_import_error_when_hub_missing_and_not_dry_run(self, dataset_dir, monkeypatch):
-        # Simulate huggingface_hub not being importable.
-        import builtins
-        real_import = builtins.__import__
-
-        def fake_import(name, *args, **kwargs):
-            if name == "huggingface_hub":
-                raise ImportError("no hub")
-            return real_import(name, *args, **kwargs)
-
-        monkeypatch.setattr(builtins, "__import__", fake_import)
-        with pytest.raises(ImportError, match="huggingface_hub"):
+        monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+        with pytest.raises(MissingExtraError, match="huggingface_hub"):
             publish_dataset(dataset_dir, "me/x", dry_run=False)
 
 

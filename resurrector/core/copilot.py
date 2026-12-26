@@ -34,8 +34,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.exceptions import DamagedBagError, InvalidTimeWindowError, MissingExtraError, bag_problem
 from resurrector.core.bag_text import rate_text, rates_apart
+from resurrector.core.capabilities import load_extra
+from resurrector.core.exceptions import DamagedBagError, InvalidTimeWindowError, bag_problem
 from resurrector.core.units import sec_to_ns
 
 logger = logging.getLogger("resurrector.core.copilot")
@@ -378,10 +379,7 @@ def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> 
     errors.
     """
     if client is None:
-        try:
-            import anthropic
-        except ImportError:
-            raise MissingExtraError("copilot", "The AI summary", "the anthropic SDK")
+        anthropic = load_extra("anthropic", "copilot", "The AI summary", "the anthropic SDK")
         client = anthropic.Anthropic(timeout=_LLM_TIMEOUT_SEC, max_retries=1)
 
     import json as _json
@@ -428,7 +426,7 @@ def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> 
 
 def _llm_problem(e: Exception, model: str) -> str:
     """Why there's no AI narrative and what to do, without the API key."""
-    if isinstance(e, (MissingExtraError, _NoNarrative)):
+    if isinstance(e, (ImportError, _NoNarrative)):
         return str(e)
     try:
         import anthropic
