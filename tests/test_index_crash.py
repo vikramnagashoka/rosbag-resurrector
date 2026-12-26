@@ -209,6 +209,13 @@ def test_a_folder_that_cannot_be_listed_gets_its_index_whole_too(tmp_path, monke
     assert linked == [tmp_path / "index.db"]
 
 
+def another_index(new, path):
+    """What another program made at ``path`` meanwhile: an index as ``new`` is, and a table to know it by."""
+    shutil.copy(new, path)
+    with contextlib.closing(duckdb.connect(str(path))) as other:
+        other.execute("CREATE TABLE first (x INTEGER)")
+
+
 def test_two_programs_that_make_the_index_share_it(tmp_path, monkeypatch):
     # Would catch: the second one's empty index over the first one's, with what it held by then.
     db = tmp_path / "index.db"
@@ -216,8 +223,7 @@ def test_two_programs_that_make_the_index_share_it(tmp_path, monkeypatch):
 
     def slower(a, b):
         monkeypatch.setattr(os, "link", real)
-        with contextlib.closing(duckdb.connect(str(b))) as other:
-            other.execute("CREATE TABLE first (x INTEGER)")
+        another_index(a, b)
         real(a, b)
 
     monkeypatch.setattr(os, "link", slower)
@@ -230,10 +236,9 @@ def test_two_programs_that_make_the_index_share_it(tmp_path, monkeypatch):
 @pytest.mark.parametrize("another", [False, True])
 def test_an_index_is_made_on_a_disk_without_links(tmp_path, monkeypatch, another):
     # Would catch: no index at all on an exFAT stick, or the empty one over one that another program made meanwhile.
-    def refuses(_, b):
+    def refuses(a, b):
         if another:
-            with contextlib.closing(duckdb.connect(str(b))) as other:
-                other.execute("CREATE TABLE first (x INTEGER)")
+            another_index(a, b)
         raise OSError(45, "Operation not supported")
 
     monkeypatch.setattr(os, "link", refuses)
