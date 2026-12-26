@@ -226,6 +226,11 @@ class BagNotFoundError(ResurrectorError, FileNotFoundError):
         super().__init__(f"{what} not found: {os.fspath(path)}")
 
 
+class NotABagError(ResurrectorError, ValueError):
+    """What is at a path isn't one bag that opens: a folder without a recording
+    or with several, or a file of another kind. The message says what to pass."""
+
+
 class BagEndingError(ResurrectorError, ValueError):
     """A bag was to be written under a name that nothing would open it by."""
 

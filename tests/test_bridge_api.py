@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -278,6 +279,21 @@ class TestBridgeStart:
             "mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": _free_port(), "speed": speed,
         })
         assert r.status_code == 400 and "0.1 to 20" in r.json()["detail"]
+
+    def test_playback_takes_topics_and_loop(self, bridge_env):
+        """Would catch: every topic streamed, once, after a 200 for one topic in a loop."""
+        bag = generate_bag(bridge_env / "b.mcap", BagConfig(duration_sec=0.4))
+        client = TestClient(dash_api.app)
+        body = {"mode": "playback", "bag_path": str(bag), "port": _free_port()}
+        for wrong in ({"topics": "/imu/data"}, {"topics": [1]}, {"loop": "false"}):
+            assert client.post("/api/bridge/start", json={**body, **wrong}).status_code == 400, wrong
+        r = client.post("/api/bridge/start", json={**body, "topics": ["/imu/data"], "loop": True, "speed": 5})
+        assert r.status_code == 200, r.text
+        assert [t["name"] for t in client.get("/api/bridge/proxy/api/topics").json()["available"]] == ["/imu/data"]
+        client.post("/api/bridge/proxy/api/playback/play")
+        time.sleep(1)
+        assert client.get("/api/bridge/proxy/api/status").json()["state"] == "playing"
+        client.post("/api/bridge/stop")
 
     def test_only_this_machine_can_connect_and_the_log_is_in_resurrectors_folder(
         self, bridge_env, monkeypatch,

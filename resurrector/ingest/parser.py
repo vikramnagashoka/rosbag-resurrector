@@ -33,7 +33,8 @@ from mcap.records import Channel
 
 from resurrector.core.bag_text import short_repr
 from resurrector.core.exceptions import (
-    BagNotFoundError, DamagedBagError, DecodeFailedError, UndecodableTopic, UnreadableBagError, bag_problem,
+    BagNotFoundError, DamagedBagError, DecodeFailedError, NotABagError, UndecodableTopic, UnreadableBagError,
+    bag_problem,
 )
 from resurrector.core.paths import user_path
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
@@ -1837,7 +1838,7 @@ def resolve_bag_path(path: str | Path) -> Path:
     converted first, is returned with ``~`` expanded.
 
     Raises:
-        ValueError: ``path`` isn't one bag: a directory split into several
+        NotABagError: ``path`` isn't one bag: a directory split into several
             MCAP files (each is a bag of its own here), a plain folder, or
             a file of another kind. The message says what to pass instead.
     """
@@ -1846,13 +1847,13 @@ def resolve_bag_path(path: str | Path) -> Path:
     path = user_path(path)
     if not path.is_dir():
         if scanner.is_compressed_bag(path):
-            raise ValueError(_compressed(path))
+            raise NotABagError(_compressed(path))
         return path
     files = scanner.ros2_mcap_files(path)
     if len(files) == 1:
         return files[0]
     if files:
-        raise ValueError(
+        raise NotABagError(
             f"{path.resolve().name} is split into {len(files)} MCAP files ({_names([Path(f.name) for f in files])}); "
             f"open one of them"
         )
@@ -1860,15 +1861,15 @@ def resolve_bag_path(path: str | Path) -> Path:
     if scanner.is_ros2_bag_directory(path):
         shards = scanner.ros2_shards(path)
         if shards and shards[0].name.lower().endswith(".mcap.zstd"):
-            raise ValueError(_compressed(shards[0], then=f"open {name}"))
+            raise NotABagError(_compressed(shards[0], then=f"open {name}"))
         if shards:
             return path
-        raise ValueError(f"{name} has a metadata.yaml, but no recording beside it (.mcap or .db3)")
+        raise NotABagError(f"{name} has a metadata.yaml, but no recording beside it (.mcap or .db3)")
     bags = scanner.bags_at(path)
     if not bags:
-        raise ValueError(f"{name} is a folder with no bags in it ({', '.join(sorted(scanner.BAG_EXTENSIONS))})")
+        raise NotABagError(f"{name} is a folder with no bags in it ({', '.join(sorted(scanner.BAG_EXTENSIONS))})")
     shown = [b.relative_to(path) for b in bags]
-    raise ValueError(
+    raise NotABagError(
         f"{name} is a folder with {len(bags)} bag{'s'[:len(bags) > 1]} in it: {_names(shown)}. Pass "
         + ("that one" if len(bags) == 1 else "one of them") + "; scan, health and qc take a whole folder"
     )
@@ -1906,7 +1907,8 @@ def parse_bag(path: str | Path, auto_convert: bool = True) -> MCAPParser:
     Raises:
         ConversionError: the recording couldn't be converted (a
             ``NotImplementedError``).
-        ValueError: ``path`` isn't a bag.
+        NotABagError: ``path`` isn't a bag (a ``ValueError``).
+        BagNotFoundError: there's nothing at ``path``.
     """
     from resurrector.ingest.convert import converted_mcap, needs_conversion
 
@@ -1914,7 +1916,9 @@ def parse_bag(path: str | Path, auto_convert: bool = True) -> MCAPParser:
     if path.suffix.lower() == ".mcap" and not path.is_dir():
         return MCAPParser(path)
     if not needs_conversion(path):
-        raise ValueError(
+        if not path.exists():
+            raise BagNotFoundError(path)
+        raise NotABagError(
             f"Unsupported file format: {path.suffix.lower() or path.name!r} (expected .mcap, .bag or .db3)"
         )
     if not auto_convert:

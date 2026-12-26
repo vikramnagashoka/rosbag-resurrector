@@ -156,12 +156,12 @@ def two_bags(client, tmp_path):
     return bags, _index(*bags)
 
 
-def _check_all(client, bag, other, out, says: list[str], status: int) -> None:
+def _check_all(client, bag, other, out, says: list[str], *status: int) -> None:
     wrong = {}
     for method, url, body in _requests(bag, other, out):
         r = client.request(method, url, json=body)
         detail = r.json().get("detail") if "json" in r.headers["content-type"] else r.text
-        if r.status_code != status or not all(s in str(detail) for s in says):
+        if r.status_code not in status or not all(s in str(detail) for s in says):
             wrong[url] = (r.status_code, detail)
     assert not wrong
 
@@ -182,6 +182,95 @@ def test_every_view_says_that_the_file_is_locked(client, two_bags, tmp_path):
         _check_all(client, bag, other, tmp_path / "out", ["permission denied", str(locked.resolve())], 403)
     finally:
         locked.chmod(0o644)
+
+
+def _shardless(path: Path) -> None:
+    path.mkdir()
+    (path / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n")
+
+
+@pytest.mark.parametrize("becomes, says", [
+    (Path.mkdir, "is a folder with no bags in it"),
+    (_shardless, "has a metadata.yaml, but no recording beside it"),
+    (lambda path: (path.mkdir(), (path / "run_0.db3").write_bytes(b"")), "run_0.db3"),
+    (lambda path: (path.mkdir(), (path / "run_0.mcap.zstd").write_bytes(b"")), "no bags in it"),
+], ids=["empty folder", "no shards", "no metadata", "compressed"])
+def test_every_view_says_that_the_folder_holds_no_recording(client, two_bags, tmp_path, becomes, says):
+    """Would catch: "Something went wrong in the dashboard (ValueError)" on 20 routes."""
+    [path, _], [bag, other] = two_bags
+    path.unlink()
+    becomes(path)
+    _check_all(client, bag, other, tmp_path / "out", [path.name, says], 400, 422)
+
+
+def test_every_view_says_that_a_rosbag2_folder_is_gone(client, two_bags, tmp_path):
+    """Would catch: "Unsupported file format: 'run'" for a path without an ending."""
+    [bag, other], folder = two_bags[1], tmp_path / "bags" / "run"
+    index = BagIndex()
+    index.conn.execute("UPDATE bags SET path = ? WHERE id = ?", [str(folder), bag])
+    index.close()
+    _check_all(client, bag, other, tmp_path / "out", ["file is gone", str(folder)], 404)
+
+
+@pytest.mark.parametrize("variable, default", [
+    ("RESURRECTOR_UPLOADS_DIR", "uploads"), ("RESURRECTOR_BRIDGE_LOG_DIR", "logs")])
+def test_folders_that_variables_name(tmp_path, monkeypatch, variable, default):
+    """Would catch: a folder called "~" beside the dashboard, full of uploads."""
+    from resurrector.dashboard import api
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    for set_to, folder in (("~/mine", tmp_path / "mine"), ("  ", tmp_path / "x"), ("rel", Path("rel"))):
+        monkeypatch.setenv(variable, set_to)
+        assert api._folder_setting(variable, tmp_path / "x") == folder
+    monkeypatch.setenv(variable, "~/mine")
+    if default == "logs":
+        assert api._bridge_log_path(9090) == tmp_path / "mine" / "bridge-9090.log"
+        return
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    bag = generate_bag(tmp_path / "a.mcap", BagConfig(duration_sec=0.5))
+    r = TestClient(app).post("/api/bags/upload?filename=a.mcap", content=bag.read_bytes())
+    assert r.status_code == 200 and Path(r.json()["path"]).is_relative_to((tmp_path / "mine").resolve()), r.text
+    assert not (tmp_path / "~").exists()
+
+
+def test_topics_that_end_like_an_address_of_the_camera_pages(client, tmp_path):
+    """Would catch: "Topic '/camera' not found" for the topic /camera/thumbnail."""
+    from mcap_ros2.writer import Writer
+
+    path = tmp_path / "odd.mcap"
+    names = ["/camera/thumbnail", "/robot/frame/3", "/frame/0", "/thumbnail"]
+    with open(path, "wb") as f:
+        w = Writer(f)
+        schema = w.register_msgdef("std_msgs/msg/Float64", "float64 data")
+        for i in range(3):
+            for k, name in enumerate(names):
+                w.write_message(name, schema, {"data": float(k)}, T0 + i, T0)
+        w.finish()
+    [bag] = _index(path)
+    for k, name in enumerate(names):
+        r = client.get(f"/api/bags/{bag}/topics{name}")
+        assert r.status_code == 200 and {row["data"] for row in r.json()["data"]} == {k}, (name, r.text)
+        assert list(client.get(f"/api/bags/{bag}/topics{name}?layout=series").json()["series"]) == ["data"]
+        for part in ("/frame/0", "/thumbnail"):  # still the pictures of a topic that isn't one
+            assert "is not an image topic" in client.get(f"/api/bags/{bag}/topics{name}{part}").json()["detail"]
+
+
+def test_every_error_the_core_words_reaches_the_page():
+    """Would catch: the reason for a refusal only in the server's log."""
+    from resurrector.core import exceptions
+
+    def kinds(of):
+        for kind in of.__subclasses__():
+            yield kind
+            yield from kinds(kind)
+
+    unnamed = [kind.__name__ for kind in kinds(exceptions.ResurrectorError)
+               if next(app.exception_handlers[k] for k in kind.__mro__ if k in app.exception_handlers)
+               is app.exception_handlers[Exception]]
+    assert not unnamed
 
 
 def test_every_view_says_when_the_index_has_no_such_bag(client, two_bags, tmp_path):

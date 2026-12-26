@@ -152,3 +152,98 @@ def test_another_bag_of_the_same_name_is_another_bag(client, tmp_path):
     assert pl.read_parquet(out / "signal.parquet")["data"][0] == 100
     # What tells them apart isn't where they are: the folder may be shared.
     assert "run_a" not in (out / ".resurrector-export.json").read_text()
+
+
+@pytest.mark.parametrize("route", ["export", "trim", "dataset"])
+def test_a_format_that_takes_fewer_messages_says_so(client, runs, tmp_path, monkeypatch, route):
+    """Would catch: "Something went wrong in the dashboard (LargeTopicError)"."""
+    monkeypatch.setattr("resurrector.core.export.NUMPY_HARD_CAP", 10)
+    if route == "export":
+        r = client.post(f"/api/bags/{runs[0]}/export", params={"format": "numpy", "output_dir": str(tmp_path / "out")})
+    elif route == "trim":
+        r = _trim(client, runs[0], tmp_path / "out", end=2, format="numpy")
+    else:
+        client.post("/api/datasets", json={"name": "d"})
+        made = client.post("/api/datasets/d/versions", json={
+            "version": "1", "bag_refs": [{"path": str(tmp_path / "run_1.mcap")}], "export_format": "numpy"})
+        assert made.status_code == 200, made.text
+        r = client.post("/api/datasets/d/versions/1/export", json={"output_dir": str(tmp_path / "out")})
+    assert r.status_code == 413 and "at most 10 rows" in r.json()["detail"], r.text
+    assert "parquet" in r.json()["detail"]
+    assert not list(tmp_path.glob("out/**/*.npz"))
+
+
+@pytest.mark.parametrize("raised", ["SyncBufferExceededError", "SyncOutOfOrderError", "SyncSchemaDriftError"])
+def test_why_topics_cannot_be_aligned_reaches_the_page(client, runs, tmp_path, monkeypatch, raised):
+    """The synced view said it; an export of the same topics was "Something went wrong"."""
+    from resurrector.core import exceptions
+    from resurrector.core.bag_frame import BagFrame
+
+    kind = getattr(exceptions, raised)
+
+    def sync(self, *args, **kwargs):
+        error = kind.__new__(kind)
+        Exception.__init__(error, "/signal is why")
+        raise error
+
+    monkeypatch.setattr(BagFrame, "sync", sync)
+    monkeypatch.setattr("resurrector.core.export.Exporter.export", sync)
+    for r in (client.get(f"/api/bags/{runs[0]}/sync", params={"topics": "/signal"}),
+              client.post(f"/api/bags/{runs[0]}/export", params={"sync": True, "output_dir": str(tmp_path / "out")})):
+        assert r.status_code == 422 and "/signal is why" in r.json()["detail"], r.text
+
+
+@pytest.mark.parametrize("route", ["export", "dataset"])
+@pytest.mark.parametrize("name", ["run_1.mcap", "notes.txt"])
+def test_an_output_folder_that_is_a_file(client, runs, tmp_path, route, name):
+    """Would catch: "Can't open run_1.mcap: not a directory" and a 500 for an export into the bag itself."""
+    (tmp_path / "notes.txt").write_text("mine")
+    before = (tmp_path / name).read_bytes()
+    if route == "export":
+        r = client.post(f"/api/bags/{runs[0]}/export", params={"output_dir": str(tmp_path / name)})
+    else:
+        r = client.post("/api/datasets/d/versions/1/export", json={"output_dir": str(tmp_path / name)})
+    assert r.status_code == 400 and "is a file. Choose a folder" in r.json()["detail"], r.text
+    assert (tmp_path / name).read_bytes() == before
+
+
+@pytest.mark.parametrize("value", ["false", "no", 0, 1, []])
+def test_overwrite_is_true_or_false(client, runs, tmp_path, value):
+    """Would catch: a file replaced by a request that said "overwrite": "false"."""
+    out = tmp_path / "mine.csv"
+    out.write_text("mine")
+    trimmed = _trim(client, runs[0], out, overwrite=value)
+    client.post("/api/datasets", json={"name": "d"})
+    client.post("/api/datasets/d/versions", json={"version": "1", "bag_refs": [{"path": str(tmp_path / "run_1.mcap")}]})
+    exported = client.post("/api/datasets/d/versions/1/export", json={"output_dir": str(tmp_path / "o"), "overwrite": value})
+    for r in (trimmed, exported):
+        assert r.status_code == 400 and "'overwrite' must be true or false" in r.json()["detail"], r.text
+    assert out.read_text() == "mine"
+
+
+def test_an_export_aligns_with_the_method_that_was_picked(client, tmp_path):
+    """Would catch: "interpolate" picked in the dialog, and the nearest values in the file."""
+    from tests.fixtures.run_bags import T0
+    from mcap_ros2.writer import Writer
+
+    path = tmp_path / "two.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        schema = w.register_msgdef("std_msgs/msg/Float64", "float64 data")
+        for ms in range(0, 1000, 10):
+            if ms % 100 == 0:
+                w.write_message("/slow", schema, {"data": float(ms)}, T0 + ms * 10**6, T0)
+            w.write_message("/fast", schema, {"data": float(ms)}, T0 + ms * 10**6, T0)
+        w.finish()
+    [bag] = _index(path)
+
+    def at_40_ms(**more):
+        out = tmp_path / str(more.get("sync_method"))
+        r = client.post(f"/api/bags/{bag}/export", params={"sync": True, "output_dir": str(out), **more})
+        assert r.status_code == 200, r.text
+        return pl.read_parquet(out / "synced.parquet")["slow__data"][4]
+
+    assert at_40_ms() == 0
+    assert at_40_ms(sync_method="interpolate") == pytest.approx(40)
+    r = client.post(f"/api/bags/{bag}/export", params={"sync": True, "sync_method": "linear", "output_dir": str(tmp_path / "x")})
+    assert r.status_code == 400 and "sample_and_hold" in r.json()["detail"]

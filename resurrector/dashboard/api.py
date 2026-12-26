@@ -34,13 +34,13 @@ from resurrector.core import invocation
 from resurrector.core.exceptions import (
     BagNotFoundError,
     ClipModelError,
-    ConversionError,
     DamagedBagError,
     DatasetExistsError,
     DecodeFailedError,
     EarlierExportError,
     InvalidDatasetVersionError,
     InvalidTimeWindowError,
+    LargeTopicError,
     LeRobotFrameShapeError,
     PathNotAllowedError,
     ResurrectorError,
@@ -50,7 +50,7 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.paths import (
     DB_PATH_ENV, HOME_ENV, default_index_path, is_within, resolve_allowed_roots,
-    resurrector_home, validate_definitions_path, validate_path,
+    resurrector_home, user_path, validate_definitions_path, validate_path,
 )
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
@@ -230,12 +230,33 @@ def _file_name(name: str, what: str) -> str:
     return name
 
 
-def _output_folder(raw: Any, what: str = "an output folder") -> Path:
-    """The folder (or ``what`` else) a route writes to, absolute. ``~`` is the
-    home folder, and it doesn't have to exist yet."""
+def _output_path(raw: Any, what: str) -> Path:
+    """Where a route writes ``what``, absolute. ``~`` is the home folder, and
+    it doesn't have to exist yet."""
     if not _typed_path(raw or ""):
         raise HTTPException(400, f"Enter {what}.")
     return _validate_path(raw)
+
+
+def _output_folder(raw: Any) -> Path:
+    folder = _output_path(raw, "an output folder")
+    if folder.is_file():  # often the bag itself
+        raise HTTPException(400, f"{folder} is a file. Choose a folder to write into.")
+    return folder
+
+
+def _flag(payload: dict[str, Any], name: str) -> bool:
+    """A yes or no from a request's body. Python takes the text "false" for a
+    yes, and ``overwrite`` then replaced a file."""
+    value = payload.get(name)
+    if value is not None and not isinstance(value, bool):
+        raise HTTPException(400, f"'{name}' must be true or false.")
+    return bool(value)
+
+
+def _folder_setting(variable: str, default: Path) -> Path:
+    """The folder an environment variable names, ``~`` and all, or ``default``."""
+    return user_path(os.environ.get(variable, "").strip() or default)
 
 
 def _export_problem(e: OSError, output: Path, bag: str | None = None) -> Exception:
@@ -852,32 +873,32 @@ def get_topic_data(
     The ``{topic_name:path}`` wildcard is greedy, so it also matches
     sub-routes like ``.../frame/N`` and ``.../thumbnail``. We dispatch
     those inline here so FastAPI doesn't need two separate handlers to
-    disambiguate.
+    disambiguate. A topic of the bag that is called ``/camera/thumbnail``
+    itself comes first.
     """
-    # Dispatch sub-routes before running the full topic-data query.
-    m = _FRAME_SUBROUTE.match(topic_name)
-    if m:
-        return get_frame_image(
-            bag_id=bag_id,
-            topic_name=m.group("topic"),
-            frame_index=int(m.group("idx")),
-            width=width,
-        )
-    if topic_name.endswith(_THUMB_SUBROUTE):
-        return get_topic_thumbnail(
-            bag_id=bag_id,
-            topic_name=topic_name.removesuffix(_THUMB_SUBROUTE),
-        )
+    bag = _indexed_bag(bag_id)
+    topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
+    if all(t["name"] != topic_name for t in bag["topics"]):
+        if m := _FRAME_SUBROUTE.match(topic_name):
+            return get_frame_image(
+                bag_id=bag_id,
+                topic_name=m.group("topic"),
+                frame_index=int(m.group("idx")),
+                width=width,
+            )
+        if topic_name.endswith(_THUMB_SUBROUTE):
+            return get_topic_thumbnail(
+                bag_id=bag_id,
+                topic_name=topic_name.removesuffix(_THUMB_SUBROUTE),
+            )
 
     from resurrector.dashboard.cache import (
         file_version, get_topic_cache, set_topic_cache, topic_cache_key,
     )
 
-    bag = _indexed_bag(bag_id)
     file = file_version(bag["path"])  # before the read: a file replaced during it counts as another
 
     from resurrector.core.bag_frame import BagFrame
-    topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
 
     if layout == "series" and max_points is None:
         max_points = 1000
@@ -1251,8 +1272,6 @@ def get_synced_data(
         raise HTTPException(404, str(e.args[0]))
     except ValueError as e:
         raise HTTPException(400, str(e))
-    except ResurrectorError as e:  # a full buffer, a type change mid-topic
-        raise HTTPException(422, str(e))
 
     if "timestamp_ns" not in df.columns:  # none of the topics has a message
         df = pl.DataFrame(schema={"timestamp_ns": pl.Int64})
@@ -1419,14 +1438,19 @@ async def _export_error_handler(request: Request, exc: ExportError) -> JSONRespo
     return JSONResponse(status_code=422, content={"detail": _export_error_detail(exc)})
 
 
-@app.exception_handler(UnreadableBagError)
-@app.exception_handler(ConversionError)
-@app.exception_handler(DecodeFailedError)
-async def _unreadable_bag_handler(request: Request, exc: Exception) -> JSONResponse:
-    """The bag is damaged, unfinished, needs a converter this machine
-    doesn't have, or has a topic no message of which decodes: 422 that says
-    which, and what to do."""
-    return JSONResponse(status_code=422, content={"detail": _bag_error_text(exc)})
+@app.exception_handler(ResurrectorError)
+async def _core_error_handler(request: Request, exc: ResurrectorError) -> JSONResponse:
+    """What the core refuses or can't read, and says in words: a damaged or
+    missing recording, one that needs a converter this machine doesn't have, a
+    topic too long for a format or that changes its type. A page got "Something
+    went wrong in the dashboard" for each kind no route had thought of."""
+    if isinstance(exc, OSError):
+        return await _file_problem_handler(request, exc)
+    if isinstance(exc, ImportError):
+        missing = _capability_unavailable(exc)
+        return JSONResponse(status_code=missing.status_code, content={"detail": missing.detail})
+    return JSONResponse(status_code=413 if isinstance(exc, LargeTopicError) else 422,
+                        content={"detail": _bag_error_text(exc)})
 
 
 def _bag_error_text(exc: Exception) -> str:
@@ -1544,6 +1568,8 @@ def export_bag(
     topics: str | None = Query(default=None, description="Comma-separated topics"),
     format: str | None = Query(default=None, description="Output format; overrides preset"),
     sync: bool | None = Query(default=None, description="Time-align before export; overrides preset"),
+    sync_method: str | None = Query(
+        default=None, description="nearest, interpolate or sample_and_hold, with sync; overrides preset"),
     output_dir: str = Query(default="./export", description="Output directory"),
     preset: str | None = Query(default=None, description="Named export preset (lerobot, rlds, etc.)"),
     downsample_hz: float | None = Query(default=None, description="Downsample rate; overrides preset"),
@@ -1567,7 +1593,8 @@ def export_bag(
     (parquet / hdf5 / csv / numpy / zarr / lerobot / rlds); chunk-streaming
     formats stay bounded by chunk size, while lerobot holds one episode's
     frame grid and ignores ``sync``. Returns 503 (``capability_unavailable``)
-    when an export's extra is missing, 409 when the folder holds files this
+    when an export's extra is missing, 413 for a topic with more messages than
+    the format takes, 409 when the folder holds files this
     export may not replace or would mix with (see
     ``resurrector.core.output_folder``), and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the chosen format can't store some
@@ -1595,6 +1622,7 @@ def export_bag(
                 format=format,
                 output=str(output),
                 sync=sync,
+                sync_method=sync_method,
                 downsample_hz=downsample_hz,
                 preset=preset,
                 skip_undecodable=skip_undecodable,
@@ -1813,9 +1841,7 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
     # scan_path target exactly this one bag. Base defaults to the home cache
     # (always inside the allowed roots so later frame/export path validation
     # passes); override with RESURRECTOR_UPLOADS_DIR.
-    uploads_base = Path(
-        os.environ.get("RESURRECTOR_UPLOADS_DIR") or resurrector_home() / "uploads"
-    )
+    uploads_base = _folder_setting("RESURRECTOR_UPLOADS_DIR", resurrector_home() / "uploads")
     dest_dir = (uploads_base / uuid.uuid4().hex).resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / name
@@ -2622,6 +2648,7 @@ def export_dataset_version_api(
     """
     payload = payload or {}
     output_dir = _output_folder(payload.get("output_dir", "./datasets"))
+    overwrite = _flag(payload, "overwrite")
     mgr = _get_dataset_manager()
     try:
         # Checked up front: export_version raises KeyError for these, and
@@ -2633,8 +2660,7 @@ def export_dataset_version_api(
             raise HTTPException(404, f"Version '{version}' not found for dataset '{name}'")
         try:
             with _core_notes() as said:
-                path = mgr.export_version(name, version, output_dir=str(output_dir),
-                                          overwrite=bool(payload.get("overwrite")))
+                path = mgr.export_version(name, version, output_dir=str(output_dir), overwrite=overwrite)
         except UndecodableTopicError:
             raise  # 422, see _undecodable_handler
         except LeRobotFrameShapeError as e:
@@ -2658,6 +2684,8 @@ def export_dataset_version_api(
                     name, e.suggested_formats, program=_cli_command(), quote=_shell_arg,
                 )
             raise HTTPException(422, _export_error_detail(e, message))
+        except ResurrectorError:
+            raise  # says what's wrong itself, see _core_error_handler
         except Exception as e:
             logger.exception("Export of dataset %s %s failed", name, version)
             raise HTTPException(500, f"Export failed: {e}. Nothing was written to {output_dir / name / version}.")
@@ -2698,8 +2726,7 @@ def _bridge_log_path(port: int) -> Path:
     truncated on every start, so it holds a single session's startup
     errors, tracebacks and warnings.
     """
-    log_dir = os.environ.get("RESURRECTOR_BRIDGE_LOG_DIR") or resurrector_home() / "logs"
-    return Path(log_dir) / f"bridge-{port}.log"
+    return _folder_setting("RESURRECTOR_BRIDGE_LOG_DIR", resurrector_home() / "logs") / f"bridge-{port}.log"
 
 
 def _open_bridge_log(port: int) -> tuple[Path, Any]:
@@ -2793,8 +2820,9 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
       {
         "mode": "playback" | "live",
         "bag_path": "..."          # required for playback
-        "topics": ["/imu/data"]    # required for live
+        "topics": ["/imu/data"]    # required for live; for playback, every topic if left out
         "speed": 1.0               # optional for playback, 0.1 to 20
+        "loop": false              # optional for playback
         "port": 9090               # optional, 1024 to 65535
       }
 
@@ -2837,6 +2865,11 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
     except (TypeError, ValueError):
         raise HTTPException(400, "Give a playback speed from 0.1 to 20, e.g. 2.")
 
+    topics = payload.get("topics") or []
+    if not isinstance(topics, list) or not all(isinstance(t, str) for t in topics):
+        raise HTTPException(400, "'topics' must be a list of topic names")
+    loop = _flag(payload, "loop")
+
     state = _get_bridge_state()
     if state["process"] and state["process"].poll() is None:
         raise HTTPException(409, (
@@ -2860,18 +2893,18 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
                 PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(bag_file))))
         cmd.append(str(bag_file))
         cmd.extend(["--speed", str(speed)])
+        if loop:
+            cmd.append("--loop")
         # No terminal to ask in: stream what can be decoded, with the
         # definitions this dashboard has loaded.
         from resurrector.ingest.custom_decoders import loaded_paths
         for p in loaded_paths():
             cmd.extend(["--decoders", str(p)])
         cmd.append("--skip-undecodable")
-    else:
-        topics = payload.get("topics") or []
-        if not topics:
-            raise HTTPException(400, "'topics' is required for live mode")
-        for t in topics:
-            cmd.extend(["--topic", str(t)])
+    elif not topics:
+        raise HTTPException(400, "'topics' is required for live mode")
+    for t in topics:
+        cmd.append(f"--topic={t}")
 
     cmd.extend(["--host", "127.0.0.1", "--port", str(port)])
     cmd.append("--no-browser")  # don't open a viewer; the dashboard IS the viewer
@@ -3160,12 +3193,12 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
 
     format_str = str(payload["format"])
     one_file = format_str in ("mcap", "mp4")
-    output_path = _output_folder(payload["output_path"], "a file name" if one_file else "an output folder")
+    output_path = _output_path(payload["output_path"], "a file name" if one_file else "an output folder")
     if one_file and output_path.is_dir():
         raise HTTPException(400, f"{output_path} is a folder. Add a file name.")
 
     bag = _indexed_bag(bag_id)
-    overwrite = bool(payload.get("overwrite"))
+    overwrite = _flag(payload, "overwrite")
 
     try:
         with _core_notes() as said:
@@ -3228,7 +3261,6 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     change.
     """
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.exceptions import LargeTopicError
     from resurrector.core.streaming import silence_ns, stream_series
     from resurrector.core.transforms import (
         apply_polars_expression,
