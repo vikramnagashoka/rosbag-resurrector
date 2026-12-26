@@ -68,6 +68,7 @@ from resurrector.core.exceptions import (
     DAMAGED_PARTS_NAMED,
     ConversionError,
     DamagedBagError,
+    EmptyExportError,
     ImpossibleTimeError,
     LargeTopicError,
     LeRobotFrameShapeError,
@@ -76,8 +77,10 @@ from resurrector.core.exceptions import (
     ResurrectorError,
     TopicNotFoundError,
     UnreadableBagError,
+    UndecodableTopic,
     UndecodableTopicError,
     UnsupportedImageEncodingError,
+    anchor_problem,
     bag_problem,
 )
 from resurrector.core import invocation
@@ -91,8 +94,8 @@ from resurrector.core.paths import (
 from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
-from resurrector.core.topic_names import comma_note, renamed, safe_names, topic_of_column
-from resurrector.core.units import ms_to_ns, number, sec_to_ns
+from resurrector.core.topic_names import anchor_name, comma_note, renamed, safe_names, topic_of_column
+from resurrector.core.units import limit_as_json, ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import (
     SAID, add_bag_file, is_ros2_bag_directory, missing_note, recording_size, ros2_mcap_files,
@@ -172,10 +175,10 @@ def _undecodable_follow_up(name: str, args: dict[str, Any], und_names: list[str]
     """The exact call behind each choice of an ``undecodable_topics`` error.
 
     ``health_only`` means: export the other topics (``skip_undecodable``),
-    sync the other topics (when two remain and the anchor isn't one of
-    the undecodable ones), or read the health check instead. An export
-    that already skipped and still failed had nothing decodable left, so
-    it gets the health check, never the same call again. ``selected`` is
+    sync the other topics (when two remain), or read the health check
+    instead. An export that already skipped and still failed had nothing
+    decodable left, so it gets the health check, never the same call again,
+    and so does a sync or an export whose anchor is the topic. ``selected`` is
     the call's topic selection when the caller knows it (export's default
     is every topic).
     """
@@ -186,9 +189,11 @@ def _undecodable_follow_up(name: str, args: dict[str, Any], und_names: list[str]
     }
     und = set(und_names)
     selected = selected if selected is not None else (args.get("topics") or [])
-    if name == "export" and not args.get("skip_undecodable") and not (selected and set(selected) <= und):
+    if anchor_of(args) in und:
+        follow["health_only"] = {"tool": "health_check", "args": {"bag": bag, "topics": und_names[:UNDECODABLE_CAP]}}
+    elif name == "export" and not args.get("skip_undecodable") and not (selected and set(selected) <= und):
         follow["health_only"] = {"tool": "export", "args": {**args, "skip_undecodable": True}}
-    elif name == "sync_topics" and args.get("anchor") not in und and len([t for t in selected if t not in und]) >= 2:
+    elif name == "sync_topics" and len([t for t in selected if t not in und]) >= 2:
         follow["health_only"] = {"tool": "sync_topics",
                                  "args": {**args, "topics": [t for t in selected if t not in und]}}
     else:
@@ -196,12 +201,19 @@ def _undecodable_follow_up(name: str, args: dict[str, Any], und_names: list[str]
     return follow
 
 
+def anchor_of(args: dict[str, Any]) -> Any:
+    """The anchor a call of sync_topics or export gives, or None."""
+    sync = args.get("sync")
+    return args.get("anchor") or (sync.get("anchor") if isinstance(sync, dict) else None)
+
+
 def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
-                       selected: list[str] | None = None) -> ToolError:
+                       selected: list[str] | None = None, anchor: str | None = None) -> ToolError:
     """The ``undecodable_topics`` error: topics, the three choices, and the call behind each.
 
     ``call`` is the (tool, arguments) the follow-up calls repeat; it
-    defaults to the running call. ``selected`` is the topics the call reads.
+    defaults to the running call. ``selected`` is the topics the call reads,
+    ``anchor`` the sync's when that is the topic.
     The listed topics are cut to 200 characters (bag text; ``reason``
     quotes the bag's schema encoding); ``follow_up`` keeps the full names,
     so its calls name topics that exist.
@@ -220,12 +232,14 @@ def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
     return ToolError(
         "undecodable_topics",
         f"Resurrector can't decode {names}: the bag has no usable message definition for "
-        f"{'it' if len(topics) == 1 else 'them'}.",
+        f"{'it' if len(topics) == 1 else 'them'}." if anchor is None else
+        anchor_problem(UndecodableTopic(**topics[0])),
         hint=(
             "Find the folder of .msg definitions: look in the workspace (<package>/msg/<Type>.msg, e.g. "
             "under ~/ros2_ws/src), or ask the user. Call load_definitions(path) with it, then retry this "
-            "call. Or go on without these topics: follow_up.health_only is that call (the health checks "
-            "still cover them)."
+            "call. " + (
+                "Or go on without these topics: follow_up.health_only is that call (the health checks "
+                "still cover them)." if anchor is None else "Or pass another anchor, or none for the topic with the most messages.")
         ),
         **data,
     )
@@ -383,7 +397,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         ).to_dict()
     if isinstance(e, UndecodableTopicError):
         # Same shape as the tools' own check (its text names the Python API, not the tools).
-        return _undecodable_error(e.topics).to_dict()
+        return _undecodable_error(e.topics, anchor=e.anchor).to_dict()
     if isinstance(e, LargeTopicError):
         return ToolError("large_topic", str(e), hint=(
             'Pass format="parquet", which takes any number of messages.' if e.export_format
@@ -1011,7 +1025,9 @@ def _topic_info(bf: BagFrame, topic: str):
                     hint="bag_summary lists the topics.", **data)
 
 
-def _check_decodable(bf: BagFrame, topics: list[str]) -> None:
+def _check_decodable(bf: BagFrame, topics: list[str], anchor: str | None = None) -> None:
+    if anchor and (und := bf.undecodable_topics([anchor])):
+        raise _undecodable_error(und, anchor=anchor)
     und = bf.undecodable_topics(topics)
     if und:
         raise _undecodable_error(und, selected=topics)
@@ -1520,7 +1536,7 @@ def _drop_partial(partial: Path, e: BaseException) -> None:
     shutil.rmtree(partial, ignore_errors=True)
 
 
-def _payload_note(bf: BagFrame, topics: list[str] | None, format: str, preset: str | None) -> dict[str, Any]:
+def _payload_note(bf: BagFrame, topics: list[str], format: str) -> dict[str, Any]:
     """Name the exported topics whose pixels or points the files leave out.
 
     The built-in Image, CompressedImage and PointCloud2 decoders keep each
@@ -1528,19 +1544,11 @@ def _payload_note(bf: BagFrame, topics: list[str] | None, format: str, preset: s
     NumPy, Zarr and RLDS get no image or point data. LeRobot writes images
     as one video per camera, but no format writes points.
     """
-    from resurrector.core.export import apply_topic_filter, resolve_preset
     from resurrector.ingest import parser
 
-    if topics is None:
-        try:
-            chosen = apply_topic_filter(bf, resolve_preset(preset)["topic_filter"])
-        except ValueError:
-            chosen = bf.topic_names
-    else:
-        chosen = topics
     types = {t.name: t.message_type for t in bf.metadata.topics}
     left = []
-    for t in chosen:
+    for t in topics:
         mt = types.get(t, "")
         if mt not in parser._METADATA_ONLY or parser._DECODER_REGISTRY.get(mt) not in parser._METADATA_DECODERS:
             continue  # a .msg override decodes the whole message
@@ -2884,11 +2892,12 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     except ValueError as err:
         raise ToolError("invalid_arguments", f"{err}.",
                         hint="Pass tolerance_ms= in milliseconds, or leave it out for the method's own.") from None
-    for t in topics:
-        _topic_info(bf, t)
-    if anchor is not None and anchor not in topics:
-        raise ToolError("invalid_arguments", f"anchor {anchor!r} must be one of the topics.",
-                        hint="Add it to topics=[...], or leave anchor out for the fastest topic.")
+    if anchor is not None:
+        _topic_info(bf, anchor)
+        _check_decodable(bf, [], anchor)
+        if anchor not in topics:
+            raise ToolError("invalid_arguments", f"anchor {anchor!r} must be one of the topics.",
+                            hint="Add it to topics=[...], or leave anchor out for the topic with the most messages.")
     _check_decodable(bf, topics)
     s, e, s_ns, stop_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
@@ -2977,7 +2986,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                 for t in topics for k, v in _left_out(bf, t, s_ns, stop_ns).items()]
         late = sorted(left_out.values(), key=lambda c: c["starts_sec"])
         out = {
-            "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": tolerance_ms,
+            "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": limit_as_json(tolerance_ms),
             "anchor": anchor, "window": {"start_sec": s, "end_sec": e}, "path": "synced.parquet", "rows": rows,
             "match_rate": {p: budget.round_sig(n / rows) for p, n in matched.items()},
             "preview": preview, "columns_total": columns_total,
@@ -3017,6 +3026,10 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     return out
 
 
+_SYNC_HINT = ("sync takes method (nearest, interpolate or sample_and_hold), tolerance_ms in milliseconds, and anchor, "
+              "one of the topics that has messages.")
+
+
 @_tool(read_only=False, long_running=True, trim_hint=lambda key, kept, result: (
     "The folder at path holds them all." if key == "files" else "Pass fewer topics=[...] to see the rest."))
 def export(bag: str, topics: list[str] | None = None, format: str | None = None,
@@ -3045,6 +3058,7 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
         EXPORT_FORMATS,
         check_anchor,
         check_format,
+        chosen_topics,
         dependency_error,
         listed_files,
         listed_prefixes,
@@ -3058,9 +3072,10 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
         raise ToolError("invalid_arguments", "topics is empty.", hint="Name the topics, or leave it out for all of them.")
     bf = _open_bag(bag)
     try:
-        format = resolve_preset(preset, format=format)["format"]
+        resolved = resolve_preset(preset, format=format, sync=None if sync is None else True, topics=topics)
     except ValueError as e:
         raise ToolError("invalid_arguments", str(e), hint="Pass one of those as preset, or leave preset out.") from e
+    format = resolved["format"]
     try:
         check_format(format)
     except ValueError as e:
@@ -3074,6 +3089,10 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
                         hint="find_bags(path=...) shows each bag's message_count.")
     for t in topics or []:
         _topic_info(bf, t)
+    try:
+        chosen = chosen_topics(bf, resolved, preset)
+    except ValueError as e:
+        raise ToolError("invalid_arguments", str(e), hint="Name the topics=[...], or pass another preset.") from e
     settings = {k: v for k, v in (sync or {}).items() if v is not None}
     try:
         if unknown := [k for k in settings if k not in ("method", "tolerance_ms", "anchor")]:
@@ -3082,15 +3101,16 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
             raise ValueError(f"Unknown sync method: {settings['method']}.")
         if "tolerance_ms" in settings:
             number("tolerance_ms", settings["tolerance_ms"])
-        if "anchor" in settings:
-            _topic_info(bf, settings["anchor"])
-            check_anchor(settings["anchor"], topics or bf.topic_names, format, True)
+        if anchor_name(anchor := settings.get("anchor")):
+            _topic_info(bf, anchor)
+        check_anchor(bf, anchor, chosen, format, resolved["sync"])
+    except UndecodableTopicError:
+        raise
     except ValueError as e:
-        raise ToolError("invalid_arguments", str(e), hint="sync takes method (nearest, interpolate or "
-                        "sample_and_hold), tolerance_ms in milliseconds, and anchor, one of the topics.") from None
+        raise ToolError("invalid_arguments", str(e), hint=_SYNC_HINT) from None
     if not skip_undecodable:
-        _check_decodable(bf, topics or bf.topic_names)
-    _preflight(bf, "decode", topics=topics)
+        _check_decodable(bf, chosen)
+    _preflight(bf, "decode", topics=chosen)
     partial = _partial_dir()
     try:
         with _count_failures() as failures:
@@ -3102,6 +3122,8 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
         final = _finish_partial(partial, f"export-{bf.path.stem}-{format}-{_stamp()}")
     except BaseException as e:
         _drop_partial(partial, e)
+        if isinstance(e, EmptyExportError) and e.anchor:
+            raise ToolError("invalid_arguments", str(e), hint=_SYNC_HINT) from None
         raise
     listing = read_listing(final)
     files = listed_files(listing)
@@ -3117,7 +3139,7 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
         if entries:
             budget.put_list(out, key, entries, cap, "Pass fewer topics=[...] to see the rest.")
     _note_failures(out, failures)
-    return {**out, **_payload_note(bf, topics, format, preset)}
+    return {**out, **_payload_note(bf, chosen, format)}
 
 
 @_tool(read_only=True, long_running=True, trim_hint=_next_page)

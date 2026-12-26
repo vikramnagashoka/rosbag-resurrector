@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bagHealth, startingTopics } from './types'
+import { bagHealth, nothingFor, startingTopics } from './types'
 
 describe('bagHealth', () => {
   it.each([
@@ -36,4 +36,9 @@ it('a new cell starts on a topic that has messages', () => {
   expect(startingTopics(nb, 'plot')).toContain('/a_quiet')
   expect(startingTopics(nb, 'plot')).not.toContain('/odd')
   expect([startingTopics(nb, 'image'), startingTopics(nb, 'scene')]).toEqual([['/cam/b', '/cam/a'], ['/pc/b', '/pc/a']])
+  // Would catch: no row per frame in a notebook, which bf.sync and the Sync tab give.
+  expect(startingTopics(nb, 'sync')).toEqual(['/b', '/c', '/pc/b', '/cam/b', '/a_quiet', '/pc/a', '/cam/a'])
+  const camera = { bagTopics: [topic('/imu', 5), topic('/cam', 5, 'sensor_msgs/msg/Image')] } as any
+  expect(nothingFor('sync', camera)).toBeNull()
+  expect(nothingFor('sync', { ...camera, undecodableTopics: ['/cam'] })).toMatch(/needs two topics/)
 })

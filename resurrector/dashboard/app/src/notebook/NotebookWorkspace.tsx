@@ -4,7 +4,7 @@ import '../styles/notebook.css'
 import { api, Bag, ApiError, bagLabel, bagState, UndecodableTopicInfo } from '../api'
 import {
   Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
-  plottableTopics, imageTopics, pointcloudTopics, nothingFor, startingTopics, topicMessageCount,
+  plottableTopics, syncableTopics, imageTopics, pointcloudTopics, nothingFor, startingTopics, topicMessageCount,
 } from './types'
 import { UNTITLED, attachBagToNotebook, defaultTitle } from './build'
 import {
@@ -1062,6 +1062,7 @@ export default function NotebookWorkspace() {
                 bagId={active.bagId}
                 allBags={bags}
                 plottableTopics={plottableTopics(active)}
+                syncableTopics={syncableTopics(active)}
                 imageTopics={imageTopics(active)}
                 pointcloudTopics={pointcloudTopics(active)}
                 messageCountFor={t => topicMessageCount(active, t)}

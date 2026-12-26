@@ -166,7 +166,7 @@ it("a cell's topic list shows the cell's topic, though the bag can't offer it", 
   vi.spyOn(api, 'getTopicSeries').mockRejectedValue(new Error('no decoder for /gizmo'))
   render(
     <CellFeed
-      cells={[{ id: 'a', type: 'plot', topic: '/gizmo' }]} bagId={1} allBags={[]} plottableTopics={['/widget']}
+      cells={[{ id: 'a', type: 'plot', topic: '/gizmo' }]} bagId={1} allBags={[]} syncableTopics={[]} plottableTopics={['/widget']}
       imageTopics={[]} pointcloudTopics={[]} messageCountFor={() => 0} sceneAtSec={0} runtime={{}} cursorFor={() => null}
       onDelete={() => {}} onRuntime={() => {}} onPatchCell={() => {}} onCursor={() => {}} onToggleLink={() => {}}
       onOpenFrame={() => {}} onPlot={() => {}} onOtherFile={() => {}}

@@ -1173,7 +1173,7 @@ def export(
     sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms",
         help="With --sync or a preset that syncs: the largest time difference that counts as a match, in "
              "milliseconds. Default: 50 for nearest, no limit for the others. "
-             "e.g. --sync-tolerance-ms 20",
+             "e.g. --sync-tolerance-ms 20, or inf for no limit",
     )] = None,
     sync_anchor: Annotated[Optional[str], typer.Option("--sync-anchor",
         help="With --sync or a preset that syncs: the topic whose messages are the rows. Default: the one "
@@ -1391,6 +1391,9 @@ def export(
                             overwrite=overwrite,
                         )
                 except UndecodableTopicError as e:
+                    if e.anchor:
+                        undecodable.ask(e.topics, other_anchor="Choose another one with --sync-anchor.")
+                        continue
                     if skip:
                         err_console.print(
                             "[red]Export failed: none of the selected topics can be decoded, "
@@ -2689,7 +2692,7 @@ def dataset_add_version(
     sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms",
         help="With --sync: the largest time difference that counts as a match, in "
              "milliseconds. Default: 50 for nearest, no limit for the others. "
-             "e.g. --sync-tolerance-ms 20",
+             "e.g. --sync-tolerance-ms 20, or inf for no limit",
     )] = None,
     sync_anchor: Annotated[Optional[str], typer.Option("--sync-anchor",
         help="With --sync: the topic whose messages are the rows. Default: the one "
@@ -2836,6 +2839,9 @@ def dataset_export(
                                                     skip_undecodable=skip, on_bag=_say_which)
                         break
                     except UndecodableTopicError as e:
+                        if e.anchor:
+                            undecodable.ask(e.topics, other_anchor=f"For another one, add a version ({add_version}).")
+                            continue
                         if skip:  # nothing else is left to export
                             _export_failed(e)
                         skip = undecodable.ask(e.topics) == undecodable.SKIP

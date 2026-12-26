@@ -10,7 +10,7 @@
 // thumbnail chart of the transformed signal. Save adds a derived series
 // to the parent Explorer's plot.
 
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import Plot from 'react-plotly.js'
 import {
   api,
@@ -92,6 +92,8 @@ export default function TransformEditor({
   const request = tab === 'common'
     ? { bag_id: bagId, topic, op, column, params: param ? { [param.name]: paramValue ?? 0 } : {} }
     : { bag_id: bagId, topic, expression }
+
+  const missingId = useId()
 
   const latest = useRef(0)   // a slow answer to older inputs must not win
   async function runPreview() {
@@ -229,6 +231,8 @@ export default function TransformEditor({
                   step={param.step}
                   min={param.min}
                   max={param.max}
+                  aria-invalid={missing ? true : undefined}
+                  aria-describedby={missing ? missingId : undefined}
                   onChange={e => setParams(prev => ({ ...prev, [param.name]: e.target.value }))}
                   style={{ ...inputStyle, width: 120, marginTop: 4 }}
                 />
@@ -278,7 +282,7 @@ export default function TransformEditor({
             {loading && <span style={{ fontSize: 11, color: '#8b949e' }}>updating…</span>}
           </div>
           {missing ? (
-            <div role="alert" style={{ color: '#f85149', fontSize: 12, padding: 8 }}>{missing}</div>
+            <div id={missingId} role="alert" style={{ color: '#f85149', fontSize: 12, padding: 8 }}>{missing}</div>
           ) : error ? (
             <div role="alert" style={{ color: '#f85149', fontSize: 12, padding: 8 }}>
               {error}

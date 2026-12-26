@@ -31,6 +31,7 @@ describe('parseCommand', () => {
     ['bf["/imu"].plot()', { type: 'plot', topic: '/imu' }],
     ["bf['/imu'].stats()", { type: 'stats', topic: '/imu' }],
     ['.sync(["/imu", "/odom"])', { type: 'sync', topics: ['/imu', '/odom'] }],
+    ['bf.sync(["/imu", "/cam"], anchor="/cam")', { type: 'sync', topics: ['/imu', '/cam'], anchor: '/cam' }],
     ['bf.sync(["/imu", "/odom"], "sample_and_hold", 20, "/odom")',
       { type: 'sync', topics: ['/imu', '/odom'], method: 'sample_and_hold', toleranceMs: 20, anchor: '/odom' }],
     ['.health()', { type: 'health' }],
@@ -73,6 +74,7 @@ describe('parseCommand', () => {
     expect(problemOf('bf["/imu"].filter()')).toMatch(/There is no \.filter\(\) here/)
     expect(problemOf('bf["/imu"].select(5, 2)')).toMatch(/a later end/)
     expect(problemOf('bf.sync(["/imu"])')).toMatch(/two or more topics/)
+    expect(problemOf('bf.sync(["/imu", "/gizmo"])')).toMatch(/has no decoder/)
     expect(problemOf('bf.sync(["/imu", "/odom"], "nearest", method="interpolate")')).toMatch(/only once/)
     expect(problemOf('bf.sync(["/imu", "/odom"], anchro="/imu")')).toMatch(/supports/)
     expect(problemOf('bf.sync(["/imu", "/odom"], anchor="/points")')).toMatch(/anchor from the selected topics/)

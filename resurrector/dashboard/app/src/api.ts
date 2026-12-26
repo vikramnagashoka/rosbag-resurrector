@@ -344,7 +344,7 @@ export interface DatasetVersion {
   missing: string[]           // of them, those whose file is gone
   changed: string[]           // and those with another recording in their place
   topics: string[] | null     // null: every topic of each bag
-  sync: { method: string; tolerance_ms: number | null; anchor?: string | null } | null
+  sync: { method: string; tolerance_ms: number | 'no limit' | null; anchor?: string | null } | null   // as the export uses it
   downsample_hz: number | null
 }
 

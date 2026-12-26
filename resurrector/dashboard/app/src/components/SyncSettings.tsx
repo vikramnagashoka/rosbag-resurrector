@@ -21,7 +21,7 @@ export default function SyncSettings({
   name?: Look
   input?: Look
   tolerance?: Look                 // its input, where that's narrower than the others
-  error?: Look                     // left out: the form says why itself
+  error: Look                      // of the reason a tolerance isn't one
 }) {
   const errorId = useId()
   const wrong = toleranceError(value.tolerance)
@@ -56,13 +56,13 @@ export default function SyncSettings({
           title="The largest time difference that counts as a match"
           placeholder={defaultTolerance(value.method)}
           aria-invalid={wrong ? true : undefined}
-          aria-describedby={wrong && error ? errorId : undefined}
+          aria-describedby={wrong ? errorId : undefined}
           onChange={e => onChange({ tolerance: e.target.value })}
           onBlur={onToleranceDone}
           onKeyDown={e => { if (e.key === 'Enter') onToleranceDone?.() }}
         />
       </label>
-      {wrong && error && <div id={errorId} {...error}>{wrong}</div>}
+      {wrong && <div id={errorId} {...error}>{wrong}</div>}
     </div>
   )
 }

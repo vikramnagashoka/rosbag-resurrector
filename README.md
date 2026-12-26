@@ -789,7 +789,7 @@ It opens on the notebook. Cells share one time cursor, so hovering a plot moves 
 | **Transform** | A signal derived from one field: derivative, integral, moving average, low-pass, scale, absolute value, shift, or your own Polars expression |
 | **Statistics** | Min, mean, max and standard deviation of every numeric field, from every message |
 | **Health report** | The score, each check and the issues found |
-| **Synchronize** | Two or more topics aligned in time, one row per message of the fastest |
+| **Synchronize** | Two or more topics aligned in time, one row per message of the anchor: the topic with the most messages, or the one you pick, such as a camera |
 | **Compare bags** | One topic from several bags on one chart, each from its own start |
 | **Camera frames** | A camera topic, frame by frame or following the cursor |
 | **3D scene** | A point cloud with TF frames |

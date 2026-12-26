@@ -66,9 +66,10 @@ export default function SyncCell({
     return () => window.clearTimeout(timer)
   }, [elsewhere, cursor])
 
+  // It stays as typed, with the reason, and no rows of the last tolerance under it.
+  const wrong = toleranceError(typed)
   function commitTolerance() {
-    if (toleranceError(typed)) setTyped(toleranceMs == null ? '' : String(toleranceMs))
-    else onPatch({ toleranceMs: typed.trim() ? Number(typed) : undefined })
+    if (!wrong) onPatch({ toleranceMs: typed.trim() ? Number(typed) : undefined })
   }
 
   const more = choices.filter(t => !topics.includes(t))
@@ -104,6 +105,7 @@ export default function SyncCell({
           row={{ className: 'nb-sync-settings' }}
           input={{ className: 'nb-cell-select' }}
           tolerance={{ className: 'nb-cell-select nb-sync-tolerance' }}
+          error={{ className: 'nb-export-hint is-error', style: { flexBasis: '100%', margin: 0 } }}
         />
       </div>
       {!enough ? (
@@ -114,7 +116,7 @@ export default function SyncCell({
         <div className="nb-cell-loading">{topics.map(t => noMessages(t)).join(' ')}</div>
       ) : anchor && emptyAnchor ? (
         <div className="nb-cell-loading">{noMessages(anchor)} Choose another anchor to see rows.</div>
-      ) : error ? (
+      ) : wrong ? null : error ? (
         <div className="nb-cell-loading" role="alert">{error}</div>
       ) : !resp ? (
         <div className="nb-cell-loading">Aligning {topics.join(', ')}…</div>

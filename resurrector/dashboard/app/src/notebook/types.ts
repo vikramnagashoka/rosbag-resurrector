@@ -93,20 +93,25 @@ export function imageTopics(nb: Pick<Notebook, 'bagTopics'>): string[] {
 export function pointcloudTopics(nb: Pick<Notebook, 'bagTopics'>): string[] {
   return nb.bagTopics.filter(t => POINTCLOUD_TYPES.has(t.messageType)).map(t => t.name)
 }
+// Sync takes a camera too, for a row per frame. Those come last.
+export function syncableTopics(nb: Pick<Notebook, 'bagTopics' | 'undecodableTopics'>): string[] {
+  return [...plottableTopics(nb), ...imageTopics(nb).filter(t => !nb.undecodableTopics?.includes(t))]
+}
 // Why this bag has nothing for a cell of this type, or null.
 export function nothingFor(type: CellType, nb: Pick<Notebook, 'bagTopics' | 'undecodableTopics'>): string | null {
   if (type === 'health') return null
   if (!nb.bagTopics.length) return 'This bag has no topics'
   if (type === 'image' || type === 'search') return imageTopics(nb).length ? null : 'This bag has no camera topics'
   if (type === 'scene') return pointcloudTopics(nb).length ? null : 'This bag has no point clouds'
-  const readable = plottableTopics(nb).length
+  const readable = (type === 'sync' ? syncableTopics(nb) : plottableTopics(nb)).length
   if (!readable) return 'This bag has no topics with fields to read'
   return type === 'sync' && readable < 2 ? 'Synchronize needs two topics, and this bag has one to read' : null
 }
 // The topics a new cell of this type starts on: those with messages first, or
 // it would open on "no messages in this bag" beside a topic that has some.
 export function startingTopics(nb: Pick<Notebook, 'bagTopics' | 'undecodableTopics'>, type: CellType): string[] {
-  const names = type === 'image' ? imageTopics(nb) : type === 'scene' ? pointcloudTopics(nb) : plottableTopics(nb)
+  const names = type === 'image' ? imageTopics(nb) : type === 'scene' ? pointcloudTopics(nb)
+    : type === 'sync' ? syncableTopics(nb) : plottableTopics(nb)
   const silent = (name: string) => Number(topicMessageCount(nb, name) === 0)
   return [...names].sort((a, b) => silent(a) - silent(b))
 }

@@ -45,6 +45,42 @@ it('aligns with the tolerance and anchor you set, and leaves what is empty to th
   expect(field('Tolerance (ms)')).toHaveAccessibleDescription(/must be a number of milliseconds/)
 })
 
+// Would catch: rows matched within 50 ms under a field that says 20.
+it('shows no rows of other settings than those on screen', async () => {
+  vi.mocked(api.getSyncedData).mockResolvedValue({ ...none, total: 1, data: [{ timestamp_ns: 1 }], t_sec: [0] } as unknown as SyncedDataResponse)
+  render(<SyncView bagId={1} availableTopics={['/a', '/b', '/c']} />)
+  const says = (text: RegExp) => screen.queryByText(text) !== null
+  expect(says(/needs at least two topics/)).toBe(true)
+  for (const name of ['/b', '/a']) fireEvent.click(field(name))
+  await run()
+  expect(asked()[0]).toEqual(['/a', '/b'])   // in the order of the list
+  const changes: [() => void, () => void][] = [
+    [() => set('Tolerance (ms)', '20'), () => set('Tolerance (ms)', '')],
+    [() => set('Method', 'interpolate'), () => set('Method', 'nearest')],
+    [() => set('Anchor', '/a'), () => set('Anchor', '')],
+    [() => fireEvent.click(field('/c')), () => fireEvent.click(field('/c'))],
+  ]
+  for (const [change, back] of changes) {
+    expect([screen.queryByRole('table') !== null, says(/settings changed/)]).toEqual([true, false])
+    change()
+    expect([screen.queryByRole('table') !== null, says(/settings changed/)]).toEqual([false, true])
+    back()
+  }
+  set('Tolerance (ms)', '2O')   // the field says why there is nothing to press
+  expect([screen.queryByRole('table'), says(/settings changed/)]).toEqual([null, false])
+  set('Tolerance (ms)', '')
+  fireEvent.click(field('/a'))
+  expect([screen.queryByRole('table'), says(/needs at least two topics/)]).toEqual([null, true])
+  fireEvent.click(field('/a'))
+  expect(screen.getByRole('table')).toBeTruthy()
+
+  vi.mocked(api.getSyncedData).mockRejectedValue(new Error('no such luck'))
+  await run()
+  expect(screen.getByRole('alert')).toHaveTextContent('no such luck')
+  set('Tolerance (ms)', '20')
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
 it('comes back with the settings it had', () => {
   const view: Record<string, unknown> = {}
   const tab = () => (

@@ -108,10 +108,14 @@ class TestDatasetManager:
         mgr.create_version("myds", "all", [BagRef(path=bag)])
         mgr.create_version("myds", "per-bag", [BagRef(path=bag, topics=["/joint_states"]), BagRef(path=bag)],
                            topics=["/imu/data"], sync_config=SyncConfig("nearest", 25.0), downsample_hz=50)
+        mgr.create_version("myds", "synced", [BagRef(path=bag, topics=["/joint_states"]), BagRef(path=bag)],
+                           topics=["/imu/data", "/joint_states"], sync_config=SyncConfig("nearest", 25.0))
         held = {v["version"]: (v["bags"], v["topics"], v["sync"] and v["sync"]["method"], v["downsample_hz"])
                 for v in mgr.list_datasets()[0]["versions"]}
+        two = ["/imu/data", "/joint_states"]
         assert held == {"all": ([bag], None, None, None),
-                        "per-bag": ([bag, bag], ["/imu/data", "/joint_states"], "nearest", 50)}
+                        "per-bag": ([bag, bag], two, None, 50),   # one topic of each bag: nothing to align
+                        "synced": ([bag, bag], two, "nearest", None)}
 
     def test_create_version_nonexistent_dataset(self, mgr, healthy_bag):
         with pytest.raises(KeyError):
@@ -656,6 +660,44 @@ class TestSyncSettingsApply:
         assert df["b__position.0"].is_nan().sum() == 0
         assert "**Sync tolerance**: no limit" in card
 
+    @pytest.mark.parametrize("fmt", ["parquet", "rlds"])
+    def test_the_readme_says_why_a_bag_has_no_data(self, mgr, tmp_dir, bag, monkeypatch, fmt):
+        """Would catch: "no messages to export" about a bag whose /a has 100, and only the anchor none."""
+        import sys
+        from tests.fixtures.rlds import fake_tensorflow
+        from tests.test_agent_tools import write_two_joint_topics
+        from resurrector.core.export import _module_installed
+        if fmt == "rlds" and not _module_installed("tensorflow"):
+            monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
+        no_anchor = write_two_joint_topics(tmp_dir / "no_anchor.mcap", 100, 0, second_rows=0)
+        nothing = write_two_joint_topics(tmp_dir / "nothing.mcap", 0, 0, second_rows=0)
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(b)) for b in (bag, no_anchor, nothing)], topics=["/a", "/b"],
+                           sync_config=SyncConfig(anchor="/b"), export_format=fmt)
+        out = mgr.export_version("ds", "1.0", str(tmp_dir / "out"))
+        two, *none = [line for line in (out / "README.md").read_text().splitlines() if ".mcap`" in line]
+        assert "two.mcap" in two and "no messages" not in two
+        assert "no_anchor.mcap` (no messages on the anchor /b, so no " in none[0]
+        assert "nothing.mcap` (no messages to export, so no " in none[1]
+        listed = json.loads((out / ".resurrector-export.json").read_text())["skipped_topics"]
+        assert {(s["bag"], s["topic"]): s["reason"] for s in listed} == {
+            ("no_anchor.mcap", "/a"): "no messages on the anchor /b", ("no_anchor.mcap", "/b"): "no messages",
+            ("nothing.mcap", "/a"): "no messages", ("nothing.mcap", "/b"): "no messages"}
+
+    def test_the_list_has_the_sync_of_the_export(self, mgr, bag):
+        """Would catch: a sync listed for LeRobot, whose frames have a grid of their own, or for one topic."""
+        mgr.create("ds")
+        sync = SyncConfig("nearest", 20, "/a")
+        for version, topics, more in (
+            ("two", ["/a", "/b"], {}), ("lerobot", ["/a", "/b"], {"export_format": "lerobot"}), ("one", ["/a"], {}),
+            ("with an action", ["/a"], {"export_format": "rlds", "action_topics": ["/b"]}),
+            ("unused action", ["/a"], {"action_topics": ["/b"]}), ("every topic", None, {}),
+        ):
+            mgr.create_version("ds", version, [BagRef(path=str(bag))], topics=topics, sync_config=sync, **more)
+        used = {"method": "nearest", "tolerance_ms": 20, "anchor": "/a"}
+        assert {v["version"]: v["sync"] for v in mgr.list_datasets()[0]["versions"]} == {
+            "two": used, "with an action": used, "every topic": used, "lerobot": None, "one": None, "unused action": None}
+
     def test_an_anchor_the_version_does_not_take_writes_nothing(self, mgr, tmp_dir, bag):
         with pytest.raises(ValueError, match="syncs to /imu, which isn't one of the topics"):
             self._export(mgr, tmp_dir, bag, SyncConfig("nearest", anchor="/imu"))
@@ -710,8 +752,10 @@ class TestVersionsMadeBefore010:
         card = (out / "README.md").read_text()
         assert "Anchor topic" not in card
         assert ("`50.0ms`" if method == "nearest" else "no limit") in card
-        # What was recorded stays recorded.
+        # What was recorded stays recorded, and a list has what the export used.
         assert json.loads((out / "dataset_config.json").read_text())["config"]["sync_config"]["anchor"] == "/b"
+        [listed] = mgr.list_datasets()[0]["versions"]
+        assert listed["sync"] == {"method": method, "tolerance_ms": None, "anchor": None}
 
     @pytest.mark.parametrize("start, end, rows", [
         (0, 0.5, 100), ("0.5s", None, 100), ("0.5s", "0.8s", 30), ("0s", "0.99s", 99), ("0.6s", "5s", 40)])

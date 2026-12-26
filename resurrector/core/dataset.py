@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -30,7 +31,8 @@ import duckdb
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.bag_text import short_names
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
-from resurrector.core.topic_names import topic_list
+from resurrector.core.topic_names import anchor_name, topic_list
+from resurrector.core.units import NO_LIMIT, limit_as_json, limit_from_json
 from resurrector.ingest.indexer import connect_index, index_lock, next_id
 from resurrector.ingest.scanner import recording_name
 from resurrector.core.exceptions import (  # noqa: F401
@@ -78,7 +80,7 @@ class SyncConfig:
         method: ``"nearest"`` / ``"interpolate"`` / ``"sample_and_hold"``.
         tolerance_ms: Largest time difference that counts as a match, in
             milliseconds. ``None`` is 50 for ``nearest``, no limit for the
-            other two.
+            other two; ``math.inf`` is no limit for any of them.
         anchor: Anchor topic name. ``None`` picks the topic with the most
             messages.
 
@@ -401,7 +403,7 @@ class DatasetManager:
                     "path": str(user_path(br.path).absolute()),
                     "topics": br.topics,
                     "start_time": br.start_time,
-                    "end_time": br.end_time,
+                    "end_time": None if br.end_time == math.inf else br.end_time,
                     **bag_stamp(user_path(br.path)),
                 }
                 for br in bag_refs
@@ -411,7 +413,7 @@ class DatasetManager:
             "action_topics": action_topics,
             "sync_config": {
                 "method": sync_config.method,
-                "tolerance_ms": sync_config.tolerance_ms,
+                "tolerance_ms": limit_as_json(sync_config.tolerance_ms),
                 "anchor": sync_config.anchor,
             } if sync_config else None,
             "export_format": export_format,
@@ -571,7 +573,7 @@ class DatasetManager:
             if not is_folder_name(name):
                 raise InvalidNameError(kind, name)
 
-        recorded = json.loads(ver["config_json"])
+        recorded = _read_config(ver["config_json"])
         config, notes = _settings_used(recorded)
         metadata = read_metadata(json.loads(ver["metadata_json"] or "{}"))
         if not metadata.get("description") and ds["description"]:
@@ -650,14 +652,15 @@ class DatasetManager:
         output_path: Path,
         on_bag: Callable[[int, int, str], None] | None,
         about: dict[str, Any],
-    ) -> tuple[list[dict[str, str]], list[int]]:
+    ) -> tuple[list[dict[str, str]], dict[int, dict[str, str]]]:
         """Write a version's data files into the empty folder ``output_path``
         (see :meth:`export_version` for the layout). Returns the topics with
-        no data, bag by bag, and the numbers of the bags skipped because
-        they have no messages on any topic. ``about`` as in
-        :meth:`Exporter._write`."""
+        no data, bag by bag, and for each bag skipped, by its number, its
+        topics with the reasons. ``about`` as in :meth:`Exporter._write`."""
         from resurrector.core.exceptions import EmptyExportError
-        from resurrector.core.export import Exporter, episode_names, no_rows, skipped_by_bag, why_empty
+        from resurrector.core.export import (
+            Exporter, episode_names, no_rows, skipped_by_bag, topics_without_messages, why_empty,
+        )
 
         export_format = config.get("export_format", "parquet")
         action_topics = config.get("action_topics") or []
@@ -665,7 +668,7 @@ class DatasetManager:
         sync_cfg = config.get("sync_config")
         settings = {
             "sync_method": sync_cfg["method"] if sync_cfg else "nearest",
-            "sync_tolerance_ms": sync_cfg.get("tolerance_ms") if sync_cfg else None,
+            "sync_tolerance_ms": limit_from_json(sync_cfg.get("tolerance_ms")) if sync_cfg else None,
             "sync_anchor": sync_cfg.get("anchor") if sync_cfg else None,
             "downsample_hz": config.get("downsample_hz"),
         }
@@ -686,16 +689,17 @@ class DatasetManager:
                 on_bag=on_bag,
             )
             written.list_in(about)
-            return skipped_by_bag(episodes, written.no_numbers), written.skipped
+            return skipped_by_bag(episodes, written.no_numbers), {
+                i: topics_without_messages(*episodes[i]) for i in written.skipped}
         if export_format == "rlds":
             from resurrector.core.rlds_export import export_rlds
 
-            no_data = export_rlds(
+            skipped = export_rlds(
                 episodes, output_path, sync=synced, task=task, action_topics=action_topics,
                 metadata=metadata, on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
-            why = {i: why_empty(no_rows(*episodes[i], settings["sync_anchor"] if synced else None), *episodes[i])
-                   for i in no_data}
-            return skipped_by_bag(episodes, why), no_data
+            no_data = {i: why_empty(no_rows(*episodes[i], settings["sync_anchor"] if synced else None), *episodes[i])
+                       for i in skipped}
+            return skipped_by_bag(episodes, no_data), no_data
 
         # One directory per bag: exported into one directory, every bag
         # wrote the same file names and only the last bag's data survived.
@@ -721,7 +725,7 @@ class DatasetManager:
             topics = sorted({t for e in empty.values() for t in e.topics})
             anchor = next((e.anchor for e in empty.values() if e.anchor), None)
             raise EmptyExportError(topics, f"any of the {len(episodes)} bags", anchor)
-        return skipped_by_bag(episodes, left_out), list(empty)
+        return skipped_by_bag(episodes, left_out), {i: left_out[i] for i in empty}
 
     def _store_manifest(self, version_id: int, manifest: dict[str, str]) -> None:
         """Keep the manifest in the index too. The index may be open in
@@ -838,7 +842,7 @@ class DatasetManager:
         ).fetchall()
         return [
             {"version": version, "created_at": created_at, "export_format": export_format,
-             **_contents(json.loads(config))}
+             **_contents(_settings_used(_read_config(config))[0])}
             for version, created_at, export_format, config in rows
         ]
 
@@ -852,18 +856,33 @@ class DatasetManager:
                 self._conn.close()
 
 
+def _read_config(text: str) -> dict[str, Any]:
+    """A version's stored config. Before 0.10.0 an infinite tolerance was
+    stored as ``Infinity``, which isn't JSON."""
+    config = json.loads(text)
+    if sync := config.get("sync_config"):
+        sync["tolerance_ms"] = limit_as_json(sync.get("tolerance_ms"))
+    return config
+
+
 def _contents(config: dict[str, Any]) -> dict[str, Any]:
-    """What a version holds, for lists of versions. ``topics`` is every topic
-    it names, for all bags or for one; None when a bag gives all it has."""
+    """What a version holds, for lists of versions, from the settings its
+    export uses. ``topics`` is every topic it names, for all bags or for one;
+    None when a bag gives all it has. ``sync`` is None when nothing is
+    aligned: LeRobot's frames have a grid of their own."""
     refs = config["bag_refs"]
     per_bag = [ref.get("topics") or config.get("topics") for ref in refs]
     states = {ref["path"]: _file_state(ref) for ref in refs}
+    sync = config.get("sync_config")
+    actions = (config.get("action_topics") or []) if config.get("export_format") == "rlds" else []
+    if config.get("export_format") == "lerobot" or all(t and len({*t, *actions}) < 2 for t in per_bag):
+        sync = None
     return {
         "bags": [ref["path"] for ref in refs],
         # Those the version can't be exported with: moved or deleted, and another recording in its place.
         **{state: [path for path, s in states.items() if s == state] for state in ("missing", "changed")},
         "topics": sorted(set().union(*per_bag)) if all(per_bag) else None,
-        "sync": config.get("sync_config"),
+        "sync": sync and {k: sync.get(k) for k in ("method", "tolerance_ms", "anchor")},
         "downsample_hz": config.get("downsample_hz"),
     }
 
@@ -1003,10 +1022,8 @@ def _check_given(bag_refs: list[BagRef], sync_config: SyncConfig | None, metadat
     for name, value, kind in (("sync_config", sync_config, SyncConfig), ("metadata", metadata, DatasetMetadata)):
         if value is not None and not isinstance(value, kind):
             raise TypeError(f"{name} must be a {kind.__name__}(...), not {value!r}.")
-    if sync_config is not None and sync_config.anchor is not None and not (
-            sync_config.anchor and isinstance(sync_config.anchor, str)):
-        raise ValueError(f"The anchor must be the name of a topic, not {sync_config.anchor!r}. "
-                         f"Leave it out for the topic with the most messages.")
+    if sync_config is not None:
+        anchor_name(sync_config.anchor)
     for name, value in (vars(metadata) if metadata else {}).items():
         if value is None:
             continue
@@ -1020,13 +1037,16 @@ def _check_given(bag_refs: list[BagRef], sync_config: SyncConfig | None, metadat
 NO_BAGS = "The version has no bags. Give it at least one: bag_refs=[BagRef(...)] (--bag)."
 
 
-def _check_anchor(config: dict[str, Any], ref: dict[str, Any], topics: list[str]) -> None:
+def _check_anchor(config: dict[str, Any], ref: dict[str, Any], bf, topics: list[str]) -> None:
     """Raise if the topic a bag's others are synced to isn't one of ``topics``."""
     anchor = (config.get("sync_config") or {}).get("anchor")
-    if anchor and config.get("export_format") != "lerobot" and len(topics) > 1 and anchor not in topics:
+    if anchor and config.get("export_format") != "lerobot" and len(set(topics)) > 1 and anchor not in topics:
+        why, way_out = "", "that topic in it, or another anchor"
+        if odd := bf.undecodable_topics([anchor]):
+            why, way_out = f" and can't be decoded ({odd[0].message_type}: {odd[0].reason})", "another anchor"
         raise ValueError(
             f"The version syncs to {anchor}, which isn't one of the topics it takes from "
-            f"{ref['path']} ({', '.join(topics)}). Create a version with that topic in it, or another anchor."
+            f"{ref['path']} ({', '.join(topics)}){why}. Create a version with {way_out}."
         )
 
 
@@ -1051,7 +1071,7 @@ def _check_version_topics(config: dict[str, Any]) -> list[int]:
         else:
             chosen = with_action_topics(list(dict.fromkeys(chosen)), config["action_topics"], config["export_format"],
                                         config["sync_config"] is not None)
-            _check_anchor(config, ref, chosen)
+            _check_anchor(config, ref, bf, chosen)
             if config["export_format"] == "lerobot":
                 check_video_rate([t for t in chosen if bf[t].is_image_topic], config["downsample_hz"] or 0)
             counts.append(len(chosen))
@@ -1066,7 +1086,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     Every bag is checked here, before any is written, so a topic missing
     from the last one doesn't fail an export that is nearly done.
     """
-    from resurrector.core.export import check_export, check_topics, with_action_topics
+    from resurrector.core.export import check_anchor, check_export
 
     if not config["bag_refs"]:  # one from before that was checked
         raise ValueError(NO_BAGS)
@@ -1080,6 +1100,8 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
         bf = _open_bag(ref)
         topics = _ref_topics(config, ref, bf)
         actions = list(config.get("action_topics") or []) if export_format in ("lerobot", "rlds") else []
+        _check_anchor(config, ref, bf, [*topics, *actions])
+        check_anchor(bf, anchor, [*topics, *actions], export_format, sync_cfg is not None)
         if skip_undecodable and (undecodable := bf.undecodable_topics([*topics, *actions])):
             left_out = {t.topic for t in undecodable}
             topics = [t for t in topics if t not in left_out]
@@ -1088,11 +1110,8 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
                 raise UndecodableTopicError(undecodable)
             logger.warning("Left out %s of %s: the message type can't be decoded.",
                            ", ".join(sorted(left_out)), names[ref["path"]])
-        topics = check_export(bf, topics, export_format, config.get("downsample_hz"), anchor=anchor)
-        check_topics(bf, actions)
-        topics = with_action_topics(topics, actions, export_format, sync_cfg is not None)
-        _check_anchor(config, ref, topics)
-        episodes.append((bf, topics))
+        episodes.append((bf, check_export(bf, topics, export_format, config.get("downsample_hz"),
+                                          sync=sync_cfg is not None, anchor=anchor, action_topics=actions)))
     return episodes
 
 
@@ -1143,8 +1162,8 @@ def _settings_used(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[str]]
     lerobot = config.get("export_format") == "lerobot"
     ignored, notes = [], []
     if (sync := config.get("sync_config")) and not lerobot:
-        if sync.get("tolerance_ms") not in (None, 50):
-            ignored.append(f"the sync tolerance of {sync['tolerance_ms']:g} ms")
+        if (tolerance := sync.get("tolerance_ms")) not in (None, 50):
+            ignored.append(f"the sync tolerance of {tolerance if tolerance == NO_LIMIT else f'{tolerance:g} ms'}")
         if sync.get("anchor"):
             ignored.append(f"the anchor {sync['anchor']}")
         sync.update(tolerance_ms=None, anchor=None)

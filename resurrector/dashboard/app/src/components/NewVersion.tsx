@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useId, useState } from 'react'
 import { api, Bag, bagLabel, NewDatasetVersion } from '../api'
-import { LEROBOT_DEFAULT_FPS, isLerobot, rateError, syncAndRateParams } from '../exportOptions'
+import { LEROBOT_DEFAULT_FPS, fpsRoundingHint, isLerobot, rateError, syncAndRateParams } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
 import { useBags } from '../lib/useBags'
 import { SYNC_DEFAULTS, SYNC_METHODS, readSettings, toleranceError } from '../lib/syncSettings'
@@ -35,13 +35,14 @@ const CLASSIC: Record<string, React.CSSProperties> = {
   topics: { border: '1px solid #30363d', borderRadius: 6, padding: '8px 10px', background: '#0d1117', maxHeight: 200, overflowY: 'auto' },
   topic: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, padding: '2px 0', overflowWrap: 'anywhere' },
   note: { fontSize: 12, color: '#8b949e', marginTop: 6 },
+  wrong: { fontSize: 12, color: '#f85149', marginTop: 6 },
   error: { fontSize: 13, color: '#e1e4e8', border: '1px solid #f85149', borderRadius: 6, padding: '8px 12px', marginTop: 12, overflowWrap: 'anywhere' },
   button: { background: '#21262d', border: '1px solid #30363d', borderRadius: 6, padding: '6px 14px', color: '#e1e4e8', cursor: 'pointer' },
   primary: { background: '#238636', border: 'none', borderRadius: 6, padding: '6px 14px', color: '#fff', cursor: 'pointer' },
 }
 const NOTEBOOK: Record<string, string> = {
   backdrop: 'nb-modal-backdrop', box: 'nb-modal nb-export', title: 'nb-panel-title', field: 'nb-modal-field',
-  topics: 'nb-export-topics', topic: 'nb-export-topic', note: 'nb-export-hint', error: 'nb-export-error',
+  topics: 'nb-export-topics', topic: 'nb-export-topic', note: 'nb-export-hint', wrong: 'nb-export-hint is-error', error: 'nb-export-error',
   button: 'nb-btn', primary: 'nb-btn nb-btn-accent',
 }
 
@@ -94,12 +95,15 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   const ticked = topics.filter(t => !off.includes(t))
   const episodes = format === 'lerobot' || format === 'rlds'
   const synced = ticked.length > 1 && !isLerobot(format) ? sync : ''   // one topic has nothing to line up with
-  const wrong = rateError(format, rate) ?? (synced ? toleranceError(settings.tolerance) : null)
+  const rateErr = rateError(format, rate)
+  const rateNote = rateErr ?? fpsRoundingHint(format, rate)
+  const rateNoteId = useId()
+  const wrong = rateErr ?? (synced ? toleranceError(settings.tolerance) : null)   // said at the field
   const exists = taken.includes(version.trim())
   const missing = !version.trim() ? 'Give the version a name.'
     : exists ? `“${dataset}” already has a version ${version.trim()}.`
       : !chosen.length ? 'Pick at least one bag.'
-        : !ticked.length ? 'Tick at least one topic.' : wrong
+        : !ticked.length ? 'Tick at least one topic.' : wrong && 'A field above isn’t right yet.'
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
@@ -171,11 +175,13 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
               </select>
             ), 1)}
             {field(isLerobot(format) ? 'Frame rate (fps)' : 'Downsample (Hz)', (
-              <input value={rate} inputMode="decimal" style={input}
+              <input value={rate} inputMode="decimal" style={rateErr && input ? { ...input, border: '1px solid #f85149' } : input}
+                aria-invalid={rateErr ? true : undefined} aria-describedby={rateNote ? rateNoteId : undefined}
                 placeholder={isLerobot(format) ? `default ${LEROBOT_DEFAULT_FPS}` : 'every message'}
                 onChange={e => setRate(e.target.value)} />
             ), 1)}
           </div>
+          {rateNote && <div id={rateNoteId} {...look(rateErr ? 'wrong' : 'note')}>{rateNote}</div>}
           {!isLerobot(format) && (
             <>
               {field('Synchronize topics', (
@@ -188,9 +194,10 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
                 <SyncSettings
                   ownMethod topics={ticked} value={{ ...settings, method: synced }}
                   onChange={change => setSettings(now => ({ ...now, ...change }))}
-                  row={{ style: { display: 'flex', gap: 12 } }}
+                  row={{ style: { display: 'flex', flexWrap: 'wrap', columnGap: 12 } }}
                   field={classic ? { style: { ...CLASSIC.field, flex: 1 } } : { className: 'nb-modal-field', style: { flex: 1, minWidth: 0 } }}
                   name={classic ? { style: CLASSIC.name } : undefined} input={{ style: input }}
+                  error={classic ? { style: { ...CLASSIC.wrong, flexBasis: '100%', marginTop: 0 } } : { className: NOTEBOOK.wrong, style: { flexBasis: '100%', margin: '0 0 6px' } }}
                 />
               )}
             </>

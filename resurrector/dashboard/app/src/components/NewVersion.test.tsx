@@ -36,8 +36,15 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
     fireEvent.change(screen.getByLabelText('Tolerance (ms)'), { target: { value: '25' } })
     fireEvent.change(screen.getByLabelText('Anchor'), { target: { value: '/joints' } })
     fireEvent.change(screen.getByLabelText('Downsample (Hz)'), { target: { value: '5O' } })
+    // Would catch: the reason at the foot of the form, tied to no field.
     expect(add()).toBeDisabled()
+    expect(screen.getByLabelText('Downsample (Hz)')).toHaveAccessibleDescription('The rate must be a number, e.g. 50.')
+    fireEvent.change(screen.getByLabelText('Tolerance (ms)'), { target: { value: '2O' } })
+    expect(screen.getByLabelText('Tolerance (ms)')).toHaveAccessibleDescription(/must be a number of milliseconds/)
+    expect(screen.getAllByText(/must be a number/)).toHaveLength(2)
     fireEvent.change(screen.getByLabelText('Downsample (Hz)'), { target: { value: '50' } })
+    expect(add()).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('Tolerance (ms)'), { target: { value: '25' } })
     fireEvent.click(add())
     // What the server says stays in the form, and nothing typed is lost.
     expect((await screen.findByRole('alert')).textContent).toBe('A bag has changed')
@@ -102,6 +109,7 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
     fireEvent.change(screen.getByLabelText(/^Task/), { target: { value: 'pick up the cube' } })
     fireEvent.click(within(screen.getByRole('group', { name: 'Action topics' })).getByLabelText('/joints'))
     fireEvent.change(screen.getByLabelText('Frame rate (fps)'), { target: { value: '29.97' } })
+    expect(screen.getByLabelText('Frame rate (fps)')).toHaveAccessibleDescription('Rounded to 30 fps.')
     fireEvent.click(add())
     await waitFor(() => expect(onAdd).toHaveBeenCalled())
     expect(onAdd.mock.calls[0][0]).toMatchObject({
@@ -118,6 +126,8 @@ it('a version reads as one line', () => {
   })).toBe('2 bags, 1 topic, sample and hold within 25 ms, 50 Hz')
   expect(versionSummary({ ...v, topics: ['/x', '/y'], sync: { method: 'nearest', tolerance_ms: null, anchor: '/y' } }))
     .toBe('1 bag, 2 topics, nearest, anchor /y')
+  expect(versionSummary({ ...v, topics: ['/x', '/y'], sync: { method: 'nearest', tolerance_ms: 'no limit', anchor: null } }))
+    .toBe('1 bag, 2 topics, nearest with no limit')
 })
 
 it('a version names its bags that are gone or replaced', () => {

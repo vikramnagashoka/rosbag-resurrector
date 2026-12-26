@@ -20,11 +20,13 @@ it('explains an empty anchor and keeps the selection when a different topic is r
   expect(patch).toHaveBeenCalledWith({ topics: ['/a', '/c'], anchor: '/a' })
 })
 
-it('takes a method, an anchor and a tolerance, and puts back what isn’t one', () => {
+it('takes a method, an anchor and a tolerance, and says why a mistyped one isn’t taken', async () => {
   const patch = vi.fn()
-  vi.spyOn(api, 'getSyncedData').mockReturnValue(new Promise(() => {}))
+  vi.spyOn(api, 'getSyncedData').mockResolvedValue({ topics: [], method: '', total: 1, first_row: 0, columns: ['a__x'],
+    exact: {}, notes: [], data: [{ a__x: 1 }], t_sec: [0] } as unknown as SyncedDataResponse)
   render(<SyncCell bagId={1} topics={['/a', '/b']} choices={[]} anchor="/a" toleranceMs={20}
     messageCountFor={() => 1} onPatch={patch} />)
+  await act(async () => {})
   const tolerance = screen.getByLabelText('Tolerance (ms)') as HTMLInputElement
   const type = (value: string) => { fireEvent.change(tolerance, { target: { value } }); fireEvent.blur(tolerance) }
   fireEvent.change(screen.getByLabelText('Method'), { target: { value: 'interpolate' } })
@@ -33,8 +35,18 @@ it('takes a method, an anchor and a tolerance, and puts back what isn’t one', 
   type('')
   expect(patch.mock.calls.map(([change]) => change)).toEqual(
     [{ method: 'interpolate' }, { anchor: undefined }, { toleranceMs: 7.5 }, { toleranceMs: undefined }])
-  for (const wrong of ['soon', '-1', 'Infinity']) { type(wrong); expect(tolerance.value).toBe('20') }
+  // Would catch: 2O and Enter leaving an empty field, with rows matched within another tolerance.
+  expect(screen.getByRole('table')).toBeTruthy()
+  for (const wrong of ['2O', '-1', 'Infinity']) {
+    type(wrong)
+    expect(tolerance.value).toBe(wrong)
+    expect(tolerance).toHaveAccessibleDescription(/must be a number of milliseconds/)
+    expect(screen.queryByRole('table')).toBeNull()
+  }
   expect(patch).toHaveBeenCalledTimes(4)
+  type('20')
+  expect(tolerance).toBeValid()
+  expect(screen.getByRole('table')).toBeTruthy()
 })
 
 it('gives up on the rows it no longer needs', async () => {

@@ -24,7 +24,7 @@ from resurrector.cli.console import Console, Table
 from rich.markup import escape as rich_escape
 from rich.prompt import Prompt
 
-from resurrector.core.exceptions import UndecodableTopic
+from resurrector.core.exceptions import UndecodableTopic, anchor_problem
 from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders
 
 console = Console()
@@ -58,7 +58,7 @@ def load_paths(paths: Optional[list[Path]]) -> None:
         console.print(f"[dim]Loaded {_count(len(types), 'message type')} from {rich_escape(str(p))}[/dim]")
 
 
-def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
+def ask(problems: list[UndecodableTopic], *, can_skip: bool = True, other_anchor: str = "") -> str:
     """Show what can't be decoded and ask what to do.
 
     Returns :data:`RETRY` after loading decoders from a path (the caller
@@ -66,10 +66,13 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
     :data:`SKIP` when the user chose to go on without these topics. Exits
     1 when the user stops, and when there's no terminal to ask in or
     nothing to choose. Loading is only offered when a definition could help.
+    With ``other_anchor``, how to choose another one, the problem is the
+    sync's anchor, which can't be left out.
     """
     loadable = _loadable(problems)
+    can_skip = can_skip and not other_anchor
     if not _interactive() or not (loadable or can_skip):
-        _print_problems(problems, err_console)
+        _print_problems(problems, err_console, other_anchor)
         if loadable:
             err_console.print(
                 f"Pass --decoders PATH (a folder of .msg files, or a Python file that calls "
@@ -79,7 +82,7 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
             err_console.print(f"Pass --skip-undecodable to go on without {_them(problems)}.")
         raise typer.Exit(1)
 
-    _print_problems(problems, console)
+    _print_problems(problems, console, other_anchor)
     options = []
     if loadable:
         options.append((RETRY, "Load decoders from a path (a folder of .msg files, or a Python file)"))
@@ -160,7 +163,11 @@ def _loadable(problems: list[UndecodableTopic]) -> bool:
     return any(t.loadable for t in problems)
 
 
-def _print_problems(problems: list[UndecodableTopic], out: Console) -> None:
+def _print_problems(problems: list[UndecodableTopic], out: Console, other_anchor: str = "") -> None:
+    if other_anchor:
+        for t in problems:
+            out.print(f"[bold yellow]{rich_escape(anchor_problem(t))}[/bold yellow] {rich_escape(other_anchor)}", soft_wrap=True)
+        return
     out.print(f"[bold yellow]{_count(len(problems), 'topic')} use{'s' if len(problems) == 1 else ''} "
               f"a message type Resurrector can't decode:[/bold yellow]")
     table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)

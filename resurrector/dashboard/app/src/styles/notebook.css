@@ -900,6 +900,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 .nb-sync-topic button:focus-visible { outline: 2px solid var(--nb-accent); }
 .nb-sync-settings { display: contents; }
 .nb-sync-tolerance { width: 64px; }
+.nb-sync-tolerance[aria-invalid="true"], .nb-tf-param input[aria-invalid="true"] { border-color: var(--nb-health-bad); }
 
 /* ------------------------------------------------------------ Image cell */
 .nb-image-frame {

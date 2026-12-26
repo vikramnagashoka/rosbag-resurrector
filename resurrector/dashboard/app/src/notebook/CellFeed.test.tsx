@@ -22,7 +22,7 @@ it('shows the other cells beside one that fails, and that one once it can', () =
   const feed = (topic: string) => (
     <CellFeed
       cells={[{ id: 'a', type: 'scene', topic }, { id: 'b', type: 'stats', topic: '/imu' }] as Cell[]}
-      bagId={1} allBags={[]} plottableTopics={['/imu']} imageTopics={[]} pointcloudTopics={['/a', '/b']} messageCountFor={() => 1}
+      bagId={1} allBags={[]} syncableTopics={[]} plottableTopics={['/imu']} imageTopics={[]} pointcloudTopics={['/a', '/b']} messageCountFor={() => 1}
       sceneAtSec={1} runtime={{}} cursorFor={() => null} onDelete={no} onRuntime={no} onPatchCell={no} onCursor={no}
       onToggleLink={no} onOpenFrame={no} onPlot={no} onOtherFile={no}
     />)

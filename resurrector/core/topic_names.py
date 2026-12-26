@@ -12,7 +12,7 @@ import contextlib
 import logging
 from collections.abc import Container, Iterator
 from contextvars import ContextVar
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 log = logging.getLogger("resurrector.core.topic_names")
 
@@ -51,6 +51,14 @@ def topic_list(topics: Iterable[str] | None, name: str = "topics", may_be_empty:
     if not names and not may_be_empty:
         raise ValueError("No topics selected. Name at least one, or leave topics out for all of them.")
     return [str(t) for t in names]  # not NumPy's text, which json can't write
+
+
+def anchor_name(anchor: Any) -> str | None:
+    """What a caller gave as the ``anchor`` of a sync, or ValueError when that can't be a topic's name."""
+    if anchor is None or (anchor and isinstance(anchor, str)):
+        return anchor
+    raise ValueError(f"The anchor must be the name of a topic, not {anchor!r}. "
+                     f"Leave it out for the topic with the most messages.")
 
 
 def comma_note(missing: Iterable[str], available: Container[str]) -> str:

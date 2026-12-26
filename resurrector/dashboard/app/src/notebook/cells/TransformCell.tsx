@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { api, TransformOp, TransformPreviewResponse } from '../../api'
 import { useBagFile } from '../../lib/bagFile'
 import { defaultColumn, drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
@@ -65,6 +65,7 @@ export default function TransformCell({
   // The number's text while it isn't one (emptied, to type another). The cell
   // keeps the last number.
   const [typed, setTyped] = useState<string | null>(null)
+  const problemId = useId()
   useEffect(() => { setTyped(null) }, [curOp])
   const missing = mode === 'common' && param && typed !== null ? enterNumber(param) : null
 
@@ -179,6 +180,7 @@ export default function TransformCell({
               <span>{param.label}</span>
               <input
                 type="number" step={param.step} min={param.min} max={param.max} value={typed ?? paramValue}
+                aria-invalid={missing ? true : undefined} aria-describedby={missing ? problemId : undefined}
                 onChange={e => {
                   const n = typedNumber(e.target.value)
                   setTyped(n === null ? e.target.value : null)
@@ -208,7 +210,7 @@ export default function TransformCell({
         {empty ? (
           <div className="nb-cell-loading">{noMessages(topic)}</div>
         ) : missing || error || colErr || unknown ? (
-          <div className="nb-cell-loading" role="alert">{missing ?? error ?? colErr ?? unknown}</div>
+          <div id={problemId} className="nb-cell-loading" role="alert">{missing ?? error ?? colErr ?? unknown}</div>
         ) : preview && preview.scalar !== undefined ? (
           <div className="nb-query-scalar">{preview.label} = {scalarText(preview)}</div>
         ) : preview && !hasValues ? (

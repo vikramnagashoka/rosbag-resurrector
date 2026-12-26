@@ -11,6 +11,7 @@ import math
 from typing import Any
 
 FOREVER_NS = 2**63 - 1  # the last time a table can hold
+NO_LIMIT = "no limit"  # an infinite one in JSON, which has no infinity
 
 
 def sec_to_ns(sec: float) -> int:
@@ -21,6 +22,16 @@ def sec_to_ns(sec: float) -> int:
 def ms_to_ns(ms: float) -> int:
     """:func:`sec_to_ns` for milliseconds."""
     return round(max(min(ms * 1e6, FOREVER_NS), -FOREVER_NS))
+
+
+def limit_as_json(limit: float | None) -> float | str | None:
+    """A limit as JSON files and answers have it."""
+    return NO_LIMIT if limit == math.inf else limit
+
+
+def limit_from_json(limit: float | str | None) -> Any:
+    """What :func:`limit_as_json` wrote, as a number again."""
+    return math.inf if limit == NO_LIMIT else limit
 
 
 def at_most(value: Any, limit: float) -> Any:

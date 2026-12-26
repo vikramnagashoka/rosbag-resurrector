@@ -752,6 +752,45 @@ test.describe('Every page', () => {
     }
   })
 
+  for (const [name, path] of [['notebook', '/n/datasets'], ['classic', '/classic/datasets']]) {
+    test(`${name}: a version says the sync its export uses, and a field why it's wrong`, async ({ page, request }) => {
+      // Would catch: a version of LeRobot, which has a grid of its own, said to
+      // be synced; "within Infinity ms"; a reason tied to no field.
+      const dataset = `sync-of-${name}`
+      const scene = (await (await request.get('/api/bags')).json()).find((b: { id: number }) => b.id === bag.id)
+      try {
+        expect((await request.post('/api/datasets', { data: { name: dataset } })).ok()).toBe(true)
+        for (const [version, export_format, tolerance_ms] of [['far', 'csv', 'no limit'], ['near', 'csv', 20], ['robot', 'lerobot', 20]]) {
+          const made = await request.post(`/api/datasets/${dataset}/versions`, { data: {
+            version, export_format, bag_refs: [{ path: scene.path }], topics: ['/ramp', '/late_ramp'],
+            sync_config: { method: 'nearest', tolerance_ms, anchor: '/late_ramp' } } })
+          expect(made.ok(), await made.text()).toBe(true)
+        }
+        await page.goto(path)
+        await page.getByRole('button', { name: new RegExp(`^${dataset}`) }).click()
+        const summary = (version: string) => page.getByRole('row', { name: new RegExp(`^${version}`) }).locator('summary')
+        await expect(summary('far')).toHaveText('1 bag, 2 topics, nearest with no limit, anchor /late_ramp')
+        await expect(summary('near')).toHaveText('1 bag, 2 topics, nearest within 20 ms, anchor /late_ramp')
+        await expect(summary('robot')).toHaveText('1 bag, 2 topics')
+
+        await page.getByRole('button', { name: 'New version' }).click()
+        const form = page.getByRole('dialog', { name: `New version of ${dataset}` })
+        await form.getByRole('button', { name: /known_values/ }).first().click()
+        await form.getByLabel('Synchronize topics').selectOption('nearest')
+        await form.getByLabel('Tolerance').fill('2O')
+        await form.getByLabel('Downsample (Hz)').fill('5O')
+        await expect(form.getByLabel('Tolerance')).toHaveAccessibleDescription('The tolerance must be a number of milliseconds, 0 or more.')
+        await expect(form.getByLabel('Downsample (Hz)')).toHaveAccessibleDescription('The rate must be a number, e.g. 50.')
+        await expect(form.getByText(/must be a number/)).toHaveCount(2)
+        for (const field of ['Tolerance', 'Downsample (Hz)']) {
+          await expect(form.getByLabel(field)).toHaveAttribute('aria-invalid', 'true')
+        }
+      } finally {
+        await request.delete(`/api/datasets/${dataset}`)
+      }
+    })
+  }
+
   test('a dataset can be created once it has a name', async ({ page }) => {
     // Would catch: Create doing nothing, and saying nothing, on an empty name.
     for (const path of ['/n/datasets', '/classic/datasets']) {

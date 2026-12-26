@@ -40,7 +40,7 @@ from typing import Any, Literal
 from resurrector.core.exceptions import BenchmarkFileError
 from resurrector.core.export_listing import some
 from resurrector.core.paths import user_path
-from resurrector.core.units import at_most
+from resurrector.core.units import at_most, limit_as_json
 
 Direction = Literal["lower_is_better", "higher_is_better", "stable"]
 
@@ -97,7 +97,7 @@ class MetricCheck:
             "current": self.current if math.isfinite(self.current) else None,
             "baseline": self.baseline if self.baseline is None or math.isfinite(self.baseline) else None,
             "direction": self.direction,
-            "tolerance": self.tolerance,
+            "tolerance": limit_as_json(self.tolerance),
             "regressed": self.regressed,
             "delta": self.delta if math.isfinite(self.delta) else None,
             "delta_pct": self.delta_pct,

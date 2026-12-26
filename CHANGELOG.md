@@ -218,8 +218,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   zoom in value stays when you add a bookmark.
 - Method, tolerance and anchor can be set wherever topics are aligned: the
   notebook's sync cell, whose table follows the cursor, the Explorer's Sync
-  tab, the export dialogs and a dataset's new version. The Library search is
-  on the notebook too.
+  tab, the export dialogs and a dataset's new version. The notebook syncs
+  camera topics too: with one as the anchor, a row per frame. The Sync tab
+  shows rows of the settings on screen only. The Library search is on the
+  notebook too.
 - A page that can't load says why: the file moved, another program has the
   index open, the dashboard stopped. Pages keep answering during a long
   scan, export or explanation.
@@ -257,6 +259,7 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - `bf.export` takes `sync_tolerance_ms` and `sync_anchor`, for a split too.
   `resurrector export` and `dataset add-version` have `--sync-tolerance-ms`
   and `--sync-anchor`, and the agent's `export` tool takes all three as `sync`.
+  A tolerance of `inf` is no limit.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation.

@@ -63,7 +63,7 @@ export default function HelpPage() {
                 ['Transform', 'A signal derived from one field: derivative, integral, moving average, low-pass, or a Polars expression'],
                 ['Statistics', 'min / mean / max / σ of every numeric field, from every message'],
                 ['Health report', 'The score, each check and the issues found'],
-                ['Synchronize', 'Two or more topics aligned in time, one row per message of the fastest'],
+                ['Synchronize', 'Two or more topics aligned in time, one row per message of the anchor'],
                 ['Compare bags', 'One topic from several bags on one chart, each from its own start'],
                 ['Camera frames', 'A camera topic, frame by frame or following the cursor'],
                 ['3D scene', 'A point cloud with TF frames'],

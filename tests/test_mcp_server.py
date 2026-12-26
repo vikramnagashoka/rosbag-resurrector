@@ -542,6 +542,16 @@ class TestElicitation:
                      "undecodable_topics")
         assert "the anchor /gizmo" in e["message"]
 
+    async def test_health_only_export_on_an_undecodable_anchor_is_an_error(self, mode, three_topic_bag, tmp_path):
+        """Would catch: "undecodable topics" again, after the user chose to do without them."""
+        ask = Asker(content={"choice": "health_only"})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            for topics in (["/widget", "/gizmo", "/widget2"], ["/widget", "/widget2"]):
+                e = _err(await c.call_tool("export", {"bag": str(three_topic_bag), "topics": topics,
+                                                      "sync": {"anchor": "/gizmo"}}), "undecodable_topics")
+                assert "nchor /gizmo" in e["message"] and "can't be decoded" in e["message"], e
+        assert not list((tmp_path / "out").glob("export-*"))
+
     @pytest.mark.parametrize("action,content", [("decline", None), ("cancel", None),
                                                 ("accept", {"choice": "stop"})])
     async def test_decline_cancel_and_stop_return_the_error_and_run_nothing(
@@ -1727,10 +1737,10 @@ class TestExportPayloadNote:
         from resurrector.demo.scene_bag import generate_scene_bag
 
         bf = tools._open_bag(str(demo_bag))
-        assert tools._payload_note(bf, ["/camera/rgb", "/imu/data"], "lerobot", None) == {}
-        assert tools._payload_note(bf, None, "csv", "images")["payload_left_out_total"] >= 1
+        assert tools._payload_note(bf, ["/camera/rgb", "/imu/data"], "lerobot") == {}
+        assert tools._payload_note(bf, ["/camera/rgb", "/imu/data"], "csv")["payload_left_out_total"] == 1
         scene = tools._open_bag(str(generate_scene_bag(tmp_path / "scene.mcap")))
-        note = tools._payload_note(scene, ["/lidar/points"], "lerobot", None)
+        note = tools._payload_note(scene, ["/lidar/points"], "lerobot")
         assert [x["topic"] for x in note["payload_left_out"]] == ["/lidar/points"]
 
 

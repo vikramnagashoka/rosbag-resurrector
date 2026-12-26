@@ -151,14 +151,12 @@ def split_export(
         EmptyExportError: No split has any rows.
     """
     from resurrector.core.export import (
-        check_anchor,
         check_export,
         export_about,
         export_names,
         export_tables,
         left_out_of,
         table_settings,
-        with_action_topics,
     )
     from resurrector.core.output_folder import SPLIT_MANIFEST, output_folder
 
@@ -166,9 +164,7 @@ def split_export(
     check_strategy(strategy, format)
     windows = _time_windows(bag_frame, split) if strategy == "time" else []
     topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for *_, part in windows],
-                          anchor=sync_anchor if sync else None)
-    topics = with_action_topics(topics, action_topics, format, sync)
-    check_anchor(sync_anchor, topics, format, sync)
+                          sync=sync, anchor=sync_anchor, action_topics=action_topics)
     aligned = {"sync": sync, "sync_method": sync_method, "sync_tolerance_ms": sync_tolerance_ms,
                "sync_anchor": sync_anchor}
     output = user_path(output)

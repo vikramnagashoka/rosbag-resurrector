@@ -54,7 +54,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -75,9 +75,9 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
-from resurrector.core.topic_names import free_name, renamed, safe_names, topic_list
+from resurrector.core.topic_names import anchor_name, free_name, renamed, safe_names, topic_list
 from resurrector.core.transforms import check_rate
-from resurrector.core.units import number, whole_number
+from resurrector.core.units import limit_as_json, number, whole_number
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -466,6 +466,22 @@ def resolve_preset(
         "topics": topics,  # User's explicit topic list always wins
         "topic_filter": preset.topic_filter if topics is None else None,
     }
+
+
+def chosen_topics(bag_frame: "BagFrame", resolved: Mapping[str, Any], preset: str | None) -> list[str]:
+    """The topics of an export with the settings ``resolved`` (:func:`resolve_preset`):
+    the ones given, else those the preset takes. ValueError when it takes none."""
+    if resolved["topics"] is not None:
+        return list(resolved["topics"])
+    topic_filter = resolved["topic_filter"]
+    topics = apply_topic_filter(bag_frame, topic_filter)
+    if not topics and topic_filter:
+        kind = {"images": "image", "non-images": "non-image"}.get(topic_filter, topic_filter)
+        raise ValueError(
+            f"The {preset!r} preset exports {kind} topics, and {bag_frame.path.name} has none "
+            f"(topics: {', '.join(bag_frame.topic_names) or 'none'})."
+        )
+    return topics
 
 
 def apply_topic_filter(
@@ -870,10 +886,8 @@ class Exporter:
     ) -> Path:
         from resurrector.core.output_folder import output_folder
 
-        topics = check_export(bag_frame, topics, format, settings["downsample_hz"],
-                              anchor=settings["sync_anchor"] if settings["sync"] else None)
-        topics = with_action_topics(topics, settings.get("action_topics"), format, settings["sync"])
-        check_anchor(settings.get("sync_anchor"), topics, format, settings["sync"])
+        topics = check_export(bag_frame, topics, format, settings["downsample_hz"], sync=settings["sync"],
+                              anchor=settings.get("sync_anchor"), action_topics=settings.get("action_topics"))
         output_path = user_path(output_dir)
         about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
         if format not in ("lerobot", "rlds"):  # each file is one table, whatever is beside it
@@ -1303,10 +1317,12 @@ def check_format(format: str) -> None:
 
 def check_export(
     bag_frame, topics: Sequence[str] | None, format: str, downsample_hz: float | None,
-    parts: Sequence | None = None, anchor: str | None = None,
+    parts: Sequence | None = None, sync: bool = False, anchor: str | None = None,
+    action_topics: Sequence[str] | None = (),
 ) -> list[str]:
     """Raise what an export would fail on, before anything is written.
-    Returns the topics to export: each once, and every one if ``topics`` is None.
+    Returns the topics to export: each once, every one if ``topics`` is None,
+    and the ``action_topics`` where the format has actions.
     ``parts`` are the slices of the bag that each get files of their own.
     ``anchor`` is the topic whose messages are the rows of a synced table."""
     check_format(format)
@@ -1314,24 +1330,34 @@ def check_export(
     topics = topic_list(topics, may_be_empty=True)
     if topics is None:
         topics = bag_topic_names(bag_frame)
-    check_topics(bag_frame, topics)
     if not topics:
         what = "No topics selected" if bag_topic_names(bag_frame) else f"{Path(bag_label(bag_frame)).name} has no messages"
         raise ValueError(f"{what}, so nothing was exported.")
+    check_known(bag_frame, [*topics, *(action_topics or ())])
+    topics = with_action_topics(list(dict.fromkeys(topics)), action_topics, format, sync)
+    check_anchor(bag_frame, anchor, topics, format, sync)
+    check_topics(bag_frame, topics)
     if downsample_hz is not None:
         check_rate(downsample_hz, "The downsample rate")
         if format == "lerobot":
             check_fps(downsample_hz, "--downsample (downsample_hz)")
     if format == "numpy":
         for part in parts or [bag_frame]:
-            check_numpy_cap(part, [anchor] if anchor in topics and len(set(topics)) > 1 else topics, downsample_hz)
-    return list(dict.fromkeys(topics))
+            check_numpy_cap(part, [anchor] if anchor and sync and len(topics) > 1 else topics, downsample_hz)
+    return topics
 
 
-def check_anchor(anchor: str | None, topics: Sequence[str], format: str, sync: bool) -> None:
-    """Raise for an ``anchor`` that a synced table of ``topics`` can't have."""
-    if anchor is not None and sync and format != "lerobot" and len(topics) > 1 and anchor not in topics:
-        raise ValueError(f"The anchor {anchor} isn't one of the synced topics: {', '.join(topics)}.")
+def check_anchor(bag_frame: "BagFrame", anchor: Any, topics: Sequence[str], format: str, sync: bool) -> None:
+    """Raise for an ``anchor`` that a synced table of ``topics`` can't have.
+    Called before undecodable topics are left out of ``topics``, because an
+    anchor can't be left out."""
+    if anchor_name(anchor) is None or not sync or format == "lerobot" or len(set(topics)) < 2:
+        return
+    check_known(bag_frame, [anchor])
+    if undecodable := bag_frame.undecodable_topics([anchor]):
+        raise UndecodableTopicError(undecodable, anchor=anchor)
+    if anchor not in topics:
+        raise ValueError(f"The anchor {anchor} isn't one of the synced topics: {', '.join(dict.fromkeys(topics))}.")
 
 
 def check_times(start, end, duration_sec: float) -> None:
@@ -1472,8 +1498,8 @@ def table_settings(topics: Sequence[str], sync=False, downsample_hz=None, split=
     folder."""
     made = {"downsample_hz": downsample_hz}
     if sync and len(topics) > 1:
-        made["sync"] = [sorted(topics), *(
-            settings.get(k) for k in ("sync_method", "sync_tolerance_ms", "sync_anchor", "sync_boundary"))]
+        made["sync"] = [sorted(topics), *(limit_as_json(
+            settings.get(k)) for k in ("sync_method", "sync_tolerance_ms", "sync_anchor", "sync_boundary"))]
     return made if split is None else {**made, "split": split}
 
 
@@ -1573,15 +1599,20 @@ def bag_label(bag_frame) -> str | Path:
     return f"the {getattr(bag_frame, 'n_bags', 'several')} concatenated bags"
 
 
-def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
-    """Raise :class:`TopicNotFoundError` if any of ``topics`` isn't in the
-    bag, or :class:`UndecodableTopicError` if one's fields can't be read."""
+def check_known(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
+    """Raise :class:`TopicNotFoundError` if any of ``topics`` isn't in the bag."""
     topic_list(topics, may_be_empty=True)
     available = bag_topic_names(bag_frame)
     known = set(available)
     missing = [t for t in topics if t not in known]
     if missing:
         raise TopicNotFoundError(missing, available, bag_label(bag_frame))
+
+
+def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
+    """:func:`check_known`, and raise :class:`UndecodableTopicError` if the
+    fields of one of ``topics`` can't be read."""
+    check_known(bag_frame, topics)
     finder = getattr(bag_frame, "undecodable_topics", None)
     undecodable = finder(list(topics)) if finder is not None and topics else []
     if undecodable:
@@ -1595,7 +1626,7 @@ def check_numpy_cap(
     ``NUMPY_HARD_CAP`` rows, before anything is written.
 
     ``.npz`` can't be appended to, so all rows of a file are in memory at
-    once. A synced table has as many rows as its fastest topic, or as its
+    once. A synced table has as many rows as its largest topic, or as its
     anchor if it was given one, so the same check covers it.
     """
     for topic in topics:

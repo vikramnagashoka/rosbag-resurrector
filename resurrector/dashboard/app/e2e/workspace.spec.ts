@@ -252,9 +252,13 @@ test.describe('notebook: what was recorded', () => {
     await cell.getByLabel('Tolerance').fill('20')
     await cell.getByLabel('Tolerance').press('Enter')
     await expect(cell.locator('.nb-cell-cmd')).toContainText('tolerance_ms=20')
-    await cell.getByLabel('Tolerance').fill('soon')
+    await cell.getByLabel('Tolerance').fill('2O')
     await cell.getByLabel('Tolerance').press('Enter')
-    await expect(cell.getByLabel('Tolerance')).toHaveValue('20')
+    await expect(cell.getByLabel('Tolerance')).toHaveValue('2O')
+    await expect(cell.getByText('The tolerance must be a number of milliseconds, 0 or more.')).toBeVisible()
+    await expect(cell.locator('tbody tr')).toHaveCount(0)   // those are of 20
+    await cell.getByLabel('Tolerance').fill('20')
+    await cell.getByLabel('Tolerance').press('Enter')
     await expect(cell.locator('.nb-table-foot').first()).toContainText('First 50 of 2,001 rows')
 
     // Three quarters along a plot of 0 to 20 s.
@@ -275,6 +279,23 @@ test.describe('notebook: what was recorded', () => {
     await expect(cell).toContainText('Sync needs at least two topics.')
     await cell.getByLabel('Add a topic').selectOption('/ramp')
     await expect(cell.locator('tbody tr')).toHaveCount(50, { timeout: 10_000 })
+  })
+
+  test('sync: a camera can be the anchor, for a row per frame', async ({ page }) => {
+    // Would catch: "/cam_a is a camera topic; sync aligns topics with number
+    // fields" for what the Sync tab, exports and bf.sync all take.
+    await openNotebook(page)
+    const cell = await run(page, 'bf.sync(["/ramp", "/late_ramp"])')
+    await cell.getByLabel('Add a topic').selectOption('/cam_a')
+    await cell.getByLabel('Anchor').selectOption('/cam_a')
+    await cell.getByRole('button', { name: 'Leave out /late_ramp' }).click()
+    await expect(cell.locator('.nb-cell-cmd')).toHaveText('bf.sync(["/ramp", "/cam_a"], anchor="/cam_a").head()')
+    const typed = await run(page, 'bf.sync(["/ramp", "/cam_a"], anchor="/cam_a").head()')
+    for (const table of [cell, typed]) {
+      await expect(table.locator('.nb-table-foot').first()).toContainText('First 50 of 60 rows', { timeout: 10_000 })
+      const at = (await table.getByRole('columnheader').allTextContents()).indexOf('ramp__data')
+      await expect(table.locator('tbody tr').nth(1).locator('td').nth(at)).toHaveText('0.33')   // /cam_a's second frame
+    }
   })
 
   test('a transform of a field that isn’t there says so', async ({ page }) => {
@@ -1088,8 +1109,17 @@ test.describe('classic Explorer', () => {
     await align.click()
     await expect(page.getByText(/^First 200 of 2,001 rows/)).toBeVisible({ timeout: 10_000 })
     await expect(await joint()).toHaveText('0.1')
+    // Would catch: rows matched within 50 ms under a field that says 20.
+    const [rows, changed] = [page.getByRole('region', { name: 'Synced rows' }), page.getByText(/^The settings changed\./)]
     await page.getByLabel('Tolerance').fill('2O')
     await expect(align).toBeDisabled()
+    await expect(rows).toHaveCount(0)
+    await page.getByLabel('Tolerance').fill('20')
+    await expect(changed).toBeVisible()
+    await expect(rows).toHaveCount(0)
+    await page.getByLabel('Tolerance').fill('')
+    await expect(rows).toBeVisible()
+    await expect(changed).toHaveCount(0)
     await page.getByLabel('Tolerance').fill('20')
     await align.click()
     await expect(await joint()).toHaveText('—')

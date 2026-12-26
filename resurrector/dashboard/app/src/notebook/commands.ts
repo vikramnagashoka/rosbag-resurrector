@@ -1,6 +1,6 @@
 import {
   Cell, MOST_SIMILAR, Notebook, OP_PARAM, nextCellId,
-  plottableTopics, imageTopics, pointcloudTopics, startingTopics,
+  plottableTopics, syncableTopics, imageTopics, pointcloudTopics, startingTopics,
 } from './types'
 
 // A runnable command in the palette. Each maps to a cell it appends.
@@ -211,7 +211,7 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
     const topics = (list && splitArgs(list[1]) || []).map(readString)
     if (topics.length < 2 || topics.includes(null)) return { problem: `Name two or more topics to align: ${example}` }
     for (const name of topics as string[]) {
-      const problem = topicProblem(name, plottableTopics(nb), `${name} is a camera topic; sync aligns topics with number fields.`)
+      const problem = topicProblem(name, syncableTopics(nb), '')
       if (problem) return { problem }
     }
     const method = named.method === undefined ? undefined : readString(named.method)

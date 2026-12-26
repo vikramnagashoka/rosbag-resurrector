@@ -5,10 +5,11 @@ import { count } from '../lib/format'
 
 /** "3 bags, 5 topics, nearest within 25 ms, anchor /imu, 30 Hz" */
 export function versionSummary(v: DatasetVersion): string {
+  const tolerance = v.sync?.tolerance_ms
   return [
     count(v.bags.length, 'bag'),
     v.topics ? count(v.topics.length, 'topic') : 'all topics',
-    v.sync && v.sync.method.replace(/_/g, ' ') + (v.sync.tolerance_ms != null ? ` within ${v.sync.tolerance_ms} ms` : ''),
+    v.sync && v.sync.method.replace(/_/g, ' ') + (tolerance == null ? '' : tolerance === 'no limit' ? ' with no limit' : ` within ${tolerance} ms`),
     v.sync?.anchor && `anchor ${v.sync.anchor}`,
     v.downsample_hz && `${v.downsample_hz} ${v.export_format === 'lerobot' ? 'fps' : 'Hz'}`,
   ].filter(Boolean).join(', ')

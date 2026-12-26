@@ -122,6 +122,11 @@ class TestEvaluate:
         assert _evaluate(spec, 80.0, 100.0).regressed
         assert not _evaluate(spec, 105.0, 100.0).regressed  # within 10%
 
+    def test_a_report_is_json_whatever_the_tolerance(self):
+        """Would catch: Infinity, which only Python reads as JSON."""
+        check = _evaluate(MetricSpec("duration", tolerance=float("inf")), 2.0, 1.0).to_dict()
+        assert check["tolerance"] == "no limit" and json.dumps(check, allow_nan=False)
+
     def test_tolerance_boundary(self):
         spec = MetricSpec("x", "lower_is_better", 0.10)
         # exactly +10% is NOT over tolerance (strict >)

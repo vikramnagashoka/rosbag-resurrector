@@ -1309,7 +1309,7 @@ class BagFrame:
             # Writes ./splits/train/, ./splits/val/, ./splits/test/
         """
         from resurrector.core.export import (
-            Exporter, apply_topic_filter, check_topics, resolve_preset, warn_unused,
+            Exporter, check_anchor, check_known, chosen_topics, resolve_preset, warn_unused,
         )
         from resurrector.core.splits import check_strategy, split_export
         from resurrector.core.sync import SYNC_METHODS
@@ -1324,23 +1324,9 @@ class BagFrame:
             topics=topics,
         )
 
-        # Topic filter (from preset) only applies if user didn't supply explicit topics
-        if resolved["topics"] is None:
-            topic_filter = resolved.pop("topic_filter")
-            topic_names = apply_topic_filter(self, topic_filter)
-            if not topic_names and topic_filter:
-                kind = {"images": "image", "non-images": "non-image"}.get(topic_filter, topic_filter)
-                raise ValueError(
-                    f"The {preset!r} preset exports {kind} topics, and "
-                    f"{self._path.name} has none (topics: "
-                    f"{', '.join(self.topic_names) or 'none'})."
-                )
-        else:
-            topic_names = resolved["topics"]
-            resolved.pop("topic_filter")
-
-        selected = list(topic_names) if topic_names is not None else self.topic_names
+        selected = topic_names = chosen_topics(self, resolved, preset)
         actions = list(action_topics or []) if resolved["format"] in ("lerobot", "rlds") else []
+        check_anchor(self, sync_anchor, [*selected, *actions], resolved["format"], resolved["sync"])
         undecodable = self.undecodable_topics([*selected, *(t for t in actions if t not in selected)])
         if undecodable:
             if not skip_undecodable:
@@ -1362,10 +1348,9 @@ class BagFrame:
             check_strategy(split_strategy, resolved["format"] if split else "parquet")
         if sync_tolerance_ms is not None:
             sync_tolerance_ms = number("sync_tolerance_ms", sync_tolerance_ms)
-        check_topics(self, [*(action_topics or []), *([] if sync_anchor is None else [sync_anchor])])
-        chosen = list(topic_names) if topic_names is not None else self.topic_names
+        check_known(self, [*(action_topics or []), *([] if sync_anchor is None else [sync_anchor])])
         warn_unused(
-            resolved["format"], len({*chosen, *actions}), sync=bool(sync), synced=resolved["sync"],
+            resolved["format"], len({*topic_names, *actions}), sync=bool(sync), synced=resolved["sync"],
             sync_settings=[name for name, given in (
                 ("sync_method", sync_method), ("sync_tolerance_ms", sync_tolerance_ms), ("sync_anchor", sync_anchor),
             ) if given is not None],

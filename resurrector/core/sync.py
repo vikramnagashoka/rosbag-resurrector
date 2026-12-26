@@ -118,7 +118,7 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.topic_names import safe_name, safe_names, topic_list, topic_of_column
+from resurrector.core.topic_names import anchor_name, safe_name, safe_names, topic_list, topic_of_column
 from resurrector.core.units import ms_to_ns, number, whole_number
 from resurrector.ingest.parser import peeking
 
@@ -392,6 +392,7 @@ def _start(
             )
     tolerance_ns = _tolerance_ns(method, tolerance_ms)
     max_lateness_ns = min(ms_to_ns(number("max_lateness_ms", max_lateness_ms)), _FOREVER_NS)
+    anchor = anchor_name(anchor)
     if anchor is not None and topic_views and anchor not in topic_views:
         raise KeyError(
             f"Anchor topic '{anchor}' is not one of the synced topics: {', '.join(topic_views)}"
@@ -402,7 +403,8 @@ def _start(
         if (reason := getattr(view, "undecodable_reason", None)) is not None
     ]
     if undecodable:
-        raise UndecodableTopicError(undecodable)
+        its_own = [t for t in undecodable if t.topic == anchor]
+        raise UndecodableTopicError(its_own or undecodable, anchor=anchor if its_own else None)
     if not topic_views:
         log.warning("No topics to sync, so the synced table is empty.")
         return iter(()), None

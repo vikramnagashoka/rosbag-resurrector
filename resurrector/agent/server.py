@@ -140,13 +140,19 @@ def _undecodable_for(name: str, args: dict[str, Any], ctx: tools.AgentContext):
     """``(undecodable topics among the call's selection, bag path, the selection)``.
 
     Mirrors the tool's own check, so the question is asked exactly when the
-    tool would refuse. export's selection defaults to every topic. Raises
-    whatever opening the bag raises; callers leave those errors to the tool
-    body.
+    tool would refuse. export's selection defaults to every topic, or every
+    one its preset takes. Raises whatever opening the bag raises; callers
+    leave those errors to the tool body.
     """
+    from resurrector.core.export import chosen_topics, resolve_preset
+
     tools.refresh_decoders(ctx)
     bf = tools._open_bag(args["bag"])
-    selected = [args["topic"]] if DECODER_TOOLS[name] == "topic" else list(args.get("topics") or bf.topic_names)
+    if DECODER_TOOLS[name] == "topic":
+        selected = [args["topic"]]
+    else:
+        preset = args.get("preset")
+        selected = chosen_topics(bf, resolve_preset(preset, topics=args.get("topics") or None), preset)
     if name == "export" and args.get("skip_undecodable"):
         return [], bf.path, selected
     if not set(selected) <= set(bf.topic_names):
@@ -233,7 +239,7 @@ def _decoder_resolver(name: str, ctx: tools.AgentContext):
     from mcp.server.mcpserver import Context
     from mcp.server.mcpserver.resolve import Elicit
 
-    arg_names = ["bag", DECODER_TOOLS[name]] + (["skip_undecodable"] if name == "export" else [])
+    arg_names = ["bag", DECODER_TOOLS[name]] + (["skip_undecodable", "preset"] if name == "export" else [])
 
     def check_decoders(mcp_context, **args):
         if not _can_elicit(mcp_context):
@@ -375,16 +381,16 @@ def _health_only(name: str, args: dict, ctx: tools.AgentContext) -> dict[str, An
     note = "Left out the topics in skipped_undecodable: no message definition, and the user chose health only."
     # export's selection defaults to every topic; with nothing decodable in it,
     # there is nothing to export: same answer as a single-topic tool.
+    anchor = tools.anchor_of(args)
+    if anchor in names:
+        return _refusal(name, args, ctx, "health_only",
+                        f"The user chose health only, but the anchor {_one_line(anchor)} is one of the topics "
+                        f"that can't be decoded, so it can't set the rows; {name} didn't run.",
+                        hint=f"Call {name} again with a decodable anchor, or none (the topic with the most messages).")
     if name == "export" and not set(selected) <= set(names):
         return _with_note(name, tools.call(name, {**args, "skip_undecodable": True}, ctx), **skipped, note=note)
     if name == "sync_topics":
-        anchor = args.get("anchor")
         rest = [t for t in selected if t not in set(names)]
-        if anchor in names:
-            return _refusal(name, args, ctx, "health_only",
-                            f"The user chose health only, but the anchor {_one_line(anchor)} is one of the topics "
-                            f"that can't be decoded, so it can't set the rows; {name} didn't run.",
-                            hint="Call sync_topics again with a decodable anchor, or none (the fastest topic).")
         if len(rest) < 2:
             return _refusal(name, args, ctx, "health_only",
                             f"The user chose health only, which leaves {len(rest)} decodable topic(s); "

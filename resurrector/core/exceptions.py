@@ -386,6 +386,12 @@ class UndecodableTopic:
     loadable: bool = True
 
 
+def anchor_problem(t: UndecodableTopic) -> str:
+    """Why a sync can't take the topic ``t`` as its anchor."""
+    return (f"The anchor {t.topic} can't be decoded ({t.message_type}: {t.reason}), so it can't set the rows of "
+            f"the synced table.")
+
+
 class UndecodableTopicError(ResurrectorError, ValueError):
     """An API that reads message fields was asked for topics whose
     message type can't be decoded.
@@ -399,10 +405,13 @@ class UndecodableTopicError(ResurrectorError, ValueError):
     Attributes
     ----------
     topics : list[UndecodableTopic]
+    anchor : str | None
+        The sync's anchor when that is the topic, which no export can leave out.
     """
 
-    def __init__(self, topics: list[UndecodableTopic], export: bool = False):
+    def __init__(self, topics: list[UndecodableTopic], export: bool = False, anchor: str | None = None):
         self.topics = list(topics)
+        self.anchor = anchor
         n = len(self.topics)
         width = max(len(t.topic) for t in self.topics) if self.topics else 0
         lines = [
@@ -411,6 +420,8 @@ class UndecodableTopicError(ResurrectorError, ValueError):
             f"fields can't be read:"
         ]
         lines += [f"  {t.topic:<{width}}  {t.message_type}: {t.reason}" for t in self.topics]
+        if anchor is not None:
+            lines = [anchor_problem(t) for t in self.topics]
         it = "it" if n == 1 else "them"
         other = "Or"
         if any(t.loadable for t in self.topics):
@@ -421,7 +432,9 @@ class UndecodableTopicError(ResurrectorError, ValueError):
             )
         else:
             other = "No definitions can help with that:"
-        if export:
+        if anchor is not None:
+            lines.append(f"{other} choose another anchor.")
+        elif export:
             lines.append(
                 f"{other} pass skip_undecodable=True to export the other topics; "
                 f"health_report() still covers {it}."

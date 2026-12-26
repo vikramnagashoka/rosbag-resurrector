@@ -64,13 +64,18 @@ installed it, and stop: retrying won't help.
    the slowest topic as the anchor
    (`resurrector tool sync_topics --bag run.mcap --topics /camera/image_raw --topics /joint_states --anchor /camera/image_raw --end 30`).
    `match_rate` near 1.0 per topic means they line up within `tolerance_ms`.
-   If it's low, say so before exporting.
+   If it's low, say so before exporting. The sync you settle on goes into
+   step 5; `lerobot` samples every topic at its fps instead.
 5. **Export each bag.** `export(bag, topics, format)` with `format` set to
    `lerobot`, `rlds` or `parquet`
    (`resurrector tool export --bag run.mcap --topics /camera/image_raw --topics /joint_states --format lerobot`),
    or a `preset` such as `lerobot` (`resurrector export --list-presets --json -`
    lists them).
    Only `lerobot` carries camera images (see Pitfalls).
+   Without `sync`, `parquet` has a file per topic and `rlds` a dataset per
+   topic. For the rows of step 4, pass `sync` with the `method`,
+   `tolerance_ms` and `anchor` you gave there:
+   `resurrector tool export --bag run.mcap --topics /camera/image_raw --topics /joint_states --format parquet --sync '{"anchor": "/camera/image_raw"}'`.
    The result's `skipped_topics` and `fields_left_out` say what the files
    don't have; pass that on.
    A `missing_extra` error names the install command to give the user;
@@ -81,7 +86,9 @@ installed it, and stop: retrying won't help.
    For one dataset with an episode per bag, use a dataset version:
    `resurrector dataset create pick-place`, then
    `resurrector dataset add-version pick-place 1.0 -b run1.mcap -b run2.mcap -f lerobot --task "pick up the cube"`,
-   then `resurrector dataset export pick-place 1.0 -o ./datasets`.
+   then `resurrector dataset export pick-place 1.0 -o ./datasets`. For step
+   4's rows in another format, `add-version` and `resurrector export` take
+   `--sync nearest --sync-anchor /camera/image_raw --sync-tolerance-ms 50`.
 6. **Publish, if asked.** `resurrector publish ./lerobot_data --repo-id owner/name --dry-run`
    writes the dataset card for the user to read; without `--dry-run` it
    uploads to the Hugging Face Hub. Only upload when the user says so.

@@ -135,6 +135,16 @@ class TestExportPrompt:
         assert "definition of acme_msgs/Part is missing" in " ".join(r.output.split())
         assert r.output.count("Choice [1/2/3]") == 2
 
+    def test_an_anchor_cannot_be_left_out(self, bag, msg_dir, tmp_path):
+        """Would catch: "Go on without it" about the topic that sets the rows."""
+        asked = ["export", str(bag), "-t", "/widget", "-t", "/gizmo", "--sync", "nearest", "--sync-anchor", "/gizmo"]
+        r = runner.invoke(app, [*asked, "-o", str(tmp_path / "a")], input="2\n")
+        said = " ".join(r.output.split())
+        assert r.exit_code == 1 and "Go on without it" not in said and "Choose another one with --sync-anchor" in said, said
+        assert _files(tmp_path / "a") == []
+        r = runner.invoke(app, [*asked, "-o", str(tmp_path / "b")], input=f"1\n{msg_dir}\n")
+        assert r.exit_code == 0 and _files(tmp_path / "b") == ["synced.parquet"], r.output
+
     def test_stop(self, bag, tmp_path):
         out = tmp_path / "out"
         r = runner.invoke(app, ["export", str(bag), "-o", str(out)], input="3\n")

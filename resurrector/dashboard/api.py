@@ -52,6 +52,7 @@ from resurrector.core.exceptions import (
     UnsupportedImageEncodingError,
     UndecodableTopicError,
     UnreadableBagError,
+    anchor_problem,
 )
 from resurrector.core.paths import (
     DB_PATH_ENV, HOME_ENV, default_index_path, how_to_allow, is_within, output_base,
@@ -60,7 +61,7 @@ from resurrector.core.paths import (
 )
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.units import sec_to_ns
+from resurrector.core.units import limit_from_json, sec_to_ns
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.known_names import fields, only_known_names, only_these, text as text_field, unknown_name
 from resurrector.dashboard.origin_check import OriginCheck
@@ -1549,8 +1550,9 @@ def _one_bag_error(exc: UnreadableBagError) -> str:
     )
 
 
-def _undecodable_detail(topics: list) -> dict[str, Any]:
-    """The ``detail`` of a 422 for topics the dashboard can't decode."""
+def _undecodable_detail(topics: list, anchor: str | None = None) -> dict[str, Any]:
+    """The ``detail`` of a 422 for topics the dashboard can't decode, or for
+    the ``anchor`` of a sync when that is the topic."""
     n = len(topics)
     listed = "; ".join(f"{t.topic} ({t.message_type}: {t.reason})" for t in topics)
     return {
@@ -1561,6 +1563,9 @@ def _undecodable_detail(topics: list) -> dict[str, Any]:
             f"read: {listed}. Load a folder of .msg definitions in the notice at "
             f"the top of the bag's notebook, or leave {'it' if n == 1 else 'them'} out; health still covers "
             f"{'it' if n == 1 else 'them'}."
+        ) if anchor is None else (
+            f"{anchor_problem(topics[0])} Load a folder of .msg definitions in the notice at the top of the bag's "
+            f"notebook, or choose another anchor."
         ),
         "topics": [
             {"topic": t.topic, "message_type": t.message_type, "reason": t.reason}
@@ -1574,7 +1579,7 @@ async def _undecodable_handler(request: Request, exc: UndecodableTopicError) -> 
     """A plot, sync, query, export or comparison asked for topics whose
     message type has no decoder: 422 naming each with the reason, and
     ``topics`` for the notebook's decoder notice."""
-    return JSONResponse(status_code=422, content={"detail": _undecodable_detail(exc.topics)})
+    return JSONResponse(status_code=422, content={"detail": _undecodable_detail(exc.topics, exc.anchor)})
 
 
 @app.get("/api/bags/{bag_id}/decoders")
@@ -2667,6 +2672,7 @@ def create_dataset_version_api(
 
     ``topics`` applies to every bag that gives none of its own;
     ``action_topics`` and ``metadata.task`` are for lerobot and rlds.
+    ``tolerance_ms`` can be ``"no limit"``.
 
     Returns 404 for an unknown dataset, 400 for no bags, a bag that isn't
     there or can't be read, a topic a bag lacks, an anchor that isn't one of
@@ -2687,6 +2693,8 @@ def create_dataset_version_api(
         raise HTTPException(400, "'bag_refs' must be a list, with a 'path' for each bag.")
     bag_refs = [_made_from(BagRef, b, "bag_refs") for b in payload["bag_refs"]]
     sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if payload.get("sync_config") else None
+    if sync_cfg:
+        sync_cfg.tolerance_ms = limit_from_json(sync_cfg.tolerance_ms)
     metadata = _made_from(DatasetMetadata, payload.get("metadata", {}), "metadata")
 
     mgr = _get_dataset_manager()
