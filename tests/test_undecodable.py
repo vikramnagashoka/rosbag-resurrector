@@ -77,7 +77,7 @@ class TestFindingThem:
         path = _bag_with(tmp_path, "acme_msgs/msg/Blank", None, b"")
         (t,) = BagFrame(path).undecodable_topics()
         assert t.message_type == "unknown"
-        assert t.reason == "the bag has no definition of it"
+        assert t.reason == "the bag doesn't say what type it is" and not t.loadable
 
     def test_definition_the_compiler_cant_read(self, tmp_path):
         path = _bag_with(tmp_path, "acme_msgs/msg/Name", "ros2msg", b"wstring name\n")

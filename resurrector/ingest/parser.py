@@ -31,7 +31,8 @@ logger = logging.getLogger("resurrector.ingest.parser")
 
 from mcap.exceptions import McapError
 from mcap.reader import make_reader
-from mcap.records import Channel
+from mcap.records import Channel, Schema
+from mcap.stream_reader import StreamReader, breakup_chunk
 
 from resurrector.core.bag_text import short_repr
 from resurrector.core.exceptions import (
@@ -173,6 +174,7 @@ def _summary(f, reader):
     if summary.statistics and any(n and cid not in summary.channels
                                   for cid, n in summary.statistics.channel_message_counts.items()):
         raise UnreadableBagError(f.name, ValueError("its index counts messages of a topic it doesn't list"))
+    add_schemas(f, summary)
     _ros1_to_ros2(summary)
     with _SUMMARIES_LOCK:
         _SUMMARIES[key] = summary
@@ -194,6 +196,40 @@ def _summary_intact(f) -> bool | None:
     f.seek(start)
     # The CRC covers the footer too, up to the CRC itself.
     return zlib.crc32(footer[:-12], zlib.crc32(f.read(end - start))) == crc
+
+
+def add_schemas(f, summary) -> None:
+    """Add the message definitions the index leaves out, as with the noRepeatedSchemas
+    storage option: they are among the messages, each before the first that uses it.
+
+    Most recorders write one right before that message, and some all of them at
+    the start, so those chunks are read first and seldom any other."""
+    counts = summary.statistics.channel_message_counts if summary.statistics else None
+    needed = {ch.id: ch.schema_id for ch in summary.channels.values()
+              if ch.schema_id and ch.schema_id not in summary.schemas and (counts is None or counts.get(ch.id))}
+    if not needed:
+        return
+    chunks = {ci.chunk_start_offset: ci for ci in sorted(summary.chunk_indexes, key=lambda ci: ci.chunk_start_offset)}
+    first: dict[int, int] = {}
+    for at, ci in chunks.items():
+        for cid in needed.keys() & ci.message_index_offsets.keys():
+            first.setdefault(cid, at)
+    for at in dict.fromkeys([*list(chunks)[:1], *sorted(first.values()), *chunks]) or [0]:
+        try:
+            f.seek(at)
+            records = StreamReader(f, skip_magic=at > 0, emit_chunks=at > 0, record_size_limit=None).records
+            if at:
+                chunk = next(records)
+                if chunk.uncompressed_size != chunks[at].uncompressed_size:
+                    continue
+                records = breakup_chunk(chunk)
+            for record in records:
+                if isinstance(record, Schema):
+                    summary.schemas.setdefault(record.id, record)
+                    if summary.schemas.keys() >= set(needed.values()):
+                        return
+        except Exception as e:  # each decompressor has its own; reading the messages says what is damaged
+            logger.debug("No definitions read from offset %d: %r", at, e)
 
 
 def _ros1_to_ros2(summary) -> None:
@@ -243,11 +279,20 @@ def _reader(f):
         return make_reader(f, validate_crcs=True)
 
 
+class _Definitions(dict):
+    """Schemas by id, None for one the file doesn't have: the mcap reader ends in a KeyError there."""
+
+    def __missing__(self, key):
+        return None
+
+
 def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_time_order=True) -> Iterator[tuple]:
     """``(schema, channel, message)`` as the mcap reader yields them, for a
     file :mod:`fast_mcap` can't read, with the errors ``fast_mcap`` raises."""
     n = 0
     try:
+        if (own := reader.get_summary()) is not None:
+            own.schemas = _Definitions({**summary.schemas, **own.schemas})  # with what add_schemas found
         for schema, channel, msg in reader.iter_messages(
             topics=topics, start_time=start_time_ns, end_time=end_time_ns, log_time_order=log_time_order,
         ):
@@ -362,7 +407,7 @@ class MCAPParser:
                     msg_type, schema, self._bag_bodies, channel, self._first_size(channel.topic))
             if reason is not None:
                 found[channel.topic] = UndecodableTopic(
-                    channel.topic, msg_type, reason, loadable=_not_cdr(channel, schema) is None)
+                    channel.topic, msg_type, reason, loadable=schema is not None and _not_cdr(channel, schema) is None)
         return [found[t] for t in sorted(found)]
 
     def _first_size(self, topic: str) -> int | None:
@@ -1114,7 +1159,9 @@ def _choose_decoder(
         reason = f"the {error}, a type it uses: load the folder of the {package} package"
     elif error is not None:
         reason = f"its definition can't be decoded ({error})"
-    elif schema is None or not schema.data:
+    elif schema is None:
+        reason = "the bag doesn't say what type it is"
+    elif not schema.data:
         reason = "the bag has no definition of it"
     else:
         reason = f"the bag has only a {schema.encoding} definition of it"

@@ -343,6 +343,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   on one topic, as on `/tf`, are judged together. It names the topics it can't
   judge, and why, and says when a file has no checksums to find damage with.
   A file without an index gets the same report as one with it.
+- A bag recorded with the `noRepeatedSchemas` storage option is decoded
+  like any other, and `trim` keeps its message definitions.
 - `diff` shows both rates of each topic, in its table and its JSON.
 - A recording in several files with one of them gone names it, in every
   command and the agent tools. It is an error in the health report, so

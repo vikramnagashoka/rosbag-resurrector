@@ -384,7 +384,7 @@ class UndecodableTopic:
     message_type: str
     reason: str
     # Whether loading .msg definitions could help: not when the messages
-    # aren't ROS 2's serialization at all.
+    # aren't ROS 2's serialization at all, or their type isn't known.
     loadable: bool = True
 
 

@@ -43,7 +43,7 @@ from resurrector.core.topic_names import topic_list
 from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.latched import is_latched
-from resurrector.ingest.parser import _mcap_messages, _reader, parse_bag
+from resurrector.ingest.parser import _mcap_messages, _reader, add_schemas, parse_bag
 from resurrector.ingest.scanner import check_mcap_name
 
 logger = logging.getLogger("resurrector.core.trim")
@@ -215,6 +215,7 @@ def trim_to_mcap(
             # source schema_id -> dest schema_id. The parser's summary has a
             # ROS 1 bag's in their ROS 2 form; this is the file's own.
             summary = reader.get_summary()
+            add_schemas(src_f, summary)
 
             src_schema_to_dst: dict[int, int] = {}
             for sch in summary.schemas.values():
