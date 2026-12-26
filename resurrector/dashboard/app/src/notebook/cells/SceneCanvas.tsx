@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef } from 'react'
-import * as THREE from 'three'
 import { api } from '../../api'
-import { apart, framePose, resolveFramePoses, unplaced } from '../../components/sceneMath'
+import { framePose, Poses, posesThen, resolveFramePoses, sceneRoot, treeNote, unplaced } from '../../components/sceneMath'
 import { InFrame, PointCloud, Stage, WEBGL_AVAILABLE } from '../../components/sceneParts'
 import { useBagFile } from '../../lib/bagFile'
 import { useLatest } from '../../lib/useLatest'
@@ -18,7 +17,7 @@ export default function SceneCanvas({
   atSec: number
   maxPoints?: number
   onRuntime?: (ms: number) => void
-  onStats?: (s: { nPoints: number; nFrames: number }) => void
+  onStats?: (s: { nPoints: number; nFrames: number; cloudSec?: number }) => void
 }) {
   const file = useBagFile()
   const started = useRef(0)
@@ -30,18 +29,20 @@ export default function SceneCanvas({
   useEffect(() => {
     if (!settled) return
     onRuntime?.(performance.now() - started.current)
-    onStats?.({ nPoints: cloud?.n_points ?? 0, nFrames: tree?.frames.length ?? 0 })
+    onStats?.({ nPoints: cloud?.n_points ?? 0, nFrames: tree?.frames.length ?? 0, cloudSec: cloud?.t_sec })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settled, tree, cloud])
 
-  const poses = useMemo(() => (tree ? resolveFramePoses(tree) : new Map<string, THREE.Matrix4>()), [tree])
+  const frames = useMemo(() => (cloud ? [cloud.frame_id] : []), [cloud])
+  const poses = useMemo<Poses>(() => (tree ? resolveFramePoses(tree, sceneRoot(tree, frames)) : new Map()), [tree, frames])
+  const seen = useMemo(() => posesThen(poses, cloud, frames), [poses, cloud, frames])
 
   if (!WEBGL_AVAILABLE) {
     return <div className="nb-scene-label" style={{ margin: 'auto' }}>WebGL unavailable — 3D render disabled</div>
   }
-  const pose = cloud ? framePose(poses, cloud.frame_id) : undefined
-  const cloudProblem = points.problem ?? cloud?.warning ?? (tree && cloud && unplaced(poses, [cloud.frame_id]))
-  const tfProblem = tf.problem ?? (tree && apart(tree, poses))
+  const pose = cloud ? framePose(seen.poses, cloud.frame_id) : undefined
+  const cloudProblem = points.problem ?? cloud?.warning ?? (tree && cloud && (unplaced(seen.poses, frames) ?? seen.late))
+  const tfProblem = tf.problem ?? (tree && treeNote(tree, poses))
   const problems = [cloudProblem && `${topic}: ${cloudProblem}`, tfProblem && `Transforms: ${tfProblem}`].filter(Boolean)
   // Nothing at all to draw: the reasons take the scene's place. Else they are over it.
   const why = problems.length > 0 && (

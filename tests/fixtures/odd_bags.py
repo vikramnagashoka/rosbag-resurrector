@@ -22,6 +22,11 @@
   a wall 2 m ahead of the lidar; ``/markers``, one of each way to draw them,
   one in a frame that has no transform and one that deletes; and
   ``/robot_description``, whose arm ``/tf`` has straight up.
+- ``slow_scene``: 10 s of a robot that drives along x, 0.5 m/s, with its
+  cloud and its markers at 0 s and 10 s only: the text ``put`` where the robot
+  was, and ``carried``, locked to it. ``/tf`` has NaN in map to odom from 1 s
+  on and in base to arm from the start; ``an_island``, whose name sorts first,
+  is a tree of its own.
 - ``marker_shapes``: 1 s of ``/shapes``, a marker of every kind that has
   points, a mesh, and four that can't be seen or not whole.
 
@@ -127,6 +132,24 @@ def _robot_scene() -> list[tuple]:
     return rows
 
 
+def _slow_scene() -> list[tuple]:
+    cloud = {"header": _in("lidar"), "height": 1, "width": 3, "is_bigendian": False, "point_step": 12, "row_step": 36,
+             "data": struct.pack("<9f", 1, 0, 0, 1, 0.5, 0, 1, 0, 0.5), "is_dense": True,
+             "fields": [{"name": axis, "offset": 4 * i, "datatype": 7, "count": 1} for i, axis in enumerate("xyz")]}
+    rows = [(0, "/tf_static", "tf", {"transforms": [_edge("base", "lidar", (0.0, 0.0, 1.0)),
+                                                    _edge("an_island", "rock", (0.0, 1.0, 0.0))]})]
+    for i in range(101):
+        t = i * 100_000_000
+        rows.append((t, "/tf", "tf", {"transforms": [
+            _edge("map", "odom", (0.0 if i < 10 else math.nan, 0.0, 0.0)), _edge("odom", "base", (i / 20, 0.0, 0.0)),
+            _edge("base", "arm", (0.0, 0.0, 0.0), (0.0, 0.0, math.nan, 1.0))]}))
+        if i % 100 == 0:
+            rows += [(t, "/points", "cloud", cloud), (t, "/markers", "markers", {"markers": [
+                _marker(0, 9, "base", (0.0, 0.0, 0.05), (0.0, 0.0, 0.2), text="put"),
+                _marker(1, 9, "base", (0.0, 0.0, 0.05), (0.0, 0.0, 0.2), text="carried", frame_locked=True)]})]
+    return rows
+
+
 def _marker_shapes() -> list[tuple]:
     """Markers made of points, 60 m from the map's origin, in a bag without transforms."""
     at = lambda *points: [dict(zip("xyz", map(float, p))) for p in points]
@@ -186,6 +209,7 @@ def write_odd_bags(folder: Path) -> None:
             *([(i * 100_000_000, "/slow", "f64", float(i))] if i % 40 == 0 else []),
         )],
         "robot_scene": _robot_scene(),
+        "slow_scene": _slow_scene(),
         "marker_shapes": _marker_shapes(),
         "many_fields": [row for i in range(101) for row in (
             (i * 100_000_000, "/many", "many", {f"q{n:02}": float(n) for n in range(14)}),

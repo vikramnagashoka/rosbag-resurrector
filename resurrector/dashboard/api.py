@@ -8,7 +8,9 @@ import os
 import re
 import shlex
 import shutil
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -3330,7 +3332,8 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
 
     response: dict[str, Any] = {
         "topic": topic, "label": label, "total": df.height,
-        "recorded": any(df[c].dtype == result.dtype and df[c].equals(result) for c in df.columns),
+        "recorded": any(df[c].equals(result) for c in df.columns
+                        if df[c].dtype == result.dtype or df[c].dtype.is_integer() and result.dtype.is_integer()),
     }
     start_ns = int(bf.metadata.start_time_ns or 0)
     # An aggregate (a mean, a count) is one value for the topic, not a line.
@@ -3547,42 +3550,35 @@ def _nearest_message(bf, topic: str, at: int | None):
     return next((msg for msg in found if msg.raw_data is not None), None)
 
 
-def _build_tf_tree(bag_path: str, time_ns: int | None = None):
-    """Read /tf and /tf_static from a bag and return a populated TFTree.
+_TRANSFORM_LOGS: "OrderedDict[tuple, Any]" = OrderedDict()  # of the last few files
+_TRANSFORM_LOGS_LOCK = threading.Lock()
 
-    ``time_ns`` caps the dynamic TF samples loaded (so a long bag
-    doesn't read every frame for a single time-anchored query). Static
-    transforms are always loaded in full since they're typically tiny.
-    """
-    from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.scene import TFTree, Transform
 
-    tree = TFTree()
-    bf = BagFrame(bag_path)
-    available = {ti.name for ti in bf.metadata.topics}
-    parser = bf._parser  # already constructed by BagFrame
-    for topic, is_static in (("/tf_static", True), ("/tf", False)):
-        if topic not in available:
-            continue
-        # MCAP's end_time is exclusive — bump by 1 ns so a query exactly
-        # at the bag's start time still captures the first TF sample.
-        end_time_ns = (
-            None if is_static or time_ns is None
-            else int(time_ns) + 1
-        )
-        for msg in parser.read_messages(
-            topics=[topic], end_time_ns=end_time_ns,
-        ):
-            # From the decoded message: the raw bytes follow the bag's own definition.
-            for t in msg.data.get("transforms", ()):
-                if "translation" not in t:
-                    raise HTTPException(422, f"The transforms on {topic!r} can't be placed: the bag's own definition of "
-                                             "them lacks a field that a ROS 2 transform has")
-                tree.add(Transform(
-                    t["parent_frame"], t["child_frame"], t["timestamp_ns"],
-                    tuple(t["translation"]), tuple(t["rotation"]), is_static,
-                ), msg.timestamp_ns)
-    return tree
+def _transforms_at(bf, time_ns: int) -> dict[str, Any]:
+    """The bag's transforms at a time, for the page."""
+    from resurrector.core.scene import TransformLog
+    from resurrector.ingest.parser import _file_key
+
+    with open(bf._parser.path, "rb") as f:  # noqa: SLF001
+        key = _file_key(f)
+    with _TRANSFORM_LOGS_LOCK:
+        log = _TRANSFORM_LOGS[key] = _TRANSFORM_LOGS.pop(key, None) or TransformLog(bf._parser)  # noqa: SLF001
+        while len(_TRANSFORM_LOGS) > 4:
+            _TRANSFORM_LOGS.popitem(last=False)
+    try:
+        return log.at(time_ns).to_dict(time_ns)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+
+def _transforms_then(bf, msg) -> dict[str, Any]:
+    """What a cloud or marker is placed with: ``t_sec``, when it was recorded, and
+    the ``transforms`` of that time, None when they can't be read (/scene/tf-tree says why)."""
+    try:
+        transforms = _transforms_at(bf, msg.timestamp_ns)
+    except (HTTPException, ResurrectorError):
+        transforms = None
+    return {"t_sec": bag_seconds(msg.timestamp_ns, bf.metadata.start_time_ns), "transforms": transforms}
 
 
 @app.get("/api/bags/{bag_id}/scene/tf-tree")
@@ -3592,21 +3588,18 @@ def get_scene_tf_tree(
     """Resolve the TF tree at a given timestamp.
 
     Returns frames, root frames, and one resolved transform per known
-    edge. The time defaults to the bag's end so the response
-    includes every TF sample (most-recent state, suitable for an
-    initial render). Pass ``t_sec`` (seconds from the bag's start) or
+    edge: the latest recorded by then. ``ignored`` counts, for each child
+    frame, the ones left out for NaN or infinite numbers. The time defaults
+    to the bag's end. Pass ``t_sec`` (seconds from the bag's start) or
     ``time_ns`` for time-anchored scrubbing. Unknown bag → 404; bag with no /tf or /tf_static →
     empty tree (200 OK).
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
 
-    metadata = BagFrame(bag["path"]).metadata
-    time_ns = _scene_time(metadata.start_time_ns, time_ns, t_sec)
-    if time_ns is None:
-        time_ns = metadata.end_time_ns
-    tree = _build_tf_tree(bag["path"], time_ns=time_ns)
-    return tree.to_dict(int(time_ns))
+    bf = BagFrame(bag["path"])
+    time_ns = _scene_time(bf.metadata.start_time_ns, time_ns, t_sec)
+    return _transforms_at(bf, bf.metadata.end_time_ns if time_ns is None else int(time_ns))
 
 
 @app.get("/api/bags/{bag_id}/scene/pointcloud")
@@ -3623,7 +3616,8 @@ def get_scene_pointcloud(
     ``time_ns``, or the first message if unspecified. Decimates to at most ``max_points`` to keep wire size
     bounded — a 200k-point sweep at ~12 bytes/point is already 2.4 MB.
 
-    Returns ``{frame_id, time_ns, n_points, points: [[x,y,z],...]}``.
+    Returns ``{frame_id, time_ns, t_sec, transforms, n_points, points: [[x,y,z],...]}``;
+    ``transforms`` is what ``/scene/tf-tree`` gives for the message's own time.
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
@@ -3650,6 +3644,7 @@ def get_scene_pointcloud(
         return {
             "frame_id": meta.frame_id,
             "time_ns": msg.timestamp_ns,
+            **_transforms_then(bf, msg),
             "n_points": 0,
             "points": [],
             "warning": "No xyz float32 fields found — non-standard layout",
@@ -3657,6 +3652,7 @@ def get_scene_pointcloud(
     return {
         "frame_id": meta.frame_id,
         "time_ns": msg.timestamp_ns,
+        **_transforms_then(bf, msg),
         "n_points": int(pts.shape[0]),
         "points": pts.tolist(),
     }
@@ -3797,7 +3793,9 @@ def get_scene_markers(
     points are more than ``max_points``, whole lines, triangles or cubes are
     left out evenly; ``n_points`` is what each marker had.
 
-    Returns ``{topic, time_ns, n_markers, markers: [...]}``.
+    Returns ``{topic, time_ns, t_sec, transforms, n_messages, n_markers, markers: [...]}``;
+    ``transforms`` is what ``/scene/tf-tree`` gives for the message's own time
+    and ``n_messages`` how many the topic has.
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
@@ -3827,6 +3825,8 @@ def get_scene_markers(
     return {
         "topic": topic,
         "time_ns": msg.timestamp_ns,
+        **_transforms_then(bf, msg),
+        "n_messages": topic_info.message_count,
         "n_markers": len(markers),
         "markers": [marker_for_page(m, every) for m in markers],
     }

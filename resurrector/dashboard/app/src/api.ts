@@ -379,9 +379,17 @@ export interface SceneTfTree {
   roots: string[]
   static_count: number
   dynamic_count: number
+  ignored: Record<string, number>   // child frame → its transforms with NaN or infinite numbers
 }
 
-export interface ScenePointCloud {
+// What a cloud or marker message is placed with: when it was recorded, and the
+// transforms of that time (null: they can't be read).
+export interface SceneRecorded {
+  t_sec: number
+  transforms: SceneTfTree | null
+}
+
+export interface ScenePointCloud extends SceneRecorded {
   frame_id: string
   time_ns: number
   n_points: number
@@ -414,7 +422,7 @@ export interface SceneMarker {
   colors: [number, number, number, number][]   // one a point, or none
 }
 
-export interface SceneMarkers {
+export interface SceneMarkers extends SceneRecorded {
   topic: string
   time_ns: number
   n_markers: number

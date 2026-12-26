@@ -78,9 +78,9 @@ test.describe('Explorer', () => {
 
       await page.goto(`/classic/bag/${id}?topic=/points`)
       await page.getByRole('button', { name: /^scene$/i }).click()
-      await expect(page.getByText('5 markers', { exact: true })).toBeVisible({ timeout: 15_000 })
+      await expect(page.getByText('5 markers in the message of 5.00 s')).toBeVisible({ timeout: 15_000 })
       expect(await page.getByRole('alert').allTextContents()).toEqual([
-        '/markers: No transform to elsewhere at this time: drawn at the origin.',
+        '/markers: No transform from map to elsewhere at this time: drawn at the origin.',
       ])
       await expect(async () => {   // the parts arrive one by one
         const [center, lidar, base, text] = [
@@ -100,6 +100,51 @@ test.describe('Explorer', () => {
         near(lidar.x, center.x, 3)
         near(lidar.y, center.y, 20)
       }).toPass({ timeout: 15_000 })
+    })
+  })
+
+  test('the scene has what was recorded at another time where it was then, and leaves out NaN', async ({ page, request }) => {
+    // Would catch: a page that a NaN in /tf takes away for good, with the
+    // notebook on it; a cloud from 4.5 s ago that moves with the robot; the
+    // tree whose name sorts first drawn in place of the robot's.
+    await withBag(request, bag.root, 'slow_scene', 'slow_scene', async ({ id }) => {
+      const canvas = page.locator('canvas:visible')
+      const x = async (at: Locator) => { const box = (await at.boundingBox({ timeout: 1000 }))!; return box.x + box.width / 2 }
+      const label = (name: string) => x(page.getByText(name, { exact: true }).last())
+      const near = (a: number, b: number) => expect(Math.abs(a - b)).toBeLessThan(3)
+      const why = '36 transforms to arm, odom left out: NaN or infinite numbers. The one before holds on.'
+
+      await page.goto(`/classic/bag/${id}?topic=/points`)
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      const time = page.getByLabel(/^Time/)
+      await expect(time).toBeVisible({ timeout: 15_000 })
+      await time.fill('4.5')
+      await expect(page.getByText('recorded at 0.00 s')).toBeVisible()
+      await expect(page.getByText('2 markers in the message of 0.00 s')).toBeVisible()
+      await expect(page.getByRole('alert')).toHaveText([
+        `Transforms: Nothing connects an_island, rock to map: not drawn. ${why.replace('36', '82')}`])
+      await expect(async () => {
+        near(await label('put'), await label('odom'))
+        near(await label('carried'), await label('base'))
+        near(await x(canvas), await label('odom'))   // it looks at where the cloud was seen from
+        expect(await label('base') - await label('odom')).toBeGreaterThan(50)
+      }).toPass({ timeout: 10_000 })
+      await time.fill('10')
+      await expect(page.getByText('recorded at 10.00 s')).toBeVisible()
+      await expect(async () => { near(await label('put'), await label('base')) }).toPass({ timeout: 10_000 })
+
+      await page.goto(`/n/nb-bag-${id}`)
+      await page.getByRole('button', { name: '3D scene' }).click()
+      await expect(page.locator('.nb-scene-caption')).toContainText(/3 pts · recorded at (0|10)\.00 s · TF 6 frames/, { timeout: 15_000 })
+      await expect(page.locator('.nb-scene-live').getByRole('alert')).toContainText('The one before holds on.')
+      await page.reload()
+      await expect(canvas).toBeVisible({ timeout: 15_000 })
+
+      await page.setViewportSize({ width: 375, height: 800 })
+      await page.goto(`/classic/bag/${id}?topic=/points`)
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      await expect(page.getByPlaceholder(/robot\.urdf/)).toBeVisible({ timeout: 15_000 })
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
     })
   })
 

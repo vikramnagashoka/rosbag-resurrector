@@ -93,10 +93,8 @@ class TestSceneTFTreeEndpoint:
         # All four frames should appear
         assert set(body["frames"]) >= {"world", "base_link", "camera_link"}
         assert "world" in body["roots"]
-        # 1 static + 1 (latest) dynamic edge resolved
-        assert body["static_count"] == 1
-        # All 5 dynamic samples loaded
-        assert body["dynamic_count"] == 5
+        # The frames there are, not the 5 samples of the one that moves.
+        assert (body["static_count"], body["dynamic_count"]) == (1, 1)
 
     async def test_specific_time_resolves_correct_dynamic(
         self, app_client, indexed_scene_bag,
@@ -195,6 +193,71 @@ def test_a_transform_is_found_by_when_it_was_recorded(tmp_path, monkeypatch, sta
     assert [x(t_sec=0), x(t_sec=3), x(t_sec=6.5), x(t_sec=99), x()] == [0, 3, 6.5, 10, 10]
 
 
+@pytest.fixture
+def slow_scene(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from resurrector.dashboard.api import app
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    odd_bags.write_odd_bags(tmp_path)
+    (tmp_path / "slow_scene.fixture").rename(tmp_path / "slow.mcap")
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
+
+    def get(part, **params):
+        r = client.get(f"/api/bags/1/scene/{part}", params=params)
+        assert r.status_code == 200, r.text
+        return r.json()
+    return get
+
+
+def _x(tree):
+    return {e["child_frame"]: e["translation"][0] for e in tree["edges"]}
+
+
+@pytest.mark.parametrize("t_sec, odom, base, ignored", [
+    (0.5, 0, 0.25, {"arm": 6}), (4.5, 0, 2.25, {"arm": 46, "odom": 36}), (99, 0, 5, {"arm": 101, "odom": 91})])
+def test_a_transform_that_is_no_number_leaves_the_one_before(slow_scene, t_sec, odom, base, ignored):
+    """Would catch: null for a frame's place, which took the whole page away."""
+    tree = slow_scene("tf-tree", t_sec=t_sec)
+    assert _x(tree) == {"odom": odom, "base": base, "lidar": 0, "rock": 0}
+    assert tree["ignored"] == ignored
+    assert (tree["static_count"], tree["dynamic_count"]) == (2, 2)
+
+
+@pytest.mark.parametrize("part, topic", [("pointcloud", "/points"), ("markers", "/markers")])
+@pytest.mark.parametrize("t_sec, recorded, base", [(4.5, 0, 0), (5.5, 10, 5)])
+def test_a_cloud_and_markers_come_with_the_transforms_of_their_own_time(slow_scene, part, topic, t_sec, recorded, base):
+    """Would catch: the wall that a robot saw 4.5 s ago drawn 2.25 m behind where it is."""
+    answer = slow_scene(part, topic=topic, t_sec=t_sec)
+    assert answer["t_sec"] == recorded
+    assert _x(answer["transforms"])["base"] == base
+    assert answer["transforms"] == slow_scene("tf-tree", t_sec=recorded)
+
+
+def test_a_cloud_is_shown_without_transforms_that_cant_be_read(tmp_path, monkeypatch):
+    """Would catch: the cloud missing because /tf's own definition lacks a field."""
+    from fastapi.testclient import TestClient
+    from resurrector.dashboard.api import app
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    kind = "tf2_msgs/msg/TFMessage"
+    monkeypatch.setitem(DEFINITIONS, kind, "\n".join(
+        line for line in DEFINITIONS[kind].splitlines() if not line.startswith("float64 w 1")))
+    cloud = {"header": _header("lidar"), "height": 1, "width": 1, "point_step": 12, "row_step": 12, "is_dense": True,
+             "fields": [{"name": n, "offset": 4 * i, "datatype": 7, "count": 1} for i, n in enumerate("xyz")],
+             "data": struct.pack("<3f", 1, 2, 3)}
+    _write_bag(tmp_path / "own.mcap", [
+        ("/tf", kind, {"transforms": [{"header": _header("map"), "child_frame_id": "base"}]}),
+        ("/t", "sensor_msgs/msg/PointCloud2", cloud)])
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
+    answer = client.get("/api/bags/1/scene/pointcloud?topic=/t").json()
+    assert (answer["points"], answer["transforms"]) == ([[1, 2, 3]], None)
+
+
 def _without(definition: str, *names: str) -> str:
     return "\n".join(line for line in definition.split("\n") if line.split()[-1:] not in [[n] for n in names])
 
@@ -286,7 +349,8 @@ def test_only_the_cloud_shown_is_decoded(tmp_path, monkeypatch):
 
     def counted(self, *args, **kwargs):
         for message in read(self, *args, **kwargs):
-            decoded.append(message.timestamp_ns)
+            if message.topic == "/lidar/points":  # and not the transforms it is placed with
+                decoded.append(message.timestamp_ns)
             yield message
 
     monkeypatch.setattr(MCAPParser, "read_messages", counted)

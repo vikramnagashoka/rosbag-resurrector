@@ -6,8 +6,14 @@
 // the walk.
 
 import * as THREE from 'three'
-import { SceneMarker, SceneTfTree } from '../api'
+import { SceneMarker, SceneRecorded, SceneTfTree } from '../api'
 import { count } from '../lib/format'
+
+/** Frame → where it is in the scene. The first is the frame the scene is drawn from. */
+export type Poses = Map<string, THREE.Matrix4>
+
+/** ROS 1 wrote some frame names with a slash in front. */
+const otherName = (frame: string) => (frame.startsWith('/') ? frame.slice(1) : `/${frame}`)
 
 /**
  * A recorded quaternion (x, y, z, w) as a rotation. Three.js scales and skews
@@ -18,23 +24,36 @@ export function rotation(q: number[]): THREE.Quaternion {
   return new THREE.Quaternion(q[0], q[1], q[2], q[3]).normalize()
 }
 
+/** The frame at the top of the tree that has the first of `frames` that is in
+ * one, of what there is to draw; else of the tree with the most frames. */
+export function sceneRoot(tree: SceneTfTree, frames: string[] = []): string | undefined {
+  const parent = new Map(tree.edges.map(e => [e.child_frame, e.parent_frame]))
+  const top = (frame: string) => {
+    for (const seen = new Set<string>(); parent.has(frame) && !seen.has(frame); frame = parent.get(frame)!) seen.add(frame)
+    return frame
+  }
+  const known = new Map((tree.frames ?? []).map(f => [f, top(f)]))
+  for (const f of frames) {
+    const root = known.get(f) ?? known.get(otherName(f))
+    if (root !== undefined) return root
+  }
+  const sizes = new Map<string, number>()
+  for (const root of known.values()) sizes.set(root, (sizes.get(root) ?? 0) + 1)
+  return [...sizes].reduce<[string, number] | undefined>((a, b) => (a && a[1] >= b[1] ? a : b), undefined)?.[0]
+}
+
 /**
  * Compute the 4x4 world-pose of every frame in the tree by walking
  * child→parent edges, starting from the root frame as the identity.
  *
- * Returns a Map<frame_name, THREE.Matrix4>. Disconnected sub-trees
- * (frames whose parent isn't reachable from a root) are silently
- * dropped — they have no meaningful world pose.
+ * Returns a Map<frame_name, THREE.Matrix4>. Frames that nothing connects
+ * to the root aren't in it: they have no meaningful world pose.
  *
  * Cycle-safe: bounds the walk to ``frames.length + 4`` iterations.
  */
-export function resolveFramePoses(tree: SceneTfTree): Map<string, THREE.Matrix4> {
-  const out = new Map<string, THREE.Matrix4>()
-  if (!tree.frames || tree.frames.length === 0) return out
-
-  // Pick a root: prefer the first declared root; fall back to the first
-  // frame name (e.g. when roots[] is empty due to disconnected sub-trees).
-  const root = tree.roots?.[0] || tree.frames[0]
+export function resolveFramePoses(tree: SceneTfTree, root = sceneRoot(tree)): Poses {
+  const out: Poses = new Map()
+  if (!tree.frames?.length || root === undefined) return out
   out.set(root, new THREE.Matrix4().identity())
 
   const safetyMax = tree.frames.length + 4
@@ -62,25 +81,51 @@ export function resolveFramePoses(tree: SceneTfTree): Map<string, THREE.Matrix4>
   return out
 }
 
-/** Where a frame was. ROS 1 wrote some names with a slash in front. */
-export function framePose(poses: Map<string, THREE.Matrix4>, frame: string): THREE.Matrix4 | undefined {
-  return poses.get(frame) ?? poses.get(frame.startsWith('/') ? frame.slice(1) : `/${frame}`)
+/** Where a frame was. */
+export function framePose(poses: Poses, frame: string): THREE.Matrix4 | undefined {
+  return poses.get(frame) ?? poses.get(otherName(frame))
 }
 
 const list = (names: string[]) => [...new Set(names)].map(n => n || '(no name)').join(', ')
 
 /** Said of what is drawn at the origin because no transform leads to its
  * frame. A single frame in a bag without transforms has nothing to be off from. */
-export function unplaced(poses: Map<string, THREE.Matrix4>, frames: string[]): string | null {
+export function unplaced(poses: Poses, frames: string[]): string | null {
   const missing = frames.filter(f => !framePose(poses, f))
   if (!missing.length || (!poses.size && new Set(frames).size < 2)) return null
-  return `No transform to ${list(missing)} at this time: drawn at the origin.`
+  const from = poses.size ? ` from ${[...poses.keys()][0]}` : ''
+  return `No transform${from} to ${list(missing)} at this time: drawn at the origin.`
 }
 
-/** Said of the frames that nothing connects to the one the scene starts from. */
-export function apart(tree: SceneTfTree, poses: Map<string, THREE.Matrix4>): string | null {
-  const missing = tree.frames.filter(f => !poses.has(f))
-  return missing.length ? `Nothing connects ${list(missing)} to ${[...poses.keys()][0]}: not drawn.` : null
+/**
+ * Where the frames were when a cloud or marker was recorded, which is nearest
+ * to the time the scene shows and can be seconds from it: a robot that drove
+ * on since doesn't take the wall it saw along. `poses` are the scene's own; a
+ * frame without a transform by then is where they have it, and `late` says so.
+ */
+export function posesThen(poses: Poses, recorded: SceneRecorded | null, frames: string[]): { poses: Poses; late: string | null } {
+  const tree = recorded?.transforms
+  if (!tree) return { poses, late: null }
+  const [root = sceneRoot(tree, frames)] = poses.keys()
+  const then = resolveFramePoses(tree, root)
+  const late = frames.filter(f => framePose(poses, f) && !framePose(then, f))
+  return {
+    poses: new Map([...poses, ...then]),
+    late: late.length ? `No transform to ${list(late)} by ${seconds(recorded.t_sec)}, when this was recorded: drawn with a later one.` : null,
+  }
+}
+
+export const seconds = (t: number) => `${t.toFixed(2)} s`
+
+/** Said of the frames that nothing connects to the one the scene starts from,
+ * and of the transforms that place nothing. */
+export function treeNote(tree: SceneTfTree, poses: Poses): string | null {
+  const missing = tree.frames.filter(f => !poses.has(f)), bad = Object.entries(tree.ignored)
+  return [
+    missing.length && `Nothing connects ${list(missing)} to ${[...poses.keys()][0]}: not drawn.`,
+    bad.length && `${count(bad.reduce((sum, [, n]) => sum + n, 0), 'transform')} to ${list(bad.map(([frame]) => frame))} left out: `
+      + 'NaN or infinite numbers. The one before holds on.',
+  ].filter(Boolean).join(' ') || null
 }
 
 /** Marker.type */
@@ -197,7 +242,7 @@ export function markerNote(markers: SceneMarker[]): string | null {
 
 /** Put a URDF's links where /tf had them. A joint between links that aren't
  * both there stays as its file has it. */
-export function poseRobot(robot: THREE.Object3D, poses: Map<string, THREE.Matrix4>) {
+export function poseRobot(robot: THREE.Object3D, poses: Poses) {
   const scale = new THREE.Vector3()
   ;(framePose(poses, robot.name) ?? new THREE.Matrix4()).decompose(robot.position, robot.quaternion, scale)
   robot.traverse(joint => {
@@ -216,7 +261,7 @@ export function poseRobot(robot: THREE.Object3D, poses: Map<string, THREE.Matrix
  * Returns ``null`` if the input is empty.
  */
 export function posesCentroid(
-  poses: Map<string, THREE.Matrix4>,
+  poses: Poses,
 ): THREE.Vector3 | null {
   if (poses.size === 0) return null
   const sum = new THREE.Vector3(0, 0, 0)

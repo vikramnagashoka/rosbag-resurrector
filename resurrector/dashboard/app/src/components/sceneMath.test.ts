@@ -10,7 +10,8 @@ import { describe, it, expect } from 'vitest'
 import * as THREE from 'three'
 import URDFLoader from 'urdf-loader'
 import {
-  apart, drawPoints, framePose, markerNote, markersCenter, poseRobot, posesCentroid, resolveFramePoses, rotation, unplaced,
+  drawPoints, framePose, markerNote, markersCenter, poseRobot, Poses, posesCentroid, posesThen, resolveFramePoses, rotation, sceneRoot,
+  treeNote, unplaced,
 } from './sceneMath'
 import { SceneMarker, SceneTfTree, SceneTfEdge } from '../api'
 
@@ -39,6 +40,7 @@ function tree(roots: string[], frames: string[], edges: SceneTfEdge[]): SceneTfT
     roots,
     static_count: edges.filter(e => e.is_static).length,
     dynamic_count: edges.filter(e => !e.is_static).length,
+    ignored: {},
   }
 }
 
@@ -233,7 +235,7 @@ describe('posesCentroid', () => {
 const treeOf = (...edges: SceneTfEdge[]): SceneTfTree => {
   const frames = [...new Set(edges.flatMap(e => [e.parent_frame, e.child_frame]))]
   const children = new Set(edges.map(e => e.child_frame))
-  return { time_ns: 0, edges, frames, roots: frames.filter(f => !children.has(f)), static_count: 0, dynamic_count: edges.length }
+  return { time_ns: 0, edges, frames, roots: frames.filter(f => !children.has(f)), static_count: 0, dynamic_count: edges.length, ignored: {} }
 }
 
 describe('what has a frame of its own', () => {
@@ -248,7 +250,8 @@ describe('what has a frame of its own', () => {
   })
 
   it('is said to be at the origin without a transform', () => {
-    expect(unplaced(poses, ['lidar', 'gps', 'gps', ''])).toBe('No transform to gps, (no name) at this time: drawn at the origin.')
+    expect(unplaced(poses, ['lidar', 'gps', 'gps', ''])).toBe(
+      'No transform from map to gps, (no name) at this time: drawn at the origin.')
     expect(unplaced(poses, ['lidar', '/base'])).toBeNull()
     expect(unplaced(new Map(), ['lidar', 'lidar'])).toBeNull()
     expect(unplaced(new Map(), ['lidar', 'gps'])).toContain('lidar, gps')
@@ -256,8 +259,48 @@ describe('what has a frame of its own', () => {
 
   it('has its frames named when nothing connects them', () => {
     const tree = treeOf(edge('map', 'base'), edge('world', 'arm'))
-    expect(apart(tree, resolveFramePoses(tree))).toBe('Nothing connects world, arm to map: not drawn.')
-    expect(apart(treeOf(edge('map', 'base')), poses)).toBeNull()
+    expect(treeNote(tree, resolveFramePoses(tree))).toBe('Nothing connects world, arm to map: not drawn.')
+    expect(treeNote(treeOf(edge('map', 'base')), poses)).toBeNull()
+    expect(treeNote({ ...treeOf(edge('map', 'base')), ignored: { odom: 1200, arm: 1 } }, poses)).toBe(
+      '1,201 transforms to odom, arm left out: NaN or infinite numbers. The one before holds on.')
+  })
+
+  it('is in the tree that the scene starts from', () => {
+    // Would catch: the island drawn because its name sorts first, and the cloud
+    // at its origin with "No transform to base" though /tf has map to base.
+    const two = treeOf(edge('an_island', 'rock'), edge('map', 'odom'), edge('odom', 'base', [3, 0, 0]))
+    expect(sceneRoot(two)).toBe('map')                     // the larger one
+    expect(sceneRoot(two, ['rock', 'base'])).toBe('an_island')
+    expect(sceneRoot(two, ['/base'])).toBe('map')
+    expect(sceneRoot(two, ['nowhere', 'rock'])).toBe('an_island')
+    expect(sceneRoot(treeOf(edge('b', 'c'), edge('a', 'd')))).toBe('b')
+    expect(sceneRoot(treeOf(edge('a', 'b'), edge('b', 'a')), ['b'])).toBe('b')   // a circle has no top
+    expect(sceneRoot(treeOf())).toBeUndefined()
+    expect([...resolveFramePoses(two).keys()]).toEqual(['map', 'odom', 'base'])
+  })
+
+  describe('and was recorded at another time than the one shown', () => {
+    const x = (poses: Poses, frame: string) => framePose(poses, frame)?.elements[12]
+    const now = resolveFramePoses(treeOf(edge('map', 'base', [2.25, 0, 0]), edge('base', 'lidar')))
+
+    it('is where its frame was then', () => {
+      // Would catch: a wall 2.25 m behind where the robot saw it 4.5 s ago.
+      const then = posesThen(now, { t_sec: 0, transforms: treeOf(edge('map', 'base', [0, 0, 0]), edge('base', 'lidar')) }, ['/lidar'])
+      expect([x(then.poses, '/lidar'), x(now, 'lidar'), then.late]).toEqual([0, 2.25, null])
+    })
+
+    it('is where its frame was first seen, and said to be, when that was later', () => {
+      const then = posesThen(now, { t_sec: 0.5, transforms: treeOf(edge('map', 'other')) }, ['lidar', 'gps'])
+      expect(x(then.poses, 'lidar')).toBe(2.25)
+      expect(then.late).toBe('No transform to lidar by 0.50 s, when this was recorded: drawn with a later one.')
+      expect(posesThen(now, { t_sec: 0, transforms: null }, ['lidar'])).toEqual({ poses: now, late: null })
+      expect(posesThen(now, null, [])).toEqual({ poses: now, late: null })
+    })
+
+    it('has a place though the scene has no transforms yet', () => {
+      const then = posesThen(new Map(), { t_sec: 1, transforms: treeOf(edge('an_island', 'rock'), edge('map', 'lidar', [5, 0, 0])) }, ['lidar'])
+      expect([x(then.poses, 'lidar'), then.late]).toEqual([5, null])
+    })
   })
 })
 

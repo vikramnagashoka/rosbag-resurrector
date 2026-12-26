@@ -2,6 +2,7 @@ import React from 'react'
 import { Bag } from '../api'
 import { Cell, cellCommand } from './types'
 import NotebookCell from './NotebookCell'
+import ErrorBoundary from '../components/ErrorBoundary'
 import { CELL_GUIDES } from './guides'
 import HealthCell from './cells/HealthCell'
 import PlotCell from './cells/PlotCell'
@@ -211,7 +212,8 @@ export default function CellFeed(props: Props) {
             headerExtras={headerExtras}
             guide={CELL_GUIDES[cell.type]}
           >
-            {body}
+            {/* A cell is kept in the browser: one that fails outside of this would take the page away for good. */}
+            <ErrorBoundary resetKey={`${bagId} ${JSON.stringify(cell)}`}>{body}</ErrorBoundary>
           </NotebookCell>
         )
       })}

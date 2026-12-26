@@ -17,8 +17,10 @@ them up, but the core math is unit-testable without a bag file.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import struct
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -79,6 +81,15 @@ class TFTree:
         # child_frame → static Transform (only one allowed per child)
         self._static: dict[str, Transform] = {}
         self._max_history = max_history
+        # child_frame → how many of its transforms were left out, being NaN or infinite
+        self.ignored: dict[str, int] = {}
+
+    def copy(self) -> TFTree:
+        """A tree with the same transforms, to add others to."""
+        new = TFTree(self._max_history)
+        new._static, new.ignored = dict(self._static), dict(self.ignored)
+        new._dynamic = {child: list(history) for child, history in self._dynamic.items()}
+        return new
 
     def add(self, tf: Transform, at_ns: int | None = None) -> None:
         """Insert a transform. Static and dynamic stored separately.
@@ -86,8 +97,12 @@ class TFTree:
         Lookups find it by ``at_ns``, or by its own stamp. A bag's messages
         are found by when they were recorded, which a stamp of another
         computer or of a simulation doesn't say. For dynamic edges we keep at most ``max_history`` samples per
-        child frame to bound memory on long bags.
+        child frame to bound memory on long bags. One with NaN or infinite
+        numbers is only counted in ``ignored``, as tf2 ignores it: the one before it holds on.
         """
+        if not np.isfinite((*tf.translation, *tf.rotation)).all():
+            self.ignored[tf.child_frame] = self.ignored.get(tf.child_frame, 0) + 1
+            return
         if tf.is_static:
             self._static[tf.child_frame] = tf
             return
@@ -98,7 +113,6 @@ class TFTree:
         if not history or at_ns >= history[-1][0]:
             history.append((at_ns, tf))
         else:
-            import bisect
             idx = bisect.bisect_left([h[0] for h in history], at_ns)
             history.insert(idx, (at_ns, tf))
         # Evict oldest if over capacity
@@ -235,7 +249,61 @@ class TFTree:
             "roots": self.root_frames(),
             "static_count": len(self._static),
             "dynamic_count": sum(len(h) for h in self._dynamic.values()),
+            "ignored": dict(self.ignored),
         }
+
+
+class TransformLog:
+    """A recording's transforms as they were at any time: the latest of each
+    child frame by then, and every static one.
+
+    A time needs all of ``/tf`` before it, a second per 50,000 messages. So
+    what holds is kept at up to :data:`MARKS` places on the way, and a time
+    is answered from the last one before it. Memory goes with the number of
+    frames, not of messages.
+    """
+
+    MARKS = 256
+
+    def __init__(self, parser) -> None:
+        self._parser = parser
+        self._lock = threading.Lock()  # a page asks for its cloud, markers and frames at once
+        counts = {t.name: t.message_count for t in parser.get_metadata().topics}
+        self._topics = counts.keys() & {"/tf", "/tf_static"}
+        self._every = max(500, -(-counts.get("/tf", 0) // self.MARKS))
+        self._marks: list[tuple[int, TFTree]] = []  # (time, the transforms of all messages before it)
+
+    def at(self, time_ns: int) -> TFTree:
+        """Raises ValueError when the bag's own definition of a transform lacks what placing one takes."""
+        with self._lock:
+            if not self._marks:
+                tree = TFTree(max_history=1)
+                for msg in self._messages("/tf_static"):
+                    self._add(tree, "/tf_static", msg)
+                self._marks.append((0, tree))
+            i = max(bisect.bisect_right(self._marks, time_ns, key=lambda mark: mark[0]) - 1, 0)
+            since, tree = self._marks[i]
+            tree, new, before, count = tree.copy(), i == len(self._marks) - 1, since, 0
+            for msg in self._messages("/tf", since, int(time_ns) + 1):
+                if new and count >= self._every and msg.timestamp_ns > before:
+                    self._marks.append((msg.timestamp_ns, tree.copy()))
+                    count = 0
+                self._add(tree, "/tf", msg)
+                before, count = msg.timestamp_ns, count + 1
+            return tree
+
+    def _messages(self, topic: str, start_ns: int | None = None, end_ns: int | None = None):
+        return self._parser.read_messages([topic], start_ns, end_ns) if topic in self._topics else ()
+
+    @staticmethod
+    def _add(tree: TFTree, topic: str, msg) -> None:
+        # From the decoded message: the raw bytes follow the bag's own definition.
+        for t in msg.data.get("transforms", ()):
+            if "translation" not in t:
+                raise ValueError(f"The transforms on {topic!r} can't be placed: the bag's own definition of "
+                                 "them lacks a field that a ROS 2 transform has")
+            tree.add(Transform(t["parent_frame"], t["child_frame"], t["timestamp_ns"], tuple(t["translation"]),
+                               tuple(t["rotation"]), topic == "/tf_static"), msg.timestamp_ns)
 
 
 def _tf_to_matrix(

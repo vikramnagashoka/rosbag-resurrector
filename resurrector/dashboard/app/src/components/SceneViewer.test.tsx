@@ -20,8 +20,8 @@ import SceneViewer from './SceneViewer'
 const topics = (over: object = {}) => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/lidar', '/depth'], images: ['/cam'], markers: [], ...over })
 beforeEach(() => {
   vi.spyOn(api, 'listSceneTopics').mockResolvedValue(topics())
-  vi.spyOn(api, 'getSceneTfTree').mockResolvedValue({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0 })
-  vi.spyOn(api, 'getScenePointCloud').mockResolvedValue({ frame_id: '', time_ns: 0, n_points: 0, points: [] })
+  vi.spyOn(api, 'getSceneTfTree').mockResolvedValue({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {} })
+  vi.spyOn(api, 'getScenePointCloud').mockResolvedValue({ frame_id: '', time_ns: 0, n_points: 0, points: [], t_sec: 0, transforms: null })
   vi.spyOn(api, 'getCameraFrameAt').mockResolvedValue({ frame_index: 0, dt_ns: 0 } as never)
   vi.spyOn(api, 'getUrdfFromBag').mockResolvedValue({ urdf: '<robot/>', topic: '/robot_description' } as never)
   vi.spyOn(api, 'getUrdfByPath').mockResolvedValue({ urdf: '<robot/>', path: '/r.urdf' } as never)

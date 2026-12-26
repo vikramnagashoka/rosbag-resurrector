@@ -24,7 +24,8 @@ import { useFrameError } from '../lib/useFrameError'
 import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
 import {
-  apart, ARROW, framePose, markerNote, markersCenter, MESH, ofPoints, poseRobot, resolveFramePoses, rotation, TEXT, unplaced, whyNotDrawn,
+  ARROW, framePose, markerNote, markersCenter, MESH, ofPoints, Poses, poseRobot, posesThen, resolveFramePoses, rotation, sceneRoot, seconds,
+  TEXT, treeNote, unplaced, whyNotDrawn,
 } from './sceneMath'
 import { InFrame, Label, PointCloud, PointShapes, Stage, WEBGL_AVAILABLE } from './sceneParts'
 
@@ -62,7 +63,7 @@ function MarkerShape({ marker }: { marker: SceneMarker }) {
 // transform to the robot, or that the text isn't a URDF.
 function UrdfModel({ urdfXml, poses, onNote }: {
   urdfXml: string
-  poses: Map<string, THREE.Matrix4>
+  poses: Poses
   onNote: (note: string | null) => void
 }) {
   const [robot, meshes, problem] = useMemo(() => {
@@ -148,14 +149,23 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
   const drawn = useMemo(() => markers.filter(m => !whyNotDrawn(m)), [markers])
   const notDrawn = useMemo(() => markerNote(markers), [markers])
   const picture = useFrameError(frame.data?.url ?? '')
-  const poses = useMemo(() => (tree ? resolveFramePoses(tree) : new Map<string, THREE.Matrix4>()), [tree])
-  const focus = useMemo(() => (pointCloud?.points.length ? framePose(poses, pointCloud.frame_id)
-    : poses.size ? undefined : markersCenter(drawn)), [poses, pointCloud, drawn])
+  const poses = useMemo<Poses>(() => (tree
+    ? resolveFramePoses(tree, sceneRoot(tree, [pointCloud?.frame_id ?? [], drawn.map(m => m.frame_id)].flat())) : new Map()),
+  [tree, pointCloud, drawn])
+  const seen = useMemo(() => posesThen(poses, pointCloud, pointCloud ? [pointCloud.frame_id] : []), [poses, pointCloud])
+  // A marker that is locked to its frame moves along with it; the others stay where they were put.
+  const put = useMemo(
+    () => posesThen(poses, marked.data, drawn.filter(m => !m.frame_locked).map(m => m.frame_id)), [poses, marked.data, drawn])
+  const poseOf = (m: SceneMarker) => framePose(m.frame_locked ? poses : put.poses, m.frame_id)
+  const focus = useMemo(() => (pointCloud?.points.length ? framePose(seen.poses, pointCloud.frame_id)
+    : poses.size ? undefined : markersCenter(drawn)), [poses, seen, pointCloud, drawn])
   const problems = [
-    ['Transforms', tf.problem ?? (tree && apart(tree, poses))],
-    [selectedPointCloudTopic, cloud.problem ?? pointCloud?.warning ?? (tree && pointCloud && unplaced(poses, [pointCloud.frame_id]))],
+    ['Transforms', tf.problem ?? (tree && treeNote(tree, poses))],
+    [selectedPointCloudTopic, cloud.problem ?? pointCloud?.warning
+      ?? (tree && pointCloud && (unplaced(seen.poses, [pointCloud.frame_id]) ?? seen.late))],
     [selectedMarkerTopic, marked.problem ?? notDrawn],
-    [selectedMarkerTopic, tree && unplaced(poses, drawn.map(m => m.frame_id))],
+    [selectedMarkerTopic, tree && unplaced(put.poses, drawn.map(m => m.frame_id))],
+    [selectedMarkerTopic, tree && put.late],
     [selectedCameraTopic, frame.problem ?? picture.error],
   ].filter(([, why]) => why)
 
@@ -301,6 +311,7 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
                 }}
               >Hide</button>
             )}
+            {pointCloud && <span style={{ color: '#8b949e', fontSize: 11 }}>recorded at {seconds(pointCloud.t_sec)}</span>}
           </label>
         )}
         {topics.images.length > 0 && (
@@ -359,8 +370,10 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
                 }}
               >Hide</button>
             )}
-            {markers.length > 0 && (
-              <span style={{ color: '#8b949e', fontSize: 11 }}>{count(markers.length, 'marker')}</span>
+            {marked.data && (
+              <span style={{ color: '#8b949e', fontSize: 11 }}>
+                {count(markers.length, 'marker')} in the message of {seconds(marked.data.t_sec)}
+              </span>
             )}
           </label>
         )}
@@ -389,8 +402,8 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
 
       <div
         style={{
-          display: 'flex', alignItems: 'center', gap: 8,
-          fontSize: 12, color: '#e1e4e8',
+          display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+          fontSize: 12, color: '#e1e4e8', overflowWrap: 'anywhere',
         }}
       >
         <span style={{ color: '#8b949e' }}>URDF:</span>
@@ -469,11 +482,11 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
           background="#0d1117"
         >
           {pointCloud && pointCloud.points.length > 0 && (
-            <InFrame pose={framePose(poses, pointCloud.frame_id)}><PointCloud points={pointCloud.points} /></InFrame>
+            <InFrame pose={framePose(seen.poses, pointCloud.frame_id)}><PointCloud points={pointCloud.points} /></InFrame>
           )}
           {urdfXml && <UrdfModel urdfXml={urdfXml} poses={poses} onNote={setUrdfNote} />}
           {drawn.map((m, i) => (
-            <InFrame key={`${m.ns}-${m.id}-${i}`} pose={framePose(poses, m.frame_id)}><MarkerShape marker={m} /></InFrame>
+            <InFrame key={`${m.ns}-${m.id}-${i}`} pose={poseOf(m)}><MarkerShape marker={m} /></InFrame>
           ))}
         </Stage>
       </div>

@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { count, noMessages } from '../../lib/format'
+import { seconds } from '../../components/sceneMath'
 import SceneCanvas from './SceneCanvas'
 
 // `scene` cell body — a live 3D render (point cloud + TF triads) sized to
@@ -16,7 +17,7 @@ export default function SceneCell({
   atSec: number
   onRuntime?: (ms: number) => void
 }) {
-  const [stats, setStats] = useState<{ nPoints: number; nFrames: number } | null>(null)
+  const [stats, setStats] = useState<{ nPoints: number; nFrames: number; cloudSec?: number } | null>(null)
 
   if (bagId == null) return <div className="nb-cell-loading">No bag bound.</div>
   if (!topic) return <div className="nb-cell-loading">No point cloud topics on this bag.</div>
@@ -25,6 +26,7 @@ export default function SceneCell({
   const caption = [
     topic,
     stats ? count(stats.nPoints, 'pt') : null,
+    stats?.cloudSec != null ? `recorded at ${seconds(stats.cloudSec)}` : null,
     stats && stats.nFrames ? `TF ${count(stats.nFrames, 'frame')}` : null,
   ].filter(Boolean).join(' · ')
 
