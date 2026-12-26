@@ -23,6 +23,35 @@ summary{padding:14px 0;font-weight:600}details+details{border-top:1px solid var(
 #top{position:fixed;bottom:15px;right:18px;background:#12353d;color:white;text-decoration:none;border-radius:6px;padding:7px 12px;font-size:13px}
 @media(max-width:740px){.nums{grid-template-columns:1fr 1fr}.cols,article{grid-template-columns:minmax(0,1fr)}article{gap:4px;padding:15px}article aside{display:flex;align-items:center;gap:10px}nav b{width:100%}nav{gap:10px}aside small{margin:0}#top{bottom:6px}summary .id{margin:0 6px}select{max-width:100%}}
 @media print{body{background:white;font-size:10pt}.bar,#top,nav{display:none}header{color:#12353d;background:white;padding:0}header p,.nums span,.kicker{color:#12353d}.meters{display:none}details{break-inside:avoid}}
+
+.impact{background:#fff;border:1px solid var(--border);border-radius:12px;margin-top:18px;overflow:hidden}
+.impact table{width:100%;table-layout:fixed;border-collapse:collapse;text-align:left;font-size:14px;line-height:1.5}
+.impact thead{background:#12353d;color:white}
+.impact th,.impact td{padding:15px 14px;vertical-align:top;overflow-wrap:anywhere}
+.impact thead th:first-child{width:34%}
+.impact thead th:nth-child(2){width:30%}
+.impact tbody tr{border-bottom:1px solid var(--border);break-inside:avoid}
+.impact tbody tr:nth-child(even){background:#f5f9f8}
+.impact tbody th{font-weight:400}
+.impact tbody strong{display:block;margin-bottom:7px;font-size:15px;line-height:1.45}
+.impact .priority{display:inline-block;border-radius:4px;font:650 12px/1.5 ui-monospace,monospace;letter-spacing:.01em;padding:2px 6px;margin-right:6px;white-space:nowrap}
+.impact .p1{color:#8b3120;background:#ffe8df}
+.impact .p2{color:#724705;background:#fff0c6}
+.impact code{display:inline;font-size:.93em;color:inherit}
+.impact summary{font-size:13px;color:var(--teal);padding:8px 0 0}
+.impact details{padding:0}
+.impact details p,.impact details small{font-size:13px}
+.impact details code{display:block;overflow-wrap:anywhere}
+.impact .mobile-label{display:none}
+.impact .controls{padding:4px 14px 12px}
+@media(max-width:820px){
+ .impact table,.impact tbody,.impact tr,.impact td,.impact th{display:block;width:100%}
+ .impact thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ .impact tbody th{padding:18px 16px 0}
+ .impact td{padding:10px 16px 0}
+ .impact td:last-child{padding-bottom:16px}
+ .impact .mobile-label{display:block;font-size:12px;font-weight:700;color:var(--teal);letter-spacing:.04em;text-transform:uppercase}
+}
 </style>
 </head>
 <body>
@@ -35,25 +64,106 @@ summary{padding:14px 0;font-weight:600}details+details{border-top:1px solid var(
 <div class="nums"><div><strong>276</strong><span>Tested on #54</span></div><div><strong>20</strong><span>Source review</span></div><div><strong>30</strong><span>Partial evidence</span></div><div><strong>8</strong><span>Extended in follow-up</span></div></div>
 </header>
 <section id="fixes">
-<h2>15 fixes on the follow-up branch</h2>
-<p>Independent ROS 2 MCAP scenarios produced <b>17 failures and 8 passes</b> on #54. All <b>25 passed</b> after the fixes. Two findings each cover two failing cases. The original audit lists some issues under several interfaces and omits others found by the new probes.</p>
-<div class="panel">
-<details class="issue"><summary><span class="id">01 · P1</span> A cached health score can accept a damaged replacement</summary><p>Health, score and summary caches now check change time as well as size and modification time. A second process flags the damaged recording. When identity is unreliable the tool rereads the bag.</p><code>test_qc_same_stat_replacement</code><small>Original locations · agent/tools.py:1284-1289, agent/cache.py:62-71, agent/tools.py:3029-3035</small></details>
-<details class="issue"><summary><span class="id">02 · P1</span> The same observation enters train, validation and test</summary><p>Intermediate time windows exclude their upper bound, even when it rounds to the final nanosecond. Every source ID occurs exactly once across the three partitions.</p><code>test_chronological_partition[burst]<br>test_chronological_partition[one_ns]</code><small>Original locations · core/splits.py:359-370, core/bag_frame.py:942-958</small></details>
-<details class="issue"><summary><span class="id">03 · P1</span> Dashboard sync can show a previous drive after rescan</summary><p>The synced table uses the recording version. A scan of the replacement returns the new samples. Statistics, plots and density also bypass the server cache if change time is unavailable.</p><code>test_sync_refresh</code><small>Original locations · dashboard/synced_table.py:103-106, dashboard/api.py:1237-1240, dashboard/cache.py:60-68</small></details>
-<details class="issue"><summary><span class="id">04 · P1</span> A zero baseline can turn NaN into a passing benchmark</summary><p>A nonfinite measurement fails comparison, even against zero. The command exits 1 and emits valid JSON with null for the invalid value and delta.</p><code>test_benchmark[0-True-1]</code><small>Original locations · core/benchmark.py:266-286, cli/jsonout.py:101-107</small></details>
-<details class="issue"><summary><span class="id">05 · P1</span> A peak after a missing chunk never reaches the gate</summary><p>Aggregation resumes after missing array chunks. The benchmark now sees the last peak of 99 and exits 1. Widened integer sums also avoid overflow on epoch timestamps.</p><code>test_benchmark_after_gap</code><small>Original locations · core/benchmark.py:161-166</small></details>
-<details class="issue"><summary><span class="id">06 · P1</span> A report can replace its own Parquet output</summary><p>The CLI reserves the summary destination before moving data. It refuses a table, manifest, existing adjacent table or hard-linked alias even with overwrite enabled.</p><code>test_json_does_not_replace_parquet</code><small>Original locations · cli/main.py:1337-1347, cli/jsonout.py:113-118</small></details>
-<details class="issue"><summary><span class="id">07 · P1</span> An edited CSV can be overwritten without consent</summary><p>The exporter verifies the content digest under the folder lock before replacing a tracked output. An edited CSV with restored size and modification time survives.</p><code>test_edited_output</code><small>Original locations · core/export_listing.py:136-145, core/output_folder.py:417-429</small></details>
-<details class="issue"><summary><span class="id">08 · P1</span> A publish plan includes private local paths</summary><p>The upload plan replaces the absolute recording name and output directory in a CLI summary. The local file retains them. Tests include .log and dataset_config.json destinations.</p><code>test_dry_run_keeps_local_paths_private</code><small>Original locations · core/publish.py:786-808, cli/main.py:1395, CHANGELOG.md:222-225</small></details>
-<details class="issue"><summary><span class="id">09 · P1</span> Publishing combines different ROS topics</summary><p>Table configurations use recorded topic identities across recordings. A local Hugging Face reader opened 40 and 20 rows in separate configurations.</p><code>test_publish_topic_identity</code><small>Original locations · core/publish.py:376-404, core/publish.py:492-501</small></details>
-<details class="issue"><summary><span class="id">10 · P2</span> Normalization combines two validation splits</summary><p>Configuration and split labels receive unique names when normalization collides. The four-way load preserved 8, 4, 4 and 4 rows.</p><code>test_publish_split_names</code><small>Original locations · core/publish.py:392-403, core/splits.py:56-72</small></details>
-<details class="issue"><summary><span class="id">11 · P1</span> A payload field can replace the agent’s time axis</summary><p>Time relative to the bag remains in t_sec. A colliding payload is available under a distinct label.</p><code>test_series_clock</code><small>Original locations · agent/tools.py:2133-2140, agent/tools.py:2060-2066</small></details>
-<details class="issue"><summary><span class="id">12 · P2</span> Two sensor clocks collapse into one field</summary><p>Flat decoding and the alternate reader distinguish the log clock, top-level timestamp and nested message clock regardless of field order.</p><code>test_two_clocks</code><small>Original locations · ingest/ros2msg.py:538-540, ingest/parser.py:1246-1247</small></details>
-<details class="issue"><summary><span class="id">13 · P1</span> A field appears in statistics but cannot be queried</summary><p>The tools discover late columns, account for absent values and keep their types through empty chunks. Statistics, series and event search agree.</p><code>test_late_samples</code><small>Original locations · agent/tools.py:1890-1919, agent/tools.py:2108-2113, agent/tools.py:2461-2465</small></details>
-<details class="issue"><summary><span class="id">14 · P2</span> An exact tolerance misses by one nanosecond</summary><p>Decimal millisecond conversion retains the boundary sample in both engines and excludes a reading one nanosecond later. Event duration thresholds also include exact matches.</p><code>test_tolerance_boundary[streaming]<br>test_tolerance_boundary[eager]</code><small>Original locations · core/sync.py:457-470</small></details>
-<details class="issue"><summary><span class="id">15 · P2</span> Notebook sync has no anchor selection</summary><p>The notebook saves a selected anchor, forwards it to the API and distinguishes it in cached results. The walkthrough switches from 2,001 rows to the later topic’s 1,201 rows.</p><code>test_notebook_anchor</code><small>Original locations · CHANGELOG.md:171-172, dashboard/api.py:1177-1185, dashboard/app/src/notebook/cells/SyncCell.tsx:81-118</small></details>
-<details><summary>Eight controls passed on both revisions</summary><code>gate_51 · benchmark[None-False-2] · benchmark[1-True-1] · chronological_partition[normal] · own_source_refused · topic_names_in_one_bag · time_slice_and_hold · clean_edit_refused</code></details>
+<h2>Why the 15 fixes in PR #55 matter</h2>
+<p>The review rated <b>11 findings P1</b> for risks to data integrity, privacy or automated decisions, and <b>4 findings P2</b> for timing, grouping or workflow errors that can distort analysis.</p>
+<p>Generated ROS 2 recordings exposed <b>17 failing checks on #54</b>. Two findings each failed in two cases. <b>All 25 checks passed on #55</b>, including eight controls. The impacts below describe potential consequences. No live upload or robot incident occurred during the evaluation.</p>
+<p>These 15 scenarios are separate from the <a href="#claims">334 original audit findings</a>. Some scenarios cover more than one original ID.</p>
+<div class="impact">
+<table aria-label="Impact of the 15 robotics fixes in PR 55">
+<thead><tr><th scope="col">What happened on #54</th><th scope="col">Why it matters in robotics</th><th scope="col">What #55 changed and verified</th></tr></thead>
+<tbody>
+<tr id="fix-01">
+<th scope="row"><strong><span class="priority p1">01 · P1</span>Stale QC score</strong>After a damaged MCAP replaced a clean one, the cached QC verdict still said the bag passed.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>An automated quality gate could admit corrupt samples into a training run.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>QC checks file change time or rereads the bag. A fresh process now rejects the replacement.
+<details class="issue"><summary aria-label="Replay evidence for Stale QC score">Replay evidence</summary><p>Health, score and summary caches now check change time as well as size and modification time. A second process flags the damaged recording. When identity is unreliable the tool rereads the bag.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L69">test_qc_same_stat_replacement</a></code><small>Original locations · agent/tools.py:1284-1289, agent/cache.py:62-71, agent/tools.py:3029-3035</small></details>
+</td></tr>
+<tr id="fix-02">
+<th scope="row"><strong><span class="priority p1">02 · P1</span>Training data leakage</strong>Four simultaneous readings appeared in all three splits, producing 12 rows.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>A model could be evaluated on observations it already saw in training, inflating reported accuracy.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>Intermediate splits exclude the end timestamp. The four source IDs now appear exactly once in total.
+<details class="issue"><summary aria-label="Replay evidence for Training data leakage">Replay evidence</summary><p>Intermediate time windows exclude their upper bound, even when it rounds to the final nanosecond. Every source ID occurs exactly once across the three partitions.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L120">test_chronological_partition[burst]<br>test_chronological_partition[one_ns]</a></code><small>Original locations · core/splits.py:359-370, core/bag_frame.py:942-958</small></details>
+</td></tr>
+<tr id="fix-03">
+<th scope="row"><strong><span class="priority p1">03 · P1</span>Stale dashboard sync</strong>After a rescan, the synced table still showed 0.25 while the new drive started at 100.25.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>An engineer could diagnose the previous drive while looking at plots from the current one.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The sync cache tracks recording versions. The dashboard and Python now both return 100.25.
+<details class="issue"><summary aria-label="Replay evidence for Stale dashboard sync">Replay evidence</summary><p>The synced table uses the recording version. A scan of the replacement returns the new samples. Statistics, plots and density also bypass the server cache if change time is unavailable.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L289">test_sync_refresh</a></code><small>Original locations · dashboard/synced_table.py:103-106, dashboard/api.py:1237-1240, dashboard/cache.py:60-68</small></details>
+</td></tr>
+<tr id="fix-04">
+<th scope="row"><strong><span class="priority p1">04 · P1</span>Invalid benchmark passed</strong>A <code>NaN</code> encoder mean passed against a baseline of zero.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>CI could approve a controller change when the metric used to judge it was invalid.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The gate checks finiteness before computing change. It exits 1 and writes JSON <code>null</code> for the invalid value.
+<details class="issue"><summary aria-label="Replay evidence for Invalid benchmark passed">Replay evidence</summary><p>A nonfinite measurement fails comparison, even against zero. The command exits 1 and emits valid JSON with null for the invalid value and delta.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L108">test_benchmark[0-True-1]</a></code><small>Original locations · core/benchmark.py:266-286, cli/jsonout.py:101-107</small></details>
+</td></tr>
+<tr id="fix-05">
+<th scope="row"><strong><span class="priority p1">05 · P1</span>Peak missed after a gap</strong>The benchmark reported a maximum of 1 even though two later readings reached 99.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>A brief control error after sensor dropout could escape a regression check.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The reader continues past 50,000 empty arrays. It finds 99 and fails the gate against 1.
+<details class="issue"><summary aria-label="Replay evidence for Peak missed after a gap">Replay evidence</summary><p>Aggregation resumes after missing array chunks. The benchmark now sees the last peak of 99 and exits 1. Widened integer sums also avoid overflow on epoch timestamps.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L322">test_benchmark_after_gap</a></code><small>Original locations · core/benchmark.py:161-166</small></details>
+</td></tr>
+<tr id="fix-06">
+<th scope="row"><strong><span class="priority p1">06 · P1</span>Report overwrote data</strong><code>--json</code> could replace the exported Parquet table while the command reported success.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>A downstream training job could discover the table was gone only when it tried to read it.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The CLI checks report destinations before committing files and rejects conflicts with tables and manifests.
+<details class="issue"><summary aria-label="Replay evidence for Report overwrote data">Replay evidence</summary><p>The CLI reserves the summary destination before moving data. It refuses a table, manifest, existing adjacent table or hard-linked alias even with overwrite enabled.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L158">test_json_does_not_replace_parquet</a></code><small>Original locations · cli/main.py:1337-1347, cli/jsonout.py:113-118</small></details>
+</td></tr>
+<tr id="fix-07">
+<th scope="row"><strong><span class="priority p1">07 · P1</span>Edited CSV lost</strong>Re-export erased a correction from 100.25 to 108.25 when size and modification time were unchanged.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>A manual calibration correction could disappear without an overwrite prompt.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The exporter checks the content digest. It preserves 108.25 unless overwrite is authorized.
+<details class="issue"><summary aria-label="Replay evidence for Edited CSV lost">Replay evidence</summary><p>The exporter verifies the content digest under the folder lock before replacing a tracked output. An edited CSV with restored size and modification time survives.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L141">test_edited_output</a></code><small>Original locations · core/export_listing.py:136-145, core/output_folder.py:417-429</small></details>
+</td></tr>
+<tr id="fix-08">
+<th scope="row"><strong><span class="priority p1">08 · P1</span>Private paths in upload</strong>A dry run included absolute bag and output paths in the summary slated for upload.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>Publishing could reveal operator names, customer directories or internal project names.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The upload copy uses the bag filename and a relative directory. A mock upload confirms the local file stays intact.
+<details class="issue"><summary aria-label="Replay evidence for Private paths in upload">Replay evidence</summary><p>The upload plan replaces the absolute recording name and output directory in a CLI summary. The local file retains them. Tests include .log and dataset_config.json destinations.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L167">test_dry_run_keeps_local_paths_private</a></code><small>Original locations · core/publish.py:786-808, cli/main.py:1395, CHANGELOG.md:222-225</small></details>
+</td></tr>
+<tr id="fix-09">
+<th scope="row"><strong><span class="priority p1">09 · P1</span>Distinct topics merged</strong>The dataset card grouped <code>/grip/limit</code> and <code>/grip_limit</code> under one name.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>A loader could mix two signals with identical schemas and different physical meanings.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>Grouping uses the original ROS topic and schema. The card now exposes the 151-row and 101-row tables as separate configurations.
+<details class="issue"><summary aria-label="Replay evidence for Distinct topics merged">Replay evidence</summary><p>Table configurations use recorded topic identities across recordings. A local Hugging Face reader opened 40 and 20 rows in separate configurations.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L199">test_publish_topic_identity</a></code><small>Original locations · core/publish.py:376-404, core/publish.py:492-501</small></details>
+</td></tr>
+<tr id="fix-10">
+<th scope="row"><strong><span class="priority p2">10 · P2</span>Validation splits merged</strong><code>validation-1</code> and <code>validation_1</code> became one split on the dataset card.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>A pooled score could hide poor performance on a particular route or operating condition.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The card assigns unique labels. The replay verifies three named splits, including both validation sets.
+<details class="issue"><summary aria-label="Replay evidence for Validation splits merged">Replay evidence</summary><p>Configuration and split labels receive unique names when normalization collides. The four-way load preserved 8, 4, 4 and 4 rows.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L190">test_publish_split_names</a></code><small>Original locations · core/publish.py:392-403, core/splits.py:56-72</small></details>
+</td></tr>
+<tr id="fix-11">
+<th scope="row"><strong><span class="priority p1">11 · P1</span>Agent time axis shifted</strong>A controller’s <code>t_sec</code> made a series start at 3 s even though the recording began at 0 s.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>An agent could attribute a fault to a command issued three seconds later.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The tool reserves <code>t_sec</code> for bag time and returns the controller clock as <code>@t_sec</code>.
+<details class="issue"><summary aria-label="Replay evidence for Agent time axis shifted">Replay evidence</summary><p>Time relative to the bag remains in t_sec. A colliding payload is available under a distinct label.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L233">test_series_clock</a></code><small>Original locations · agent/tools.py:2133-2140, agent/tools.py:2060-2066</small></details>
+</td></tr>
+<tr id="fix-12">
+<th scope="row"><strong><span class="priority p2">12 · P2</span>Sensor timestamp lost</strong>A nested <code>msg.timestamp_ns</code> displaced the outer <code>timestamp_ns</code> during decoding.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>Losing one clock prevents measuring latency between the two timestamps.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>Both decoder paths retain the bag clock and both sensor timestamps, regardless of field order.
+<details class="issue"><summary aria-label="Replay evidence for Sensor timestamp lost">Replay evidence</summary><p>Flat decoding and the alternate reader distinguish the log clock, top-level timestamp and nested message clock regardless of field order.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L213">test_two_clocks</a></code><small>Original locations · ingest/ros2msg.py:538-540, ingest/parser.py:1246-1247</small></details>
+</td></tr>
+<tr id="fix-13">
+<th scope="row"><strong><span class="priority p1">13 · P1</span>Late field unavailable</strong>Statistics showed three <code>velocity.0</code> values but counted zero missing messages. Direct queries failed.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>An agent could miss motion after a long idle period and overstate sensor coverage.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The tools discover late fields. Statistics count 50,000 missing samples and three values, and series and event queries succeed.
+<details class="issue"><summary aria-label="Replay evidence for Late field unavailable">Replay evidence</summary><p>The tools discover late columns, account for absent values and keep their types through empty chunks. Statistics, series and event search agree.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L244">test_late_samples</a></code><small>Original locations · agent/tools.py:1890-1919, agent/tools.py:2108-2113, agent/tools.py:2461-2465</small></details>
+</td></tr>
+<tr id="fix-14">
+<th scope="row"><strong><span class="priority p2">14 · P2</span>Exact sync match rejected</strong>At a 1.001 ms tolerance, both sync engines dropped a reading exactly 1,001,000 ns old.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>A valid sensor pair could disappear, reducing match rates and changing which rows reach analysis.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>Decimal conversion retains the boundary reading and rejects one just 1 ns older in both engines.
+<details class="issue"><summary aria-label="Replay evidence for Exact sync match rejected">Replay evidence</summary><p>Decimal millisecond conversion retains the boundary sample in both engines and excludes a reading one nanosecond later. Event duration thresholds also include exact matches.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L264">test_tolerance_boundary[streaming]<br>test_tolerance_boundary[eager]</a></code><small>Original locations · core/sync.py:457-470</small></details>
+</td></tr>
+<tr id="fix-15">
+<th scope="row"><strong><span class="priority p2">15 · P2</span>GPS anchor ignored</strong>The notebook had no anchor selector. The API returned 21 encoder rows for a request anchored to three GPS readings.</th>
+<td><span class="mobile-label" aria-hidden="true">Why it matters</span>Repeated GPS values could be mistaken for independent measurements and given too much weight.</td>
+<td><span class="mobile-label" aria-hidden="true">Fix in #55</span>The notebook saves and sends the anchor. The API now returns three GPS-aligned rows, matching Python.
+<details class="issue"><summary aria-label="Replay evidence for GPS anchor ignored">Replay evidence</summary><p>The notebook saves a selected anchor, forwards it to the API and distinguishes it in cached results. The walkthrough switches from 2,001 rows to the later topic’s 1,201 rows.</p><code><a href="https://github.com/vikramnagashoka/rosbag-resurrector/blob/0dc22059bf47eb56a955103ffcd857012c666381/bench/audit_54/replay.py#L309">test_notebook_anchor</a></code><small>Original locations · CHANGELOG.md:171-172, dashboard/api.py:1177-1185, dashboard/app/src/notebook/cells/SyncCell.tsx:81-118</small></details>
+</td></tr>
+</tbody></table>
+<div class="controls"><details><summary>Eight controls passed on both revisions</summary><code>gate_51 · benchmark[None-False-2] · benchmark[1-True-1] · chronological_partition[normal] · own_source_refused · topic_names_in_one_bag · time_slice_and_hold · clean_edit_refused</code></details></div>
 </div>
 </section>
 <section id="methods"><h2>What ran</h2>
