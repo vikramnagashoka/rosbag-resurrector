@@ -10,6 +10,7 @@ import { timeDigits } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
+import { NumberField } from './NumberField'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
 
 interface Props {
@@ -189,23 +190,21 @@ export default function TrimExportPopover({
         <div style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
           <label style={{ flex: 1 }}>
             <span style={{ fontSize: 13, color: '#8b949e' }}>Start (sec)</span>
-            <input
-              type="number"
+            <NumberField
               value={start}
               step={0.05}
               min={0}
-              onChange={e => setStart(Number(e.target.value))}
+              onValue={setStart}
               style={{ ...inputStyle, width: '100%', marginTop: 4 }}
             />
           </label>
           <label style={{ flex: 1 }}>
             <span style={{ fontSize: 13, color: '#8b949e' }}>End (sec)</span>
-            <input
-              type="number"
+            <NumberField
               value={end}
               step={0.05}
               min={0}
-              onChange={e => setEnd(Number(e.target.value))}
+              onValue={setEnd}
               style={{ ...inputStyle, width: '100%', marginTop: 4 }}
             />
           </label>

@@ -15,6 +15,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
 import { api, Bag, bagLabel, bagState, CompareSeriesResponse, FieldStats } from '../api'
 import BagPicker from '../components/BagPicker'
+import { NumberField } from '../components/NumberField'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { fmtValue } from '../lib/format'
 import { defaultColumn, hasLonePoint, hoverValues, isClockName, isRounding, Line, VALUE_AXIS } from '../lib/plotSeries'
@@ -399,12 +400,11 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
                 onChange={e => set(Number(e.target.value))}
                 style={{ flex: 1, minWidth: 0 }}
               />
-              <input
-                type="number"
+              <NumberField
                 aria-label={`Offset of ${resp.labels[i]} in seconds`}
                 value={offsets[i]}
                 step={0.05}
-                onChange={e => set(Number(e.target.value))}
+                onValue={set}
                 style={{ ...select, width: 72, borderRadius: 4, padding: '2px 6px', fontSize: 12 }}
               />
             </div>

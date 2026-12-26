@@ -667,7 +667,7 @@ export const api = {
       preset?: string
       overwrite?: boolean
     },
-  ) => request<ExportBagResponse>('POST', `/api/bags/${bagId}/export`, { body, query: {
+  ) => request<ExportBagResponse>('POST', `/api/bags/${bagId}/export`, { query: {
     topics: body.topics.join(','),
     format: body.format,
     output_dir: body.output_dir,

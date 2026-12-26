@@ -855,7 +855,7 @@ test.describe('Frame search results', () => {
     await page.goto('/classic/search')
     await page.getByLabel('What to look for').fill('a red box')
     await page.getByRole('button', { name: 'Search', exact: true }).click()
-    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames for “a red box”')
 
     const card = page.locator('a[href*="frame="]').nth(3)
     await expect(card).toContainText('warehouse_run.mcap')
@@ -869,7 +869,7 @@ test.describe('Frame search results', () => {
 
     await page.goBack()
     await expect(page.getByLabel('What to look for')).toHaveValue('a red box')
-    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames for “a red box”')
   })
 
   test('a clip shows its best frame and its place in the bag', async ({ page, request }) => {
@@ -881,7 +881,7 @@ test.describe('Frame search results', () => {
     await page.getByLabel(/Return clips/).check()
     await page.getByLabel(/Longest pause/).fill('3.5')
     await page.getByRole('button', { name: 'Search', exact: true }).click()
-    await expect(page.getByRole('status')).toHaveText('1 matching clip')
+    await expect(page.getByRole('status')).toHaveText('1 matching clip for “a red box”')
     const card = page.locator('a[href*="frame="]')
     await expect(card).toContainText('8.0 s to 10.8 s (2.8 s, 15 frames)')
     await expect(card.locator('img')).toHaveAttribute('src', /\/frame\/80\?/)
