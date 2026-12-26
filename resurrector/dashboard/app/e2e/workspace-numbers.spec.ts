@@ -105,6 +105,11 @@ test('a counter with 16 digits moves in a query as it does in the bag', async ({
     const cell = await run(page, 'bf["/encoder"].query("pl.col(\\"data\\")")')
     await expect(cell.locator('.nb-chart-y')).toHaveCount(2)
     expect((await heights(cell)).size).toBeGreaterThan(50)
+    // Would catch: 9007199254740992 in the table for every second message.
+    await expect(cell.locator('.nb-query-table tbody td:last-child')).toHaveText(
+      Array.from({ length: 8 }, (_, i) => `900719925474099${2 + i}`))
+    const one = await run(page, 'bf["/encoder"].query("pl.col(\\"data\\").max()")')
+    await expect(one.locator('.nb-query-scalar')).toContainText('9007199254741092')
   })
 })
 

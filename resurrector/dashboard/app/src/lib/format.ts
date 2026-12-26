@@ -1,5 +1,7 @@
 // Numbers and times as the dashboard writes them.
 
+import type { TransformPreviewResponse } from '../api'
+
 // "topic", or "topics" for any number but one.
 export function noun(n: number, what: string): string {
   return n === 1 ? what : `${what}s`
@@ -48,7 +50,7 @@ export function fmtValue(v: number | null | undefined, spread = 0): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
   if (v === 0) return '0'   // and never "-0"
   const abs = Math.abs(v)
-  if (Number.isInteger(v) && abs < 1e15) return v.toLocaleString('en-US')
+  if (Number.isSafeInteger(v)) return v.toLocaleString('en-US')
   const power = Math.floor(Math.log10(abs))
   // Digits after the point. A spread that is the arithmetic's own noise
   // (0.1 and 0.1 + 1e-17) is none, and a double has 16 digits in all.
@@ -63,9 +65,24 @@ function decimals(v: number): number {
   return Math.max(0, mantissa.replace('-', '').length - 2) - Number(power)
 }
 
-// A measurement in a table of what was recorded. Ten significant digits:
-// 0.1 + 0.2 reads 0.3, and nothing measured is lost.
-export const fmtRecorded = (v: number) => String(Number(v.toPrecision(10)))
+// A measurement in a table of what was recorded. Ten significant digits, so
+// 0.1 + 0.2 reads 0.3, and six decimals at least: a clock in seconds has ten
+// before the point.
+export const fmtRecorded = (v: number) =>
+  String(Number(v.toPrecision(Math.min(17, Math.max(10, Math.floor(Math.log10(Math.abs(v) || 1)) + 7)))))
+
+// An aggregate's one value.
+export function scalarText({ label, scalar, exact }: Pick<TransformPreviewResponse, 'label' | 'scalar' | 'exact'>): string {
+  return exact?.[label]?.[0] ?? (typeof scalar === 'number' ? fmtValue(scalar) : String(scalar ?? 'no value'))
+}
+
+// One cell of a table of recorded values. `exact` is the server's text for an
+// integer that a JS number would round.
+export function cellText(value: unknown, exact?: string | null): string {
+  if (exact != null) return exact
+  if (value === null || value === undefined) return '—'
+  return typeof value === 'number' ? fmtRecorded(value) : String(value)
+}
 
 // Decimals that tell two times apart in a window this long.
 export function timeDigits(spanSec: number): number {

@@ -851,8 +851,7 @@ def get_topic_data(
 
     Three modes:
       1. Paginated (default): returns up to ``limit`` raw rows starting
-         at ``offset``, and each one's ``t_sec``. For table views and exact
-         inspection.
+         at ``offset``, and each one's ``t_sec``. For table views.
       2. ``max_points`` set: at most that many rows across the window: the
          messages as recorded when they fit, else each time bucket's lowest
          and highest values. Cached in memory keyed on (bag, topic, window,
@@ -869,6 +868,9 @@ def get_topic_data(
          be read, ``{"start_sec", "end_sec"}`` each: the lines break there, and
          the counts leave them out. ``max_points`` defaults to 1000, for each
          part between two damaged ones.
+
+    With rows, ``exact`` has the integer columns a JavaScript number can't
+    hold, as text.
 
     The ``{topic_name:path}`` wildcard is greedy, so it also matches
     sub-routes like ``.../frame/N`` and ``.../thumbnail``. We dispatch
@@ -967,6 +969,7 @@ def get_topic_data(
             "max_points": max_points,
             "columns": df.columns,
             "data": df.to_dicts(),
+            "exact": exact_integers(df),
         }
         set_topic_cache(cache_key, response)
         return response
@@ -1005,6 +1008,7 @@ def get_topic_data(
             "downsampled": False,
             "columns": df.columns,
             "data": df.to_dicts(),
+            "exact": exact_integers(df),
             "t_sec": bag_seconds(df["timestamp_ns"], bag_range["bag_start_ns"]).tolist(),
         }
 
@@ -3256,6 +3260,8 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     of the result; it is still computed from the topic's first message on, so
     an integral or a filter has the value it has on the whole. ``head`` is
     the first 8 messages' results. An aggregate returns ``scalar`` and no rows.
+    ``exact`` has either one as text where they are integers a JavaScript
+    number can't hold, ``{label: [...]}``.
     ``recorded`` is true when the result is one of the topic's columns as it is.
     Whatever is wrong with the expression comes back as a 400 that says what to
     change.
@@ -3323,7 +3329,10 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     start_ns = int(bf.metadata.start_time_ns or 0)
     # An aggregate (a mean, a count) is one value for the topic, not a line.
     if len(result) == 1 and df.height != 1:
-        return {**response, "downsampled": False, "scalar": _plain_value(result[0]), "data": []}
+        return {
+            **response, "downsampled": False, "scalar": _plain_value(result[0]), "data": [],
+            "exact": exact_integers(pl.DataFrame({label: result})),
+        }
     if len(result) != df.height:
         raise HTTPException(
             400,
@@ -3337,19 +3346,21 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
             f"This expression gives {_dtype_words(result.dtype)}, not numbers, so it can't be drawn. "
             f"Compare or convert it, for example .is_not_null() or .str.len_chars().",
         )
-    table = pl.DataFrame({"timestamp_ns": df["timestamp_ns"], label: result.cast(pl.Float64)})
+    table = pl.DataFrame({"timestamp_ns": df["timestamp_ns"], label: result})
     if window is not None:
         after = pl.lit(True) if window._start_ns is None else pl.col("timestamp_ns") >= window._start_ns
         before = pl.lit(True) if window._end_ns is None else pl.col("timestamp_ns") < window._end_ns
         table = table.filter(after & before)
         response["total"] = table.height
+    head = table.head(8)
+    exact = exact_integers(head.select(label))
+    table = table.cast({label: pl.Float64})
     t, v = stream_series(
         [table], max_points=max_points, message_count=table.height,
         time_range=(table["timestamp_ns"].min() or 0, table["timestamp_ns"].max() or 0),
         gap_ns=silence_ns(view),
     ).get(label, (np.array([], dtype=np.int64), np.array([])))
     line = series_json({label: (t, v)}, start_ns)[label]
-    head = table.head(8)
     return {
         **response,
         "downsampled": table.height > max_points,
@@ -3358,9 +3369,10 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
         "head": [
             {"t_sec": s, label: value} for s, value in zip(
                 bag_seconds(head["timestamp_ns"], start_ns).tolist(),
-                series_json({label: (head["timestamp_ns"].to_numpy(), head[label].to_numpy())}, start_ns)[label]["v"],
+                json_floats(table[label][:8].to_numpy()),
             )
         ],
+        "exact": exact,
         "data": [{"timestamp_ns": ts, label: value} for ts, value in zip(t.tolist(), line["v"])],
     }
 

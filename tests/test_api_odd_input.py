@@ -190,3 +190,30 @@ def test_statistics_give_huge_integers_as_recorded(client):
     assert big["exact"] == {"min": str(2**62), "max": str(2**62 + 99)}
     [ramp] = client.get("/api/bags/1/stats?topic=/ramp").json()["fields"]
     assert (ramp["exact"], ramp["min"], ramp["max"]) == ({}, 0, 99)
+
+
+@pytest.mark.parametrize("ask,first", [
+    (lambda c: c.get("/api/bags/1/topics/big?limit=3"), 0),
+    (lambda c: c.get("/api/bags/1/topics/big?limit=3&offset=1"), 1),
+    (lambda c: c.get("/api/bags/1/topics/big?max_points=1000"), 0),
+    (lambda c: c.get("/api/bags/1/sync?topics=/big&limit=3"), 0),
+    (lambda c: c.post("/api/transforms/preview", json={
+        "bag_id": 1, "topic": "/big", "expression": 'pl.col("data")'}), 0),
+    (lambda c: c.post("/api/transforms/preview", json={
+        "bag_id": 1, "topic": "/big", "expression": 'pl.col("data")', "start_sec": 0.2}), 2),
+    (lambda c: c.post("/api/transforms/preview", json={
+        "bag_id": 1, "topic": "/big", "expression": 'pl.col("data").min()'}), 0),
+], ids=["messages", "messages-next-page", "messages-max-points", "sync", "query", "query-window", "query-one-value"])
+def test_tables_have_huge_integers_as_recorded(client, ask, first):
+    """Would catch: 4611686018427387904 on every row of a counter, as a JavaScript number reads it."""
+    exact = {name: v for name, v in ask(client).json()["exact"].items() if name != "timestamp_ns"}
+    [values] = exact.values()
+    assert values[:3] == [str(2**62 + first + i) for i in range(3)][:len(values)]
+
+
+def test_tables_have_other_numbers_as_numbers(client):
+    """Would catch: text for every integer, or an answer without the key."""
+    rows = client.get("/api/bags/1/topics/ramp?limit=3").json()
+    assert list(rows["exact"]) == ["timestamp_ns"]
+    query = {"bag_id": 1, "topic": "/ramp", "expression": 'pl.col("data").len()'}
+    assert client.post("/api/transforms/preview", json=query).json()["exact"] == {}

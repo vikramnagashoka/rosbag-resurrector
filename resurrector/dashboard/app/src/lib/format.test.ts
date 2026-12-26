@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  axisLabels, count, fmtDuration, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, shortNames, snapWindow,
+  axisLabels, cellText, count, fmtDuration, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, scalarText, shortNames, snapWindow,
 } from './format'
 
 describe('values', () => {
@@ -28,6 +28,22 @@ describe('values', () => {
     expect([2.5, 0.3, 0.30000001192092896, 1 / 3, -9.80665, 12.5].map(v => fmtValue(v)))
       .toEqual(['2.500', '0.3000', '0.3000', '0.3333333', '-9.80665', '12.50'])
     expect(fmtValue(0.1 + 0.2, 5e-17)).toBe('0.3000')
+  })
+
+  it('has every digit of what a table says was recorded', () => {
+    // Would catch: a clock in seconds, 1700000000.123456, written 1700000000;
+    // one in microseconds written 1.700e+15; the last digits of a counter.
+    expect([1700000000.123456, 1700000000123456, 4182345.678901, 0.1 + 0.2, 0, 'ok', null].map(v => cellText(v)))
+      .toEqual(['1700000000.123456', '1700000000123456', '4182345.678901', '0.3', '0', 'ok', '—'])
+    expect(cellText(9007199254740992, '9007199254740993')).toBe('9007199254740993')
+    expect(fmtValue(1700000000123456)).toBe('1,700,000,000,123,456')
+  })
+
+  it('writes the one value of an aggregate', () => {
+    // Would catch: 9007199254740993 as 9.007e+15.
+    expect(scalarText({ label: 'max', scalar: 9007199254740992, exact: { max: ['9007199254740993'] } })).toBe('9007199254740993')
+    expect([1234, 1 / 3, true, null].map(scalar => scalarText({ label: 'x', scalar, exact: {} })))
+      .toEqual(['1,234', '0.3333333', 'true', 'no value'])
   })
 
   it('has no minus on a zero', () => {

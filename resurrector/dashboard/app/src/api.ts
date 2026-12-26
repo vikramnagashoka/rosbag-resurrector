@@ -204,6 +204,7 @@ export interface TopicDataResponse {
   offset?: number
   limit?: number
   t_sec?: number[]     // of a page of rows: each one's time, seconds from the bag's start
+  exact?: Record<string, (string | null)[]>    // integers too long for a JS number, as text
 }
 
 // One line to draw: seconds from the bag's start, and the recorded values.
@@ -916,6 +917,7 @@ export interface TransformPreviewResponse {
   t_sec?: number[]                               // each data row's time, seconds from the bag's start
   head?: Array<{ t_sec: number } & Record<string, unknown>>  // the first messages, as computed
   scalar?: number | string | boolean | null      // an aggregate's one value; data is empty then
+  exact?: Record<string, (string | null)[]>      // head or scalar, integers too long for a JS number, as text
 }
 
 export interface CompareTopicsRequest {

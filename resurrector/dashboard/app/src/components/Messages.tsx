@@ -1,18 +1,13 @@
 import React, { useEffect, useState } from 'react'
 import { api, TopicDataResponse } from '../api'
 import { useBagFile } from '../lib/bagFile'
-import { count, fmtRecorded, fmtSec, fmtValue } from '../lib/format'
+import { cellText, count, fmtSec } from '../lib/format'
 
 // A topic's messages as recorded, a page at a time: the only way to read
 // text, which has no line to plot. Nothing when its messages have no field
 // that fits a table (then the page says what was left out).
 
 const PAGE = 50
-
-function cellText(value: unknown): string {
-  if (typeof value !== 'number') return value == null ? '—' : String(value)
-  return Number.isInteger(value) ? fmtValue(value) : fmtRecorded(value)
-}
 
 const CLASSIC_BUTTON: React.CSSProperties = {
   background: 'none', border: 0, padding: '2px 0', color: '#58a6ff', cursor: 'pointer', fontSize: 12,
@@ -67,7 +62,7 @@ export default function Messages({ bagId, topic, range, classic = false }: {
             {resp.data.map((row, i) => (
               <tr key={offset + i}>
                 <td>{resp.t_sec?.[i] === undefined ? '—' : fmtSec(resp.t_sec[i], 0.1)}</td>
-                {columns.map(c => <td key={c}>{cellText(row[c])}</td>)}
+                {columns.map(c => <td key={c}>{cellText(row[c], resp.exact?.[c]?.[i])}</td>)}
               </tr>
             ))}
           </tbody>

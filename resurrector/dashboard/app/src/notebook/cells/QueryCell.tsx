@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformPreviewResponse } from '../../api'
 import { useBagFile } from '../../lib/bagFile'
-import { count, fmtSec, fmtValue, noMessages } from '../../lib/format'
+import { cellText, count, fmtSec, noMessages, scalarText } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
 import Messages from '../../components/Messages'
 import { isMac } from '../CopyCommand'
@@ -164,7 +164,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
       {resp && !error && resp.scalar !== undefined && (
         <div className="nb-query-out">
           <div className="nb-query-scalar">
-            {typeof resp.scalar === 'number' ? fmtValue(resp.scalar) : String(resp.scalar ?? 'no value')}
+            {scalarText(resp)}
             <span className="nb-plot-meta">one value for {resp.total === 1 ? 'the one message' : `all ${count(resp.total, 'message')}`}</span>
           </div>
         </div>
@@ -187,7 +187,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
                   {head.map((row, i) => (
                     <tr key={i}>
                       <td>{fmtSec(row.t_sec, 0.01)}</td>
-                      <td>{typeof row[resp.label] === 'number' ? String(row[resp.label]) : '—'}</td>
+                      <td>{cellText(row[resp.label], resp.exact?.[resp.label]?.[i])}</td>
                     </tr>
                   ))}
                 </tbody>
