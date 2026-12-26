@@ -208,7 +208,7 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 - `dataset delete`, `dataset export --overwrite` and
   `--skip-undecodable`. Topics and bags are checked when you add a version.
   A bag whose size or first megabyte changed since is refused, and one that
-  was only modified gets a warning.
+  was only modified, or put there again, gets a warning.
 - Results, the dataset README and the Hub card say which topic each file
   holds. `export --json` counts the messages that didn't decode.
 - Topics without fields (`std_msgs/Empty`) export, sync and play back.
@@ -216,11 +216,16 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   which rounds them, says so.
 - Every field a table leaves out is named, covariances included. LeRobot
   names the fields whose whole numbers float32 rounds.
-- No command writes over the recording it reads, and options that write a
-  report, log or baseline refuse a recording's name.
+- No command writes over the recording it reads. Options that write a
+  report, log or baseline refuse a recording's name, an exported table, the
+  index and the command's own input, and write the file whole or not at all.
+- `report` without `-o` takes a free name. `search-frames --save` keeps an
+  earlier search's folder unless you pass `--overwrite`.
 - Camera presets pick topics by message type, so any camera name works.
 - `publish --dry-run` lists the files it would upload. The card has a
-  loading example for each table, and local paths become bag names.
+  loading example for each table. Local paths in it, and in any report saved
+  beside the data, become names. The quality grade is left out when a bag
+  isn't the one the dataset was made from.
   Publishing again removes the files an earlier publish put there that the
   dataset no longer has, and nothing else.
 - A full disk, Ctrl-C or `kill` ends an export with a message and leaves no
