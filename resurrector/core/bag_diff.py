@@ -3,7 +3,7 @@
 Answers "what changed between these two runs?" — the bag equivalent of a
 git diff. Compares two bags' *structure and statistics*, not their raw bytes:
 topics added/removed, message-type changes, schema (`.msg` definition) drift,
-recording-rate shifts of 10% or more, message-count deltas, and duration change,
+recording-rate shifts of 10% or more, or a rate only one of them has, message-count deltas, and duration change,
 with both rates of every topic the two have.
 
 It reads both bags to their end, about a second per GB, and raises for one with
@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rates_apart, short_repr
+from resurrector.core.bag_text import no_rate_text, rate_text, rates_apart, short_repr
 from resurrector.core.exceptions import BagNotFoundError, IncompleteBagError, UnreadableBagError
 from resurrector.core.paths import user_path
 from resurrector.core.units import at_most
@@ -182,7 +182,8 @@ def diff_bags(
         progress: Called with the count of messages read so far, and can raise to stop.
 
     Returns:
-        :class:`BagDiff`. A rate counts as changed from 10% up;
+        :class:`BagDiff`. A rate counts as changed from 10% up, and when
+        only one bag has one (B's messages all have one time);
         ``shared_topics`` has both rates of every topic. Raises
         FileNotFoundError if either path is missing (unlike fleet QC, a
         pairwise diff with a missing operand is a hard error — there's no
@@ -220,17 +221,23 @@ def diff_bags(
             continue
 
         # Schema (.msg definition) drift
-        if ta.schema_data and tb.schema_data and ta.definitions != tb.definitions:
+        if ta.definitions != tb.definitions:
+            has_a, has_b = (all(text for _, text in t.definitions) for t in (ta, tb))
             changes.append(TopicChange(
                 topic=name, kind="schema",
-                detail="schema_data differs (same type, different .msg definition)",
+                detail="schema_data differs (same type, different .msg definition)" if has_a == has_b else
+                       f"message definition is in bag {'A' if has_a else 'B'} only (same type)",
                 a_value=None, b_value=None,
             ))
 
         # Recording-rate shift
         ra = ta.frequency_hz
         rb = tb.frequency_hz
-        if ra and rb and ra > 0:
+        if bool(ra) != bool(rb):
+            before, after = (f"{rate_text(t.frequency_hz)} Hz" if t.frequency_hz else no_rate_text(t.message_count) for t in (ta, tb))
+            changes.append(TopicChange(
+                topic=name, kind="rate", detail=f"rate {before} → {after}", a_value=ra or None, b_value=rb or None))
+        elif ra and rb:
             frac = abs(rb - ra) / ra
             if at_most(RATE_CHANGE, frac):
                 before, after = rates_apart(ra, rb)

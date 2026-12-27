@@ -193,7 +193,7 @@ def detect_fleet_anomalies(bag_metas: list[tuple[str, Any]]) -> AnomalyReport:
             continue
 
         # Frequency outliers
-        freq_obs = [(p, ti.frequency_hz) for p, ti in observations if ti.frequency_hz]
+        freq_obs = [(p, ti.frequency_hz or 0.0) for p, ti in observations if ti.message_count]  # 0: one message, or one time
         if len(freq_obs) >= 3 and most_have_a_typical_rate([ti for _, ti in observations]):
             paths_f = [p for p, _ in freq_obs]
             vals_f = [hz for _, hz in freq_obs]

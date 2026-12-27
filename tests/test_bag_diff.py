@@ -13,12 +13,14 @@ Covers:
 from __future__ import annotations
 
 import json
+import struct
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from resurrector.core.bag_diff import BagDiff, diff_bags
+from resurrector.core.qc import run_qc
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 
 
@@ -298,6 +300,89 @@ def test_a_report_says_why_it_has_no_diff(tmp_path, bad, good, fmt):
     assert code == 1 and found["diff"] is None and found["topics"]
     for words in (said, found["diff_note"], text):
         assert "Not compared with the baseline" in words and f"{bad}.mcap: its data from" in words
+
+
+# --- what only one of the two has ---
+
+def _numbers(path, topics):
+    """A bag of float64 messages: ``{topic: (its definition, its times in ns)}``."""
+    from mcap.writer import Writer
+
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2")
+        channels = {t: w.register_channel(t, "cdr", w.register_schema("std_msgs/msg/Float64", "ros2msg", text.encode()))
+                    for t, (text, _) in topics.items()}
+        for t, topic, i in sorted((t, topic, i) for topic, (_, times) in topics.items() for i, t in enumerate(times)):
+            w.add_message(channels[topic], 10**18 + t, b"\0\1\0\0" + struct.pack("<d", i), 10**18 + t)
+        w.finish()
+    return path
+
+
+@pytest.fixture()
+def one_sided(tmp_path, monkeypatch):
+    """The same 100 messages of /a and /b; in each of the others, one thing about /a is gone."""
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_path / "out"))
+    even, at_once = [i * 10**8 for i in range(100)], [5 * 10**9] * 100
+    text = "float64 data"
+    return {name: _numbers(tmp_path / f"{name}.mcap", {"/a": (a_text, a_times), "/b": (text, even)}) for name, a_text, a_times in (
+        ("whole", text, even), ("again", text, even), ("third", text, even), ("one time", text, at_once), ("no definition", "", even), ("neither", "", at_once))}
+
+
+GONE = {
+    "one time": {("rate", "rate 10.0 Hz → none (100 messages at one time)")},
+    "no definition": {("schema", "message definition is in bag A only (same type)")},
+}
+GONE["neither"] = GONE["one time"] | GONE["no definition"]
+
+
+@pytest.mark.parametrize("lacks", GONE)
+def test_a_rate_or_a_definition_that_only_one_bag_has_is_a_change(one_sided, tmp_path, lacks):
+    """Would catch: "No changes: ... rates less than 10% apart", exit 0 with --fail-on-change, for
+    100 messages at 10 Hz against 100 at one time, or for a topic no reader can decode any more."""
+    from fastapi.testclient import TestClient
+    from typer.testing import CliRunner
+
+    from resurrector.agent import tools
+    from resurrector.cli.main import app
+    from resurrector.core.report import build_incident_report
+    from resurrector.dashboard import api
+
+    a, b = one_sided["whole"], one_sided[lacks]
+    assert CliRunner().invoke(app, ["scan", str(tmp_path)]).exit_code == 0
+    client = TestClient(api.app, base_url="http://localhost")
+    ids = {row["path"]: row["id"] for row in client.get("/api/bags").json()}
+
+    def doors(x, y):
+        found = {
+            "python": diff_bags(x, y).to_dict()["topic_changes"],
+            "tool": tools.call("compare_bags", {"a": str(x), "b": str(y)})["topic_changes"],
+            "dashboard": client.get(f"/api/diff?bag_a_id={ids[str(x)]}&bag_b_id={ids[str(y)]}").json()["topic_changes"],
+            "report": build_incident_report(y, 0, 1, baseline_bag=x)["diff"]["topic_changes"],
+        }
+        return {door: {(c["kind"], c["detail"]) for c in changes if c["topic"] == "/a"} for door, changes in found.items()}
+
+    assert doors(a, b) == dict.fromkeys(("python", "tool", "dashboard", "report"), GONE[lacks])
+    back = doors(b, a)["python"]
+    assert {kind for kind, _ in back} == {kind for kind, _ in GONE[lacks]}
+    assert all("none (100 messages at one time) → 10.0 Hz" in d or "in bag B only" in d for _, d in back)
+    said = CliRunner().invoke(app, ["diff", str(a), str(b), "--fail-on-change"], env={"COLUMNS": "200"})
+    assert said.exit_code == 1 and "No changes" not in said.output and all(d in said.output for _, d in GONE[lacks])
+    # A fleet with it, in any place, gets a warning: the same guard was in qc.
+    others = [one_sided["whole"], one_sided["again"]]
+    codes = {{"rate": "rate_anomaly", "schema": "schema_drift_data"}[kind] for kind, _ in GONE[lacks]}
+    for fleet in ([*others, b], [b, *others]):
+        said = [i for i in run_qc(fleet).fleet_issues if i.topic == "/a"]
+        assert {i.code for i in said} == codes and {i.severity for i in said} == {"warning"}, said
+        assert ("none (100 messages at one time)" in " ".join(i.message for i in said)) == ("rate_anomaly" in codes)
+    if lacks != "no definition":
+        ranked = run_qc([*others, one_sided["third"], b], detect_anomalies=True).anomaly_ranking
+        assert Path(ranked[0]["bag_path"]).name == b.name and "/a rate 0" in str(ranked[0]), ranked
+    assert not [i for i in run_qc(others).fleet_issues if i.topic == "/a"]
+    # Neither of the two has it: nothing changed.
+    assert not diff_bags(b, b).has_changes and not diff_bags(a, a).has_changes
 
 
 # --- the rates ---

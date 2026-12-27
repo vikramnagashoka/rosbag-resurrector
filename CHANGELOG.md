@@ -356,7 +356,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - A bag recorded with the `noRepeatedSchemas` storage option is decoded
   like any other, and `trim` keeps its message definitions. A definition that
   was in a damaged part isn't guessed: the topic says which seconds held it.
-- `diff` shows both rates of each topic, in its table and its JSON.
+- `diff` shows both rates of each topic, in its table and its JSON. A rate or a
+  message definition that only one of the bags has is a change, and a warning
+  in a folder's `qc`.
 - A recording in several files with one of them gone names it, in every
   command, the agent tools and what is made from it: `export --json`, an
   export's record, a dataset's README and card, a contract. It is an error in
