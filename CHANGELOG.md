@@ -339,12 +339,14 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. `scan` indexes one
-  that reads in part, and `list` and the dashboard mark it. A read of some
+  that reads in part, `list` and the dashboard mark it, and `info` and
+  `quicklook` show its topics and counts with the error. A read of some
   topics of an uncompressed bag checks its checksums too. A missing message
-  or a changed time is found in bags without checksums as well, and a cut or
-  damaged `.db3` says so. Where the index or a chunk's header has wrong
-  times, or none, reads go by the messages' own; wrong ones are a warning,
-  and `health` lists it.
+  or a changed time is found in bags without checksums as well. Where the
+  index or a chunk's header has wrong times, or none, reads go by the
+  messages' own; wrong ones are a warning, and `health` lists it. Files
+  without an index or statistics get the same checks.
+- A `.db3` that was cut off says so, with or without ROS 2.
 - Camera topics in a video codec (H.264, H.265) are refused with the reason.
 - Trimmed MCAP files start with the latest latched messages, so `/tf_static`
   and maps work in the clip.

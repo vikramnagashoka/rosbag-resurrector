@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import enum
-import logging
 import math
 import time
 from bisect import bisect_left
@@ -17,10 +16,11 @@ from pathlib import Path
 from typing import Callable
 
 from resurrector.core.bag_text import sec_text
+from resurrector.core.part import part_logger
 from resurrector.ingest.latched import is_latched
 from resurrector.ingest.parser import MCAPParser, Message, BagMetadata, TopicInfo, parse_bag, resolve_bag_path
 
-logger = logging.getLogger("resurrector.bridge.playback")
+logger = part_logger("resurrector.bridge.playback")
 
 # Longest the playback loop may run without yielding to the event loop when
 # it's behind schedule. Bounds pause/HTTP/WebSocket latency during catch-up.

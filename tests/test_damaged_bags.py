@@ -283,7 +283,7 @@ def changed(monkeypatch, path, at=400, writer=None, **fields):
     ({"log_time": START + 9 * 10**9}, "another time"),  # a second past the bag's end
     ({"log_time": START}, "another time"),
     ({"channel_id": 2}, "isn't there"),  # /b's
-    ({"channel_id": 77}, "isn't there"),  # nobody's
+    ({"channel_id": 77}, "isn't there|on a channel the bag doesn't have"),  # nobody's
 ], ids=["year 2262", "past the end", "at the start", "other topic", "no topic"])
 def test_a_changed_time_or_topic_shows_without_checksums(tmp_path, monkeypatch, compression, fields, why):
     """Would have caught: a crash in health, a row in the year 2316, and a
@@ -405,7 +405,7 @@ def test_an_index_without_a_checksum_is_checked_against_the_file(tmp_path):
 
 @pytest.mark.parametrize("writer, op", [({"index_types": IndexType.NONE}, 0x06), ({"use_chunking": False}, 0x05)],
                          ids=["a chunk", "a message"])
-def test_a_record_of_a_damaged_type_is_missed_without_an_index(tmp_path, monkeypatch, writer, op):
+def test_a_record_of_a_damaged_type_is_missed_without_an_index(tmp_path, writer, op):
     """Would catch: 676 of 800 rows, a score of 100 and a diff, for a file in which nothing points at
     the chunk whose type byte is damaged, so that readers pass it over as one they don't know. And "all
     of its data is damaged" for 1 message of 880."""
@@ -424,11 +424,6 @@ def test_a_record_of_a_damaged_type_is_missed_without_an_index(tmp_path, monkeyp
         with pytest.raises(DamagedBagError, match=(
                 r"some of its messages are missing, and nothing tells which \(it holds [0-9,]+ (chunks|messages) "
                 r"where its index counts [0-9,]+\)\. Copy the bag again .* mcap recover")):
-            read()
-    # As on Windows, where the mcap reader does the reading.
-    monkeypatch.setattr(fast_mcap, "can_read", lambda summary: False)
-    for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report):
-        with pytest.raises(DamagedBagError, match="its index counts [0-9,]+ messages of /[a-z]+ and leads to"):
             read()
     assert BagFrame(good)["/a"].to_polars().height == 800
 
@@ -513,7 +508,7 @@ def two_bags(tmp_path, **options):
 
 
 def warned(caplog):
-    return [r.message for r in caplog.records if "wrong times" in r.message]
+    return [r.message for r in caplog.records if re.search("(wrong|no) times in its", r.message)]
 
 
 def faults(path):
@@ -671,12 +666,8 @@ def test_wrong_times_in_an_index_without_a_checksum(tmp_path, caplog, monkeypatc
     ranges = [(1.0, last + 0.1), (1.05, 1.3), (max(first, 1) + 0.1, max(first, 1) + 0.3), (last - 0.3, last)]
     if not pread:
         monkeypatch.delattr(os, "pread")
-    got, right = everything(bad, tmp_path, ranges), everything(good, tmp_path, ranges)
-    errors = {k for k, v in got.items() if isinstance(v, DamagedBagError)}
-    assert {k: v for k, v in got.items() if k not in errors} == {k: v for k, v in right.items() if k not in errors}
-    # Where chunks overlap, an entry whose times could be right is only found out while its messages are read.
-    assert not errors or late and pread and where == "a chunk's entry" and wrong in ("starts later", "both later")
-    assert errors or len(warned(caplog)) == len(faults(bad)) == 1
+    assert everything(bad, tmp_path, ranges) == everything(good, tmp_path, ranges)
+    assert len(warned(caplog)) == len(faults(bad)) == 1
 
 
 @pytest.mark.parametrize("chunked", [True, False], ids=["chunks", "no chunks"])
@@ -1191,8 +1182,8 @@ def test_a_chunk_without_messages_between_two_damaged_ones(tmp_path, monkeypatch
     path = write_bag(tmp_path / "bag.mcap")
     damage(path, chunk=1), damage(path, chunk=3)
     real, chunks = fast_mcap._read_chunk, sorted(summary(path).chunk_indexes, key=lambda c: c.message_start_time)
-    monkeypatch.setattr(fast_mcap, "_read_chunk", lambda fd, ci, *a, **kw: (
-        [] if ci.chunk_start_offset == chunks[2].chunk_start_offset else real(fd, ci, *a, **kw)))
+    monkeypatch.setattr(fast_mcap, "_read_chunk", lambda fd, summary, ci, *a, **kw: (
+        [] if ci.chunk_start_offset == chunks[2].chunk_start_offset else real(fd, summary, ci, *a, **kw)))
     with pytest.raises(DamagedBagError) as raised:
         BagFrame(path).health_report()
     assert len(raised.value.parts) == 1

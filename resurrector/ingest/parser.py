@@ -39,6 +39,7 @@ from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, ImpossibleTimeError, NotABagError, UndecodableTopic,
     UnreadableBagError, bag_problem,
 )
+from resurrector.core.invocation import command_line
 from resurrector.core.part import bag_here, part_logger
 from resurrector.core.paths import user_path
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
@@ -176,7 +177,9 @@ def _summary(f, reader):
                 raise ValueError("the index lists data the file doesn't have")
     if summary is None:
         raise UnreadableBagError(f.name, ValueError("it has no index"))
-    if summary.statistics and summary.statistics.channel_count > len(summary.channels):
+    if (summary.statistics.channel_count > len(summary.channels) if summary.statistics else
+            any(not ci.message_index_offsets.keys() <= summary.channels.keys() for ci in summary.chunk_indexes)
+            or not summary.channels and fast_mcap.has_messages(f, summary)):
         raise UnreadableBagError(f.name, ValueError("its index leaves out its topics"), (
             "its index leaves out its topics (it was recorded with the noRepeatedChannels storage "
             "option). The mcap command-line tool (https://mcap.dev/guides/cli) can write a copy "
@@ -243,7 +246,7 @@ def add_schemas(f, summary) -> None:
               if ch.schema_id and ch.schema_id not in summary.schemas and (counts is None or counts.get(ch.id))}
     if not needed:
         return
-    chunks = {ci.chunk_start_offset: ci for ci in sorted(summary.chunk_indexes, key=lambda ci: ci.chunk_start_offset)}
+    chunks = {ci.chunk_start_offset: ci for ci in sorted(summary.every_chunk, key=lambda ci: ci.chunk_start_offset)}
     first: dict[int, int] = {}  # where in the file each channel's first message is
     enough: dict[int, int] = {}  # and up to where to look for its definition
     for at, ci in chunks.items():
@@ -255,7 +258,8 @@ def add_schemas(f, summary) -> None:
     def take(record, here: int, size_in_index: int) -> None:
         if isinstance(record, Chunk):
             schemas, channels = fast_mcap.schemas_and_channels(fast_mcap.checked_records(
-                record.compression, record.data, record.uncompressed_size, record.uncompressed_crc, size_in_index))
+                record.compression, record.data, record.uncompressed_size, record.uncompressed_crc, size_in_index,
+            ), other_types=bool(record.uncompressed_crc))
         else:
             schemas = [record] if isinstance(record, Schema) else []
             channels = {record.channel_id} if isinstance(record, McapMessage) else set()
@@ -360,45 +364,6 @@ def _unreadable(f):
 def _reader(f):
     with _unreadable(f):
         return make_reader(f, validate_crcs=True)
-
-
-class _Definitions(dict):
-    """Schemas by id, None for one the file doesn't have: the mcap reader ends in a KeyError there."""
-
-    def __missing__(self, key):
-        return None
-
-
-def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_time_order=True) -> Iterator[tuple]:
-    """``(schema, channel, message)`` as the mcap reader yields them, for a
-    file :mod:`fast_mcap` can't read, with the errors ``fast_mcap`` raises."""
-    n_read: Counter[int] = Counter()
-    try:
-        if (own := reader.get_summary()) is not None:
-            own.schemas = _Definitions({**summary.schemas, **own.schemas})  # with what add_schemas found
-            if summary.unchecked:  # this reader sorts chunks by the times in the index
-                fast_mcap.check_times(f, summary, range(len(summary.chunk_indexes)))
-                fast_mcap.say_wrong(f, summary)
-            own.chunk_indexes = summary.chunk_indexes
-            fast_mcap.check_headers(f, summary, start_time_ns, end_time_ns)
-        for schema, channel, msg in reader.iter_messages(
-            topics=topics, start_time=start_time_ns, end_time=end_time_ns, log_time_order=log_time_order,
-        ):
-            if msg.log_time >= fast_mcap.TIME_LIMIT:
-                raise fast_mcap.impossible_time(f.name, summary, channel.id, msg.log_time)
-            n_read[channel.id] += 1
-            yield schema, channel, msg
-        if start_time_ns is None and end_time_ns is None:
-            # A record of a damaged type is skipped without a word.
-            fast_mcap.check_count(f.name, summary, n_read, None if topics is None else _channel_ids(summary, topics))
-    except (UnreadableBagError, OSError, MemoryError):
-        raise
-    except Exception as e:  # each decompressor has its own error types
-        raise UnreadableBagError(f.name, e, (
-            f"part of its data is damaged ({type(e).__name__}). The mcap command-line tool "
-            "(https://mcap.dev/guides/cli) can save what comes before that part: "
-            f"mcap recover {shlex.quote(f.name)} -o fixed.mcap"
-        )) from e
 
 
 def _unknown_channel(f, summary, log_time: int) -> UnreadableBagError:
@@ -564,14 +529,9 @@ class MCAPParser:
             summary = _summary(f, reader)
 
             seen = self._channel_stats(f, summary)
+            start_time, end_time = fast_mcap.recording(summary)
             stats = summary.statistics
-            if stats:
-                start_time, end_time = stats.message_start_time, stats.message_end_time
-                total_count = stats.message_count
-            else:
-                start_time = min((first for _, first, _ in seen.values()), default=0)
-                end_time = max((last for _, _, last in seen.values()), default=0)
-                total_count = sum(n for n, _, _ in seen.values())
+            total_count = stats.message_count if stats else sum(n for n, _, _ in seen.values())
             duration_sec = max(end_time - start_time, 0) / 1e9
 
             # One entry per topic: a merged file can hold a topic on several channels.
@@ -636,13 +596,15 @@ class MCAPParser:
             counts = {cid: n for cid, n in summary.statistics.channel_message_counts.items() if n}
             times = fast_mcap.channel_times(f, summary)
             if not counts.keys() <= times.keys():
-                times = {cid: span for cid, (_, *span) in self._times_by_reading(f, summary)[0].items()}
+                times = {cid: span for cid, (_, *span) in fast_mcap.times_by_reading(f, summary)[0].items()}
             out = {cid: (n, *times.get(cid, (None, None))) for cid, n in counts.items()}
         else:
-            out, whole = self._times_by_reading(f, summary)
-            if not whole:  # and nothing counts what's there: this says why
-                out = {}
+            out, whole = fast_mcap.times_by_reading(f, summary)
+            if not whole and not out:  # nothing reads: this says why
                 self._count_into(out)
+            elif not whole:
+                fast_mcap.say(f, "is damaged in part, and has no count of its messages. The counts here are of those that read: "
+                              f"`{command_line('health', self.path)}` tells which part it is.", "counts")
         kept.stats = out
         return out
 
@@ -652,15 +614,6 @@ class MCAPParser:
             n, first, last = out.get(channel.id, (0, t, t))
             out[channel.id] = (n + 1, min(first, t), max(last, t))
 
-    def _times_by_reading(self, f, summary) -> tuple[dict[int, tuple[int, int, int]], bool]:
-        if hasattr(os, "pread"):
-            return fast_mcap.times_by_reading(f, summary)
-        seen: dict[int, tuple[int, int, int]] = {}
-        with suppress(UnreadableBagError):  # Windows: the messages before the damage
-            self._count_into(seen)
-            return seen, True
-        return seen, False
-
     def _raw(
         self,
         topics: list[str] | None,
@@ -669,45 +622,35 @@ class MCAPParser:
         prefix_for: Callable[[Any, Any], int | None] | None = None,
     ) -> Iterator[tuple[Any, Any, int, int, bytes, int, int, int]]:
         """``(channel, schema, log_time, sequence, data, size, data_offset, publish_time)``
-        per message, in log-time order: the fast indexed reader when the
-        file allows it, else the mcap reader. Both yield the same messages
-        in the same order.
+        per message, in log-time order.
 
         ``prefix_for(channel, schema)`` may name how many payload bytes a
-        channel's caller needs; the fast reader then may cut ``data`` to
+        channel's caller needs; the reader then may cut ``data`` to
         that (``size`` stays the full length, ``data_offset`` is where the
         payload starts in the file, -1 if it can't be re-read from there).
         """
         if isinstance(topics, str):
             topics = [topics]
         with open(self.path, "rb") as f:
-            reader = _reader(f)
-            summary = _summary(f, reader)
-            if fast_mcap.can_read(summary):
-                schemas = summary.schemas
-                info = {
-                    cid: (ch, schemas.get(ch.schema_id) if ch.schema_id else None)
-                    for cid, ch in summary.channels.items()
-                }
-                prefix = None
-                if prefix_for is not None:
-                    prefix = {cid: n for cid, (ch, sc) in info.items()
-                              if (n := prefix_for(ch, sc)) is not None}
-                try:
-                    for m in fast_mcap.iter_raw(
-                        f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
-                        prefix or None,
-                    ):
-                        channel, schema = info[m.channel_id]
-                        yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset, m.publish_time
-                except KeyError:
-                    raise _unknown_channel(f, summary, m.log_time) from None
-                return
-            for schema, channel, msg in _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns):
-                # The reader's schemas and channels are the file's own.
-                channel = summary.channels.get(channel.id, channel)
-                schema = summary.schemas.get(channel.schema_id, schema)
-                yield channel, schema, msg.log_time, msg.sequence, msg.data, len(msg.data), -1, msg.publish_time
+            summary = _summary(f, _reader(f))
+            schemas = summary.schemas
+            info = {
+                cid: (ch, schemas.get(ch.schema_id) if ch.schema_id else None)
+                for cid, ch in summary.channels.items()
+            }
+            prefix = None
+            if prefix_for is not None:
+                prefix = {cid: n for cid, (ch, sc) in info.items()
+                          if (n := prefix_for(ch, sc)) is not None}
+            try:
+                for m in fast_mcap.iter_raw(
+                    f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
+                    prefix or None,
+                ):
+                    channel, schema = info[m.channel_id]
+                    yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset, m.publish_time
+            except KeyError:
+                raise _unknown_channel(f, summary, m.log_time) from None
 
     def read_messages(
         self,
@@ -852,8 +795,7 @@ class MCAPParser:
         has its own clock); 0 when the message left it unset.
         """
         with open(self.path, "rb") as f:
-            reader = _reader(f)
-            summary = _summary(f, reader)
+            summary = _summary(f, _reader(f))
             per_topic = Counter(ch.topic for ch in summary.channels.values())
             stamp: dict[int, Callable[[bytes], int] | None] = {}
             for cid, ch in summary.channels.items():
@@ -862,20 +804,13 @@ class MCAPParser:
                     per_topic[ch.topic] == 1 and (ch.message_encoding == "cdr" or _to_cdr(ch))
                     and _starts_with_header(summary.schemas.get(ch.schema_id))) else None
             topics = {cid: ch.topic for cid, ch in summary.channels.items()}
-            if fast_mcap.can_read(summary):
-                prefix = {cid: _STAMP_BYTES if s else 0 for cid, s in stamp.items()}
-                for log_time, _, cid, _, _, data, size, _ in fast_mcap.iter_file_order(
-                    f, summary, start_time_ns, end_time_ns, prefix,
-                ):
-                    if cid not in topics:
-                        raise _unknown_channel(f, summary, log_time)
-                    yield topics[cid], log_time, size, stamp[cid](data) if stamp[cid] else None
-                return
-            for _, channel, msg in _mcap_messages(
-                f, reader, summary, None, start_time_ns, end_time_ns, log_time_order=False,
+            prefix = {cid: _STAMP_BYTES if s else 0 for cid, s in stamp.items()}
+            for log_time, _, cid, _, _, data, size, _ in fast_mcap.iter_file_order(
+                f, summary, start_time_ns, end_time_ns, prefix,
             ):
-                read = stamp.get(channel.id)
-                yield channel.topic, msg.log_time, len(msg.data), read(msg.data) if read else None
+                if cid not in topics:
+                    raise _unknown_channel(f, summary, log_time)
+                yield topics[cid], log_time, size, stamp[cid](data) if stamp[cid] else None
 
     def read_through(self, progress: Callable[[int], None] | None = None) -> None:
         """Raise :class:`UnreadableBagError` when a part of the bag doesn't
@@ -923,7 +858,7 @@ class MCAPParser:
         found = None
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
-            if summary.chunk_indexes and fast_mcap.can_read(summary):
+            if fast_mcap.has_message_index(summary):
                 with suppress(ValueError, KeyError, struct.error):  # a damaged index: read the messages
                     by_time = fast_mcap.timing_in_windows(f, summary, windows, _MOST)
                     if silent := {t: ranges[t] for t, parts in by_time.items()
@@ -965,7 +900,7 @@ class MCAPParser:
         from resurrector.ingest.health_check import EXACT_MESSAGES
 
         small = [t for t, i in self._infos().items() if i.message_count <= EXACT_MESSAGES]
-        if summary.chunk_indexes and fast_mcap.can_read(summary):
+        if fast_mcap.has_message_index(summary):
             with suppress(ValueError, KeyError, struct.error):  # a damaged index: read the messages
                 # A read per chunk: the other small topics' times are beside this one's.
                 here = small if len(summary.chunk_indexes) <= 4 * EXACT_MESSAGES else [topic]
@@ -1063,14 +998,14 @@ class MCAPParser:
                 make, describe = maker
                 if cut := size > len(data) and offset >= 0:
                     if fd < 0:
-                        fd = os.open(self.path, os.O_RDONLY)
+                        fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))  # Windows
                     data = _Head(data, fd, offset, size)
                 failed = failures.total
                 row = make(data, log_time)
                 if cut and len(row) == 1:
                     # The metadata didn't fit in the prefix: decode it all.
                     failed = failures.total
-                    data = os.pread(fd, size, offset)
+                    data = fast_mcap.pread(fd, size, offset)
                     row = make(data, log_time)
                 first = none_yet and failures.total == failed and none_yet.pop(channel.id, None)
                 if first or len(longest) != known:
@@ -1541,7 +1476,7 @@ class _Head(bytes):
         return self
 
     def byte(self, at: int) -> bytes:
-        return os.pread(self.fd, 1, self.offset + at) if at < self.size else b""
+        return fast_mcap.pread(self.fd, 1, self.offset + at) if at < self.size else b""
 
 
 _STAMP_BYTES = 12  # CDR encapsulation (ROS 1: the header's seq), then its sec and nanosec

@@ -544,7 +544,6 @@ def _reference(path, topics=None, start=None, end=None):
 def _fast(path, topics=None, start=None, end=None):
     with open(path, "rb") as f:
         summary = make_reader(f).get_summary()
-        assert fast_mcap.can_read(summary)
         names = {cid: ch.topic for cid, ch in summary.channels.items()}
         cids = None if topics is None else [c for c, t in names.items() if t in topics]
         return [(names[m.channel_id], m.log_time, m.sequence, m.data)
@@ -597,16 +596,14 @@ class TestFastReader:
             it.close()
         assert not readers()
 
-    def test_no_pread_falls_back_to_the_mcap_reader(self, tmp_path, monkeypatch):
-        # Would catch: the fast reader calling os.pread on Windows, which
-        # doesn't have it, so every indexed bag failed to open there.
+    def test_reads_without_pread(self, tmp_path, monkeypatch):
+        # Would catch: a call of os.pread on Windows, which doesn't have it,
+        # so that every indexed bag failed to open there.
         path = _write_bag(tmp_path / "b.mcap", _mixed_messages(200), chunk_size=4096)
         bf = BagFrame(path)
         fast = {t: next(bf[t].iter_chunks(chunk_size=10_000)) for t in bf.topic_names}
         fast_health = bf.health_report()
         monkeypatch.delattr(os, "pread")
-        with open(path, "rb") as f:
-            assert not fast_mcap.can_read(make_reader(f).get_summary())
         bf = BagFrame(path)
         for t in bf.topic_names:
             assert next(bf[t].iter_chunks(chunk_size=10_000)).equals(fast[t]), t

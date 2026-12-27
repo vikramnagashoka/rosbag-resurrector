@@ -3,6 +3,7 @@ definitions, which are only among the messages."""
 
 from __future__ import annotations
 
+import os
 import struct
 
 import pytest
@@ -24,14 +25,14 @@ KINDS = {
 }
 
 
-@pytest.fixture(params=["fast_mcap", "the mcap reader"])  # which does the reading on Windows
-def reader(request, monkeypatch):
-    if request.param == "the mcap reader":
-        monkeypatch.setattr(fast_mcap, "can_read", lambda summary: False)
+@pytest.fixture(params=["", "as on Windows"])
+def system(request, monkeypatch):
+    if request.param:
+        monkeypatch.delattr(os, "pread")
 
 
 @pytest.mark.parametrize("kind", KINDS)
-def test_the_definitions_are_read_from_the_messages(tmp_path, kind, reader):
+def test_the_definitions_are_read_from_the_messages(tmp_path, kind, system):
     """Would catch: "unknown: the bag has no definition of it", and a trimmed copy that lost them."""
     want = BagFrame(write_bag(tmp_path / "whole.mcap", **KINDS[kind]))
     path = write_bag(tmp_path / "run.mcap", repeat_schemas=False, **KINDS[kind])
@@ -73,7 +74,7 @@ def opened(monkeypatch):
     """How many chunks were taken apart to look for definitions."""
     took = []
     look = fast_mcap.schemas_and_channels
-    monkeypatch.setattr(fast_mcap, "schemas_and_channels", lambda records: took.append(records) or look(records))
+    monkeypatch.setattr(fast_mcap, "schemas_and_channels", lambda records, **how: took.append(records) or look(records, **how))
     return took
 
 
@@ -92,7 +93,7 @@ def test_a_bag_that_has_its_definitions_is_not_searched(tmp_path, opened):
     assert BagFrame(write_bag(tmp_path / "run.mcap")).metadata.topics and not opened
 
 
-def test_a_damaged_part_is_passed_over(tmp_path, reader):
+def test_a_damaged_part_is_passed_over(tmp_path, system):
     """Would catch: a bag that doesn't open at all, and the advice to load definitions for a topic
     whose type isn't known, which can't help."""
     path = late(tmp_path / "run.mcap")
@@ -170,7 +171,7 @@ def everything_that_reads(path, out):
 @pytest.mark.parametrize("writer", [
     {"compression": CompressionType.NONE}, {"compression": CompressionType.LZ4},
     {"compression": CompressionType.NONE, "index_types": IndexType.NONE}], ids=["uncompressed", "lz4", "no index"])
-def test_a_changed_definition_decodes_nothing(tmp_path, reader, writer):
+def test_a_changed_definition_decodes_nothing(tmp_path, system, writer):
     """Would catch: one bit of the only definition flipped (``int32[3]`` to ``int32[2]``), and every message
     AFTER the damaged part read one field to the left of where it is, by every reader, in silence."""
     path = triples(tmp_path / "run.mcap", **writer)

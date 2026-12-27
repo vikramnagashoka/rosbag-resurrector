@@ -43,7 +43,7 @@ from resurrector.core.topic_names import topic_list
 from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.latched import is_latched
-from resurrector.ingest.parser import _mcap_messages, _reader, own_summary, parse_bag
+from resurrector.ingest.parser import _reader, own_summary, parse_bag
 from resurrector.ingest.scanner import check_mcap_name
 
 logger = logging.getLogger("resurrector.core.trim")
@@ -56,17 +56,6 @@ _TABLE_ENDINGS = {
     "parquet": {".parquet"}, "csv": {".csv"}, "hdf5": {".h5", ".hdf5"}, "numpy": {".npz"}, "zarr": {".zarr"},
 }
 _FILE_ENDINGS = {".mcap", ".mp4"}.union(*_TABLE_ENDINGS.values())
-
-
-def _messages(f, reader, summary, channel_ids: list[int], start_ns: int | None,
-              end_ns: int | None) -> Iterator[fast_mcap.RawMessage]:
-    """The channels' messages in log-time order, with the file's own bytes."""
-    if fast_mcap.can_read(summary):
-        yield from fast_mcap.iter_raw(f, summary, channel_ids, start_ns, end_ns)
-        return
-    topics = [summary.channels[c].topic for c in channel_ids]
-    for _, channel, msg in _mcap_messages(f, reader, summary, topics, start_ns, end_ns):
-        yield fast_mcap.RawMessage(channel.id, msg.sequence, msg.log_time, msg.publish_time, msg.data)
 
 
 def _attached(f, summary) -> Iterator[tuple[int, bytes]]:
@@ -253,7 +242,7 @@ def trim_to_mcap(
             carried = parser.latched_raw(target_start_ns, sorted({ch.topic for ch in latched}))
             for channel, _, _, sequence, data, _, _, publish_time in carried:
                 copy(channel.id, target_start_ns, publish_time, data, sequence)
-            for m in _messages(src_f, reader, summary, list(src_channel_to_dst), target_start_ns, target_end_ns):
+            for m in fast_mcap.iter_raw(src_f, summary, src_channel_to_dst, target_start_ns, target_end_ns):
                 copy(m.channel_id, m.log_time, m.publish_time, m.data, m.sequence)
             _copy_attached(src_f, summary, writer, output.name)
 

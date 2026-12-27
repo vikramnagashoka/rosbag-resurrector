@@ -141,7 +141,7 @@ class TopicHealth:
 @dataclass
 class BagHealthReport:
     """Complete health report for a bag file."""
-    score: int
+    score: int  # None in the CLI's stand-in for a bag that can't be judged
     topic_scores: dict[str, TopicHealth] = field(default_factory=dict)
     results: list[HealthResult] = field(default_factory=list)
     issues: list[HealthIssue] = field(default_factory=list)

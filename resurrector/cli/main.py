@@ -540,11 +540,28 @@ def info(
     load_paths(decoders)
     bf = _open_bag(path)
     if json_output is not None:
-        emit_json(_info_payload(path, whole=not is_stdout(json_output))[0], json_output, "Bag info")
-        return
-    health = bf.health_report()
-    print_bag_info(bf.metadata, health, recording_size(bf.path), _title(path, bf))
-    info_note(bf.undecodable_topics())
+        payload = _info_payload(path, whole=not is_stdout(json_output))[0]
+        emit_json(payload, json_output, "Bag info")
+    else:
+        health, why = _health_if_it_reads(bf)
+        print_bag_info(bf.metadata, health, recording_size(bf.path), _title(path, bf))
+        info_note(bf.undecodable_topics(), judged=not why)
+        payload = {"health_error": why}
+    if payload.get("health_error"):
+        raise _stop(payload["health_error"])
+
+
+def _health_if_it_reads(bf):
+    """``(health report, "")``, or an empty one without a score and why: what a bag's index says
+    of it can be shown without its messages, which may be damaged in part."""
+    from resurrector.core.exceptions import ResurrectorError
+    from resurrector.ingest.health_check import BagHealthReport
+
+    try:
+        return bf.health_report(), ""
+    except ResurrectorError as e:
+        show_traceback(e)
+        return BagHealthReport(score=None), str(e)
 
 
 def _info_payload(path: Path, whole: bool = False) -> tuple[dict, dict]:
@@ -553,16 +570,26 @@ def _info_payload(path: Path, whole: bool = False) -> tuple[dict, dict]:
     to the agent output budget as printed (indent 2), like a tool result.
     With ``whole``, for a file, it has every topic and issue instead.
 
+    Of a bag whose messages don't all read it has no scores, and
+    ``health_error``, which says why.
+
     Returns the payload and the health_check result it used (quicklook
     adds its issues).
     """
+    from resurrector.agent import tools as agent_tools
+
     ctx = _tool_context()
     if whole:
         # Capture this invocation's reports before trimming. The disk cache
         # may be read-only or disabled when file change times are unavailable.
         ctx.full_reports = {}
-    health = _tool_result("health_check", {"bag": str(path)}, ctx)
+    health = agent_tools.call("health_check", {"bag": str(path)}, ctx)
     summary = _tool_result("bag_summary", {"bag": str(path)}, ctx)
+    if failed := health.get("error"):
+        health = {"score": None, "topic_scores": {}, "issues": [], "issues_total": 0, "recommendations": []}
+        summary["health_error"] = failed["message"]
+        if ctx.full_reports is not None:
+            ctx.full_reports["health"] = health
     summary["health_score"] = health["score"]
     summary.pop("health_hint", None)  # "run health_check": it just ran
     if ctx.full_reports is not None:
@@ -2387,10 +2414,13 @@ def quicklook(
     load_paths(decoders)
     bf = _open_bag(path)
     if json_output is not None:
-        emit_json(_quicklook_payload(path, whole=not is_stdout(json_output)), json_output, "Quicklook")
+        payload = _quicklook_payload(path, whole=not is_stdout(json_output))
+        emit_json(payload, json_output, "Quicklook")
+        if payload.get("health_error"):
+            raise _stop(payload["health_error"])
         return
     meta = bf.metadata
-    health = bf.health_report()
+    health, why = _health_if_it_reads(bf)
     groups = classify_topics(bf.topic_names)
 
     # Header panel
@@ -2439,7 +2469,7 @@ def quicklook(
     console.print(table)
     if meta.message_count == 0:
         console.print("[yellow]The bag has no messages.[/yellow]")
-    info_note(bf.undecodable_topics())
+    info_note(bf.undecodable_topics(), judged=not why)
 
     # Highlight anomalies
     if health.issues:
@@ -2459,6 +2489,8 @@ def quicklook(
                      f"{_command('health', path)} lists them all", indent="  ")
 
     console.print()
+    if why:
+        raise _stop(why)
 
 
 def _quicklook_payload(path: Path, whole: bool = False) -> dict:

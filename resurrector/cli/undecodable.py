@@ -143,14 +143,14 @@ def left_out_note(problems: list[UndecodableTopic]) -> None:
     console.print(f"[yellow]{rich_escape(went_without(problems))}[/yellow]")
 
 
-def info_note(problems: list[UndecodableTopic]) -> None:
-    """The footnote ``info`` and ``quicklook`` print under the topic table."""
+def info_note(problems: list[UndecodableTopic], judged: bool = True) -> None:
+    """The footnote ``info`` and ``quicklook`` print under the topic table. ``judged``: the bag has a health score."""
     if not problems:
         return
     console.print(
         f"[yellow]{_count(len(problems), 'topic')} can't be decoded, so exports and "
-        f"plots can't read {'its' if len(problems) == 1 else 'their'} fields "
-        f"(health still covers {_them(problems)}):[/yellow]"
+        f"plots can't read {'its' if len(problems) == 1 else 'their'} fields"
+        f"{f' (health still covers {_them(problems)})' * judged}:[/yellow]"
     )
     for t in problems:
         console.print(f"  [cyan]{rich_escape(t.topic)}[/cyan]  {rich_escape(t.message_type)}: {rich_escape(t.reason)}")

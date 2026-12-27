@@ -388,6 +388,28 @@ class TestRos2:
             BagFrame(bag).metadata
         assert contents(bag) == before
 
+    @pytest.mark.parametrize("part", ["file", "folder"])
+    def test_a_cut_db3_says_so_without_ros2(self, folder, converter, part):
+        """Would have caught: "install ROS 2" for a recording that ROS 2 can't read either."""
+        bag = db3_folder(folder, "trip_0.db3", "trip_1.db3")
+        good, cut = bag / "trip_0.db3", bag / "trip_1.db3"
+        for file in (good, cut):
+            file.unlink()
+            with closing(sqlite3.connect(file)) as db:
+                db.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY, data BLOB)")
+                db.executemany("INSERT INTO messages(data) VALUES (?)", [(bytes(500),)] * 500)
+                db.commit()
+        path = cut if part == "file" else bag
+        with pytest.raises(ConversionError) as whole:
+            BagFrame(path).metadata
+        assert "cut off" not in str(whole.value) and "ros2" in str(whole.value).lower()
+        size = cut.stat().st_size
+        cut.write_bytes(cut.read_bytes()[:size // 2])
+        name = "it" if part == "file" else "trip_1.db3"
+        told = re.escape(f"{name} is cut off: {size // 2:,} of its {size:,} bytes are there.")
+        with pytest.raises(ConversionError, match=told):
+            BagFrame(path).metadata
+
     @pytest.mark.parametrize(("name", "data", "told"), [
         ("run.db3", b"", "is empty (0 bytes)."),
         ("run.db3", b"hello", "isn't an SQLite database, as a .db3 recording is"),

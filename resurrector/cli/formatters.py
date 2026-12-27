@@ -27,8 +27,10 @@ def format_size(size_bytes: int) -> str:
     return f"{size_bytes:.1f} PB"
 
 
-def health_badge(score: int) -> Text:
+def health_badge(score: int | None) -> Text:
     """Create a colored health score badge."""
+    if score is None:
+        return Text(" ? ", style="bold white on red")
     if score >= 90:
         return Text(f" {score}/100 ", style="bold white on green")
     elif score >= 70:

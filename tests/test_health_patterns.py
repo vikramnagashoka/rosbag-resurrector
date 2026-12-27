@@ -741,7 +741,7 @@ def sampled(path, monkeypatch, *, indexed: bool) -> list[np.ndarray]:
     """The runs of /a that its rate is judged by, read by the index or, without one, by reading the file."""
     with monkeypatch.context() as m:
         if not indexed:
-            m.setattr(parser.fast_mcap, "can_read", lambda summary: False)
+            m.setattr(parser.fast_mcap, "has_message_index", lambda summary: False)
         return parse_bag(path).sampled_timing()["/a"][0]
 
 

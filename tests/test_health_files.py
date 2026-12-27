@@ -128,7 +128,7 @@ def test_two_channels_of_a_topic_are_one_in_the_sample(tmp_path, monkeypatch, ki
     a topic of 40 messages a second judged by the 20 of one node."""
     bag = two_channels(tmp_path / "b.mcap", **FILES[kind])
     by_index, sizes = parse_bag(bag).sampled_timing()["/tf"]
-    monkeypatch.setattr(parser.fast_mcap, "can_read", lambda summary: False)
+    monkeypatch.setattr(parser.fast_mcap, "has_message_index", lambda summary: False)
     by_reading, same_sizes = parse_bag(bag).sampled_timing()["/tf"]
     assert {int(x) for run in by_index for x in run} == {SEC // 40}
     assert [r.tolist() for r in by_index] == [r.tolist() for r in by_reading] and {*sizes} == {*same_sizes} == {12}
@@ -322,7 +322,7 @@ class TestTheSample:
         bag = bag_of(tmp_path / "b.mcap", {"/quiet": quiet, "/imu": every(100, 60)}, chunk_size=4096)
         lo = T0 + int(start * SEC)
         by_index = parse_bag(bag).sampled_timing(start_time_ns=lo)["/quiet"]
-        monkeypatch.setattr(parser.fast_mcap, "can_read", lambda summary: False)
+        monkeypatch.setattr(parser.fast_mcap, "has_message_index", lambda summary: False)
         by_reading = parse_bag(bag).sampled_timing(start_time_ns=lo)["/quiet"]
         assert [r.tolist() for r in by_index[0]] == [r.tolist() for r in by_reading[0]]
         assert sum(len(r) for r in by_index[0]) <= (quiet >= lo).sum()
