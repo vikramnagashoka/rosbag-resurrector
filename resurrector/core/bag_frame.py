@@ -1113,6 +1113,7 @@ class BagFrame:
             bag_end_ns=self.metadata.end_time_ns,
             part="time slice" if isinstance(self, TimeslicedBagFrame) else "bag",
             clock=clock,
+            zero_ns=self._recorded.start_time_ns,
         )
         if missing := missing_file_issue(self._parser.path):
             report.issues = _worst_first([*report.issues, missing])

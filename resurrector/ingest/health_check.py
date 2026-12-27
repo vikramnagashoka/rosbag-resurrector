@@ -2241,16 +2241,19 @@ class HealthChecker:
         expected_frequencies: dict[str, float] | None = None,
         part: str = "bag",
         clock: Clock | None = None,
+        zero_ns: int | None = None,
     ) -> BagHealthReport:
         """Turn states filled with ``update_state`` into the report.
 
         The bag's score is the average of its topics', leaving out those
         that recorded nothing, less up to 20 for silences that all of them
         share and a clock that was set back. A bag without a single message scores 0.
-        ``part`` is what the messages call it: a bag, or a time slice. ``clock``:
-        if the states' times are without the steps back that it found.
+        ``part`` is what the messages call it: a bag, or a time slice, whose
+        seconds count from the bag's start, ``zero_ns``, as everywhere else.
+        ``clock``: if the states' times are without the steps back that it found.
         """
-        when = _When(bag_start_ns, clock)
+        zero_ns = bag_start_ns if zero_ns is None else zero_ns
+        when = _When(zero_ns, clock)
         all_results: list[HealthResult] = []
         all_issues: list[HealthIssue] = []
         topic_healths: dict[str, TopicHealth] = {}
@@ -2307,14 +2310,14 @@ class HealthChecker:
             topic_scores=topic_healths,
             results=all_results,
             issues=_worst_first(all_issues),
-            recommendations=_recommendations(states, topic_healths, bag_start_ns, real_span) + [
+            recommendations=_recommendations(states, topic_healths, zero_ns, real_span) + [
                 "Every topic was silent at the same time. Look at the recorder first: its log, its disk, and whether the "
                 "computer's clock was set then (NTP) or the simulation paused. If one device sends all of these "
                 "topics, its connection may have dropped."] * bool(shared) + [
                 "The recorder's clock was set back while it recorded, so two moments of the recording have the same log time: "
                 "a time range, a plot or a synchronized table mixes them. Set the clock (NTP, chrony) before recording, "
                 "and use the part before or after the step."] * bool(when.clock.steps),
-            bag_start_ns=bag_start_ns,
+            bag_start_ns=zero_ns,
             ignored_topics=ignored,
         )
 

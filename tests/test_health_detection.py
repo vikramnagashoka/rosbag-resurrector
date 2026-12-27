@@ -625,6 +625,23 @@ class TestTimeSlices:
             assert messages == {"/late": ["Topic starts 5.0s after time slice start"],
                                 "/died": ["Topic ends 15.0s before time slice end"]}
 
+    @pytest.mark.parametrize("kind", FILES)
+    def test_times_count_from_the_bags_start(self, tmp_path, kind):
+        """As in ``time_slice``, the plots and the exports. Would catch: a silence at 60 s told as one at
+        10 s, and advice to export up to 50 s where that is 100 s of the file."""
+        events = T0 + (np.random.default_rng(0).uniform(0, 100, 400) * SEC).astype(np.int64)
+        topics = {"/a": every(50, 100), "/b": every(100, 100), "/rosout": events}
+        messages = sorted((int(x), topic) for topic, t in topics.items() for x in silent(t, 60, 65))
+        messages += [(T0 + 10**9 * SEC + k, "/a") for k in range(3)]  # the clock was wrong
+        bf = BagFrame(write_bag(tmp_path / "b.mcap", [(topic, t, None) for t, topic in messages], **FILES[kind]))
+        for r in (bf.health_report(), bf.time_slice(50, None).health_report()):
+            (shared,) = [i for i in r.issues if i.message.startswith("No topic has a message")]
+            assert "from 59.99s on" in shared.message
+            (events,) = r.topic_scores["/rosout"].issues
+            assert "Longest silence: 5.6s, from 59.4s." in events.message
+            (advice,) = [x for x in r.recommendations if "--end" in x]
+            assert "--end 99.99" in advice, advice
+
     def test_the_slice_has_its_own_usual_interval(self, sliceable):
         """Would catch: a slice judged by the rate of the whole bag: the first half
         of a topic that later doubles its rate read as 30 s of rate drop."""
