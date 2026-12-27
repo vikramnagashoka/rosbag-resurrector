@@ -768,6 +768,44 @@ def _card_configs(out: Path) -> list[dict]:
     return yaml.safe_load(build_dataset_card(out, "me/grip").split("---", 2)[1])["configs"]
 
 
+def test_uploaded_paths_keep_the_quoting_of_the_file(tmp_path, monkeypatch):
+    name = 'arm "B" & café.mcap'
+    bag = str(tmp_path / name)
+    out = _config_dir(tmp_path / "out", {}, bag_refs=[{"path": bag}])
+    other = 'other "camera" & café.mcap'
+    report = {"bag": str(tmp_path / other), "root": str(tmp_path / "robot" / "rosbag2_session")}
+    (out / "notes.jsonl").write_text(json.dumps({"report": json.dumps(report)}) + "\n")
+    hub = _FakeHub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+    publish_dataset(out, "me/test")
+    assert json.loads(hub.repo["dataset_config.json"])["config"]["bag_refs"] == [{"path": name}]
+    assert json.loads(json.loads(hub.repo["notes.jsonl"])["report"]) == {"bag": other, "root": "rosbag2_session"}
+    assert json.loads((out / "dataset_config.json").read_bytes())["config"]["bag_refs"] == [{"path": bag}]
+
+
+def test_published_reports_keep_each_bag_and_its_topics(tmp_path, monkeypatch):
+    from resurrector.cli.main import app
+
+    # /dev/imu looks like a file on systems with a /dev directory.
+    root, out = tmp_path / "bags", tmp_path / "out"
+    for label in ("a", "b"):
+        (root / label).mkdir(parents=True)
+        bag = _gripper(root / label / "run.mcap", "/dev/imu")
+    for args in (["export", bag, "-f", "csv", "-o", out], ["health", root, "--json", out / "health.json"],
+                 ["info", bag, "--json", out / "info.json"]):
+        result = CliRunner().invoke(app, list(map(str, args)))
+        assert result.exit_code == 0, result.output
+    hub = _FakeHub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+    publish_dataset(out, "me/test")
+    reports = json.loads(hub.repo["health.json"])
+    assert len(reports) == 2 and all("/" not in k and "\\" not in k for k in reports)
+    assert all(list(r["topic_scores"]) == ["/dev/imu"] for r in reports.values())
+    info = json.loads(hub.repo["info.json"])
+    assert info["bag"] in reports and info["topics"][0]["topic"] == "/dev/imu"
+    assert b"/dev/imu" in hub.repo["README.md"]
+
+
 def test_card_keeps_distinct_topics_with_the_same_filename(tmp_path):
     from resurrector.core.dataset import BagRef, DatasetManager
 

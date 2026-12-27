@@ -113,8 +113,8 @@ DEFAULT_FPS = 30
 # the frame name is text. README says so, so nothing names it as left out.
 _HEADER = ("header.stamp_sec", "header.stamp_nsec", "header.frame_id")
 
-# PX4 messages have no header: their own times are fields of this name.
-_OWN_TIME = re.compile(r"(^|\.)timestamp(_\w+)?$")
+# PX4's two clocks. Other fields such as timestamp_valid are signals.
+_OWN_TIME = ("timestamp", "timestamp_sample")
 
 # What a stamp cut to whole nanoseconds or microseconds can be early by.
 _STAMP_ROUNDING_NS = 1_000
@@ -268,7 +268,9 @@ def build_grid(start_ns: int, end_ns: int, fps: int) -> np.ndarray:
 
 
 def _is_stamp(name: str, dtype: pl.DataType) -> bool:
-    return name.endswith(_HEADER) or dtype.is_integer() and bool(_OWN_TIME.search(name))
+    if name == "timestamp_ns" or name.endswith(_HEADER):
+        return True
+    return dtype.is_integer() and name.rsplit(".", 1)[-1] in _OWN_TIME
 
 
 def numeric_columns(schema: pl.Schema) -> list[str]:
@@ -896,7 +898,8 @@ def export_lerobot(
             must produce the same feature set (same topics/fields/cameras).
             Of several, one with no messages on the topics is left out, with
             a warning.
-        topics: Topics to include; ``None`` = every topic in the first bag.
+        topics: Topics to include. With ``None``, each bag contributes its
+            own topics. Their numeric and image features must agree.
         output_dir: Dataset root. May hold an earlier export, but no files
             of your own.
         fps: Frame rate of the uniform grid, a whole number.
@@ -946,19 +949,22 @@ def export_lerobot(
         raise ValueError("export_lerobot needs at least one bag")
     topics, action_topics = topic_list(topics), topic_list(action_topics, "action_topics", may_be_empty=True) or []
     root = user_path(output_dir)
-    chosen = with_action_topics(topics or bags[0].topic_names, action_topics, "lerobot", True)
+    # A text-only or empty topic can be in just one bag. List it for that
+    # episode without looking it up in any of the others after encoding.
+    episodes = [(bf, with_action_topics(topics or bf.topic_names, action_topics, "lerobot", True)) for bf in bags]
+    chosen = list(dict.fromkeys(t for _, names in episodes for t in names))
     about = export_about("lerobot", chosen, bags)
     with each_clash_once(), output_folder(
         root, export_names(chosen, "lerobot", True), overwrite=overwrite, about=about, alone=True,
     ) as folder:
         result = write_lerobot(
-            [(bf, list(topics) if topics else list(bf.topic_names)) for bf in bags], folder, name=root.name,
+            episodes, folder, name=root.name,
             fps=fps, task=task, action_topics=action_topics,
             repo_id=repo_id, robot_type=robot_type, use_videos=use_videos,
         )
         result.list_in(about)
-        about["fields_left_out"] = left_out_of([(bf, chosen) for bf in bags], "lerobot", about)
-        about["skipped_topics"] = skipped_by_bag([(bf, chosen) for bf in bags], result.no_numbers)
+        about["fields_left_out"] = left_out_of(episodes, "lerobot", about)
+        about["skipped_topics"] = skipped_by_bag(episodes, result.no_numbers)
     result.path = root
     return result
 

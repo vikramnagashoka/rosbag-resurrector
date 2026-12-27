@@ -99,7 +99,7 @@ async function request<T>(
   path: string,
   opts?: {
     body?: unknown
-    query?: Record<string, string | number | boolean | undefined | null>
+    query?: Record<string, string | string[] | number | boolean | undefined | null>
     expectBlob?: boolean
     signal?: AbortSignal
   },
@@ -108,7 +108,9 @@ async function request<T>(
     ? '?' +
       Object.entries(opts.query)
         .filter(([, v]) => v !== undefined && v !== null)
-        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+        // Keep an empty selection explicit. Omitting it would export every topic.
+        .flatMap(([k, v]) => (Array.isArray(v) && v.length ? v : [v])
+          .map(item => `${encodeURIComponent(k)}=${encodeURIComponent(String(item))}`))
         .join('&')
     : ''
   const init: RequestInit = { method, headers: {}, signal: opts?.signal }
@@ -671,7 +673,7 @@ export const api = {
     signal?: AbortSignal, anchor?: string,
   ) =>
     request<SyncedDataResponse>('GET', `/api/bags/${bagId}/sync`, {
-      query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit, around_sec: aroundSec, anchor },
+      query: { topic: topics, method, tolerance_ms: toleranceMs, limit, around_sec: aroundSec, anchor },
       signal,
     }),
   exportBag: (
@@ -687,7 +689,7 @@ export const api = {
       overwrite?: boolean
     },
   ) => request<ExportBagResponse>('POST', `/api/bags/${bagId}/export`, { query: {
-    topics: body.topics.join(','),
+    topic: body.topics,
     format: body.format,
     output_dir: body.output_dir,
     sync: body.sync,

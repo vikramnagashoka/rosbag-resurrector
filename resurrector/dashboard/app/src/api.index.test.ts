@@ -4,6 +4,19 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 beforeEach(() => { vi.resetModules() })
 afterEach(() => { vi.unstubAllGlobals() })
 
+it('preserves topic boundaries in sync and export, including commas in a single name', async () => {
+  const fetched = vi.fn(async (_url: string) => new Response('{}'))
+  vi.stubGlobal('fetch', fetched)
+  const { api } = await import('./api')
+  for (const topics of [['/x', '/y'], ['/x,/y'], ['a,b', '/é'], []]) {
+    await api.getSyncedData(1, topics)
+    await api.exportBag(1, { topics, output_dir: './out' })
+    for (const [url] of fetched.mock.calls.slice(-2)) {
+      expect(new URL(url, 'http://x').searchParams.getAll('topic')).toEqual(topics.length ? topics : [''])
+    }
+  }
+})
+
 it('gives a picture another address once its bag is another file, or was scanned', async () => {
   // Would catch: the old recording's frame under the new one's number, which
   // the browser still had for that address.

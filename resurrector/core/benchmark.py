@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -197,7 +198,11 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
     if agg == "mean":
         return total / n
     value = lows[0] if agg == "min" else highs[0]
-    # A whole number that a float would round stays one: a counter that moved on by 5 has changed.
+    return _count_value(value)
+
+
+def _count_value(value: float) -> float:
+    """Keep the existing JSON number format while floats can represent every tick."""
     return value if isinstance(value, int) and abs(value) > 2**53 else float(value)
 
 
@@ -206,7 +211,7 @@ def compute_metric(bf, meta, report, metric_id: str) -> float:
     if metric_id == "duration":
         return float(meta.duration_sec)
     if metric_id == "message_count":
-        return float(meta.message_count)
+        return _count_value(meta.message_count)
     if metric_id == "health_score":
         return float(report.score)
 
@@ -220,7 +225,7 @@ def compute_metric(bf, meta, report, metric_id: str) -> float:
             raise UnknownMetricError(f"topic {topic!r} not in bag")
         if kind == "rate":
             return float(ti.frequency_hz or 0.0)
-        return float(ti.message_count)
+        return _count_value(ti.message_count)
 
     if kind in ("mean", "min", "max") and len(parts) == 3:
         _, topic, column = parts
@@ -272,7 +277,12 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
     if not math.isfinite(baseline):
         raise UnknownMetricError(f"{spec.name} has a non-finite baseline")
 
-    delta = current - baseline
+    # A baseline of 2**53 stored as a JSON float can round the next
+    # reading in a mixed subtraction. Keep float deltas for float reports.
+    whole = int(current) == current and int(baseline) == baseline
+    integral_delta = int(current) - int(baseline) if whole else None
+    delta = (integral_delta if whole and (isinstance(current, int) or isinstance(baseline, int))
+             else current - baseline)
     if abs(baseline) > _ZERO_EPS:
         delta_pct = delta / abs(baseline)
     else:
@@ -280,12 +290,20 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
         # full deviation, up or down, so we don't divide by zero.
         delta_pct = math.copysign(math.inf, delta) if abs(delta) > spec.tolerance else 0.0
 
-    if spec.direction == "lower_is_better":
-        regressed = not at_most(delta_pct, spec.tolerance)
-    elif spec.direction == "higher_is_better":
-        regressed = not at_most(-delta_pct, spec.tolerance)
-    else:  # stable
-        regressed = not at_most(abs(delta_pct), spec.tolerance)
+    def worse(change: float) -> float:
+        if spec.direction == "lower_is_better":
+            return change
+        if spec.direction == "higher_is_better":
+            return -change
+        return abs(change)
+
+    if integral_delta is not None and baseline:
+        # Compare counts against the specified decimal fraction exactly.
+        # A float epsilon on a trillion-tick counter can hide many ticks.
+        num, den = Decimal(str(spec.tolerance)).as_integer_ratio()
+        regressed = worse(integral_delta) * den > abs(int(baseline)) * num
+    else:
+        regressed = not at_most(worse(delta_pct), spec.tolerance)
 
     return MetricCheck(
         name=spec.name, current=current, baseline=baseline,

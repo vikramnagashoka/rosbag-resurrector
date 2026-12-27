@@ -39,7 +39,7 @@ export default function SyncCell({
   const [typed, setTyped] = useState(toleranceMs == null ? '' : String(toleranceMs))
 
   const file = useBagFile()
-  const topicKey = topics.join(',')
+  const topicKey = JSON.stringify(topics)
   const enough = topics.length >= 2
   const empty = topics.every(t => messageCountFor(t) === 0)
   const emptyAnchor = anchor && messageCountFor(anchor) === 0

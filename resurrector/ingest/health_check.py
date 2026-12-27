@@ -690,7 +690,7 @@ def _find_rate_drops(
     Returns where judging may go on to (a stretch too short to call yet is
     left for the next block) and which intervals belong to a rate drop.
     """
-    window_ns = ms_to_ns(config.rate_drop_window_ms)
+    window_ns = ms_to_ns(config.rate_drop_window_ms, bound="max")
     slow = np.flatnonzero((d[:stop] > slow_from) & (d[:stop] < outage_from))
     carried, state.open_slow = state.open_slow, None
     if carried is not None and (not len(slow) or slow[0] != 0):
@@ -773,7 +773,7 @@ def _record_missing(state: TopicHealthState, g: _LongInterval, config: HealthCon
     state.missing += g.missing
     if g.length >= period * _OUTAGE and not at_most(g.length, period * mult):
         # Held up and then all delivered: worth a line only if it lasted.
-        listed = g.missing > 0 or g.length > ms_to_ns(config.rate_drop_window_ms)
+        listed = g.missing > 0 or g.length > ms_to_ns(config.rate_drop_window_ms, bound="max")
     elif mult < 2:  # asks for every missing message by name
         listed = g.missing > 0 and not at_most(g.length, period * mult)
     else:  # one missing message is a drop, two or more in a row are a gap
@@ -1008,7 +1008,7 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
     total = state.missing + state.dated
     lost = state.missing / total if state.missing else 0.0
     too_many = max(1, config.loss_error_threshold * total)
-    outage_ns = max(sec_to_ns(config.gap_error_min_sec), _OUTAGE * state.interval_ns)
+    outage_ns = max(sec_to_ns(config.gap_error_min_sec, bound="min"), _OUTAGE * state.interval_ns)
     issues, late = [], 0
     for length, start, end, missing in state.gaps.listed():
         if missing:
@@ -1065,7 +1065,7 @@ def _order_result(
             f"All {state.dated} messages have the same log time, so their rate and gaps can't be checked",
             topic=topic, **_span_of(state.first_ts, state.last_ts),
         )], log_back=0, stamp_back=0)
-    severe_ns = ms_to_ns(config.out_of_order_error_min_ms)
+    severe_ns = ms_to_ns(config.out_of_order_error_min_ms, bound="min")
     issues = [HealthIssue(
         check_name=check,
         severity=Severity.ERROR if jump >= severe_ns else Severity.WARNING,
@@ -1236,10 +1236,11 @@ def _shared_silences(states: dict[str, TopicHealthState], config: HealthConfig) 
     if len(steady) < 2:
         return []
     fastest = steady[0]
-    at_least = max(sec_to_ns(config.clock_jump_min_sec), fastest.interval_ns * config.clock_jump_multiplier)
+    minimum = sec_to_ns(config.clock_jump_min_sec, bound="min")
+    at_least = fastest.interval_ns * config.clock_jump_multiplier
     issues = []
     for length, start, end, *_ in fastest.gaps.listed():
-        if not at_most(at_least, length):
+        if length < minimum or not at_most(at_least, length):
             continue
         # The others must have a gap over the same time; a topic too slow to tell doesn't count.
         others = [s for s in steady[1:]

@@ -197,6 +197,18 @@ class TestColumnSelection:
         assert numeric_columns(schema) == ["q.0"] and other_columns(schema) == {}
         assert numeric_columns(pl.Schema({"timestamp": pl.Float64})) == ["timestamp"]
 
+    def test_clock_quality_is_signal(self, tmp_dir, fake_lerobot):
+        from resurrector.core.lerobot_export import export_lerobot
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        kind = ("lab_msgs/msg/Timing", "uint64 timestamp_sample\nuint8 timestamp_valid\nint32 timestamp_error\n")
+        path = write_typed_bag(tmp_dir / "timing.mcap", {"/servo": kind}, [
+            (i * 10**9, "/servo", {"timestamp_sample": 100 + i, "timestamp_valid": i, "timestamp_error": -i})
+            for i in range(2)])
+        result = export_lerobot([BagFrame(path)], None, tmp_dir / "lr", fps=1)
+        assert result.state_names == ["servo/timestamp_valid", "servo/timestamp_error"]
+        assert [f["observation.state"].tolist() for f in fake_lerobot.frames] == [[0, 0], [1, -1]]
+
 
 class TestToRgb:
     def test_gray_to_three_channels(self):
@@ -532,6 +544,23 @@ class TestEpisodeRange:
 
 class TestSeveralBags:
     times = [i / 30 for i in range(31)]
+
+    @pytest.mark.parametrize("text_first", [True, False])
+    def test_each_episode_lists_its_own_skipped_topics(self, tmp_dir, fake_lerobot, text_first):
+        from resurrector.core.lerobot_export import export_lerobot
+        from resurrector.core.output_folder import read_listing
+        from tests.fixtures.typed_bag import FLOAT, TEXT, write_typed_bag
+
+        rows = [(i * 10**9, "/arm", {"data": float(i)}) for i in range(2)]
+        plain = write_typed_bag(tmp_dir / "plain.mcap", {"/arm": FLOAT}, rows)
+        labeled = write_typed_bag(tmp_dir / "labeled.mcap", {"/arm": FLOAT, "/note": TEXT},
+                                  [*rows, (0, "/note", {"data": "go"})])
+        bags = [labeled, plain] if text_first else [plain, labeled]
+        result = export_lerobot([BagFrame(p) for p in bags], None, tmp_dir / "lr", fps=1)
+        assert (result.episodes, result.frames) == (2, 4)
+        listing = read_listing(result.path)
+        assert set(listing["topics"]) == {"/arm", "/note"}
+        assert listing["skipped_topics"] == [{"topic": "/note", "reason": "no numeric fields", "bag": "labeled.mcap"}]
 
     def test_bags_that_differ_are_refused_before_encoding(self, tmp_dir, fake_lerobot):
         """Would catch: minutes of video encoding for the first bags, then

@@ -38,7 +38,7 @@ from resurrector.core.units import number, whole_number
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
 from resurrector.ingest.parser import BagMetadata, TopicInfo
-from resurrector.ingest.scanner import ScannedFile, recording_ctime_ns, recording_mtime_ns, recording_size
+from resurrector.ingest.scanner import FINGERPRINT_BYTES, ScannedFile, recording_ctime_ns, recording_mtime_ns, recording_size
 
 logger = logging.getLogger("resurrector.ingest.indexer")
 
@@ -324,6 +324,21 @@ def _write_bag(
     return bag_id
 
 
+def _recording_changed(
+    scanned: ScannedFile, fingerprint: str, mtime: float, ctime_ns: int | None, digest: str | None,
+) -> bool:
+    """Can frames or a digest in this entry belong to a previous copy?"""
+    if fingerprint != scanned.fingerprint:
+        return True
+    if digest and scanned.sha256_full:
+        return digest != scanned.sha256_full
+    if mtime == scanned.mtime and ctime_ns == scanned.ctime_ns:
+        return False
+    # For a small file the fingerprint covers every byte. For a ROS 2
+    # folder it covers only metadata.yaml, regardless of the folder size.
+    return scanned.size_bytes > FINGERPRINT_BYTES or scanned.path.is_dir()
+
+
 def _scored_by(score: int | None, ctime_ns: int | None) -> str | None:
     """What ``bag_scores.scored_by`` says of a bag: this version, the score
     it gave or "damaged", and which file that was, by its change time. Another
@@ -345,6 +360,7 @@ def _scored_by(score: int | None, ctime_ns: int | None) -> str | None:
 _BAGS = ("(SELECT bags.*, CASE WHEN bags.health_score IS NULL THEN s.damage END AS damage, "
          "try_cast(split_part(s.scored_by, ':', -1) AS BIGINT) AS scored_ctime_ns "
          "FROM bags LEFT JOIN bag_scores s ON s.bag_id = bags.id)")
+_INDEXED_COPY = f"SELECT id, fingerprint, path, mtime, scored_ctime_ns, sha256_full FROM {_BAGS}"
 
 
 def search_terms(query: str) -> list[str]:
@@ -590,7 +606,7 @@ class BagIndex:
 
         with self._lock:
             row = self.conn.execute(
-                "SELECT b.id, b.health_score, s.scored_by FROM bags b JOIN bag_scores s ON s.bag_id = b.id "
+                "SELECT b.id, b.health_score, s.scored_by, b.sha256_full FROM bags b JOIN bag_scores s ON s.bag_id = b.id "
                 "WHERE b.path = ? AND b.fingerprint = ? AND b.mtime = ?",
                 [str(scanned.path), scanned.fingerprint, scanned.mtime]).fetchone()
             if row is None or row[2] is None or row[2] != _scored_by(row[1], scanned.ctime_ns):
@@ -601,6 +617,8 @@ class BagIndex:
                     [row[0], sorted(IMAGE_TOPIC_TYPES)]).fetchone():
                 return False
             if scanned.sha256_full is not None:
+                if row[3] is not None and row[3] != scanned.sha256_full:
+                    return False
                 self.conn.execute("UPDATE bags SET sha256_full = ? WHERE id = ?", [scanned.sha256_full, row[0]])
             return True
 
@@ -617,13 +635,13 @@ class BagIndex:
         """Insert or update a bag in the index. Returns the bag ID.
 
         A bag that was moved or renamed keeps its ID, and with it its tags,
-        notes, frame embeddings and place in datasets. So does one that grew
+        notes and place in datasets. So does one that grew
         or was recorded again under the same name, unless the index knows
-        what is there now under another name.
+        what is there now under another name. Cached frames require matching
+        contents or unchanged file times.
         """
         with _upsert_lock, self._lock:
-            here = self.conn.execute(
-                "SELECT id, fingerprint, path FROM bags WHERE path = ?", [str(scanned.path)]).fetchone()
+            here = self.conn.execute(f"{_INDEXED_COPY} WHERE path = ?", [str(scanned.path)]).fetchone()
             moved = None if here and here[1] == scanned.fingerprint else self._moved_from(scanned)
             existing = moved or here
             bag_id = existing[0] if existing else next_id(self.conn, "bag_id_seq", "bags")
@@ -638,11 +656,12 @@ class BagIndex:
             try:
                 if not here or moved:
                     self._datasets_follow(moved[2] if moved else None, scanned)
-                if existing and existing[1] != scanned.fingerprint:
+                if existing and _recording_changed(scanned, existing[1], *existing[3:]):
                     # Another recording at the same path, or one that grew:
                     # its frames aren't the ones these rows describe.
                     self.conn.execute("DELETE FROM frame_embeddings WHERE bag_id = ?", [bag_id])
                     self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
+                    self.conn.execute("UPDATE bags SET sha256_full = NULL WHERE id = ?", [bag_id])
                 self._write_bag(bag_id, scanned, metadata, is_new=not existing)
                 self.conn.commit()
             except BaseException:
@@ -653,13 +672,13 @@ class BagIndex:
                 raise
             return bag_id
 
-    def _moved_from(self, scanned: ScannedFile) -> tuple[int, str, str] | None:
-        """ID, fingerprint and path of the bag this file was before it was
+    def _moved_from(self, scanned: ScannedFile) -> tuple[int, str, str, float, int | None, str | None] | None:
+        """Index entry of the bag this file was before it was
         moved or renamed: the same recording at a path where there's no file
         any more, or another recording. One of the same name first, when
         copies of it are gone too."""
         same = self.conn.execute(
-            "SELECT id, fingerprint, path FROM bags WHERE fingerprint = ? AND (size_bytes = ? OR id IN "
+            f"{_INDEXED_COPY} WHERE fingerprint = ? AND (size_bytes = ? OR id IN "
             "(SELECT bag_id FROM bag_scores WHERE scored_by LIKE '%:unreadable:%')) "  # its size is of what is there now
             "ORDER BY id", [scanned.fingerprint, scanned.size_bytes]).fetchall()
         gone = [row for row in same if not _is_at(row[2], scanned.fingerprint)]

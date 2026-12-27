@@ -1754,7 +1754,7 @@ def benchmark(
         table.add_column("Status", no_wrap=True)
         for c in report.checks:
             base_str = "—" if c.baseline is None else _number(c.baseline)
-            pct_str = "—" if c.delta_pct is None else f"{c.delta_pct * 100:+.1f}%"
+            pct_str = "—" if c.delta_pct is None else _benchmark_change(c)
             status = (
                 "[red]REGRESSED[/red]" if c.regressed
                 else ("[dim]no baseline[/dim]" if c.baseline is None else "[green]ok[/green]")
@@ -1777,9 +1777,18 @@ def benchmark(
         raise typer.Exit(code=1)
 
 
+def _benchmark_change(c) -> str:
+    """Don't print a failure as exactly the allowed percentage."""
+    pct = c.delta_pct * 100
+    shown = f"{pct:+.1f}"
+    if c.regressed and abs(float(shown)) <= c.tolerance * 100:
+        return f"{'>' if c.delta > 0 else '<'}{(1 if c.delta > 0 else -1) * c.tolerance * 100:+g}%"
+    return f"{shown}%"
+
+
 def _regression(c) -> str:
     """A regressed metric in one line: ``rate:/imu/data is 35, was 100 (-65.0%, allowed 10%)``."""
-    change = "" if c.delta_pct is None else f" ({c.delta_pct * 100:+.1f}%, allowed {c.tolerance * 100:g}%)"
+    change = "" if c.delta_pct is None else f" ({_benchmark_change(c)}, allowed {c.tolerance * 100:g}%)"
     return f"{c.name} is {_number(c.current)}, was {_number(c.baseline)}{change}"
 
 

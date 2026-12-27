@@ -1251,7 +1251,10 @@ def _empty_here(bf: BagFrame, info, missing: list[str], s_ns: int, stop_ns: int)
     if declared:
         left = _left_out(bf, info.name, s_ns, stop_ns, scan=False)  # there, but too long for a table
         declared = {f: t for f, t in declared.items() if f.rpartition(".")[0] not in left}
-    return {f: {"bool": pl.Boolean, "string": pl.Utf8}.get(t, pl.Float64) for f, t in declared.items()}
+    # Bit masks on integer fields must work even in a window of only nulls.
+    types = {"bool": pl.Boolean, "string": pl.Utf8, "float32": pl.Float64,
+             "float64": pl.Float64, "uint64": pl.UInt64}
+    return {f: types.get(t, pl.Int64) for f, t in declared.items()}
 
 
 def _note_empty(out: dict[str, Any], empty: dict[str, Any]) -> None:
@@ -2333,13 +2336,6 @@ _ROW_WISE_PL = {"col", "lit", "when", "min_horizontal", "max_horizontal", "sum_h
                 "mean_horizontal", "any_horizontal", "all_horizontal"}
 _PL_DTYPES = {"Float32", "Float64", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16",
               "UInt32", "UInt64", "Boolean", "Utf8", "String"}
-_ROW_WISE_METHODS = {
-    "abs", "sqrt", "pow", "exp", "log", "log10", "sin", "cos", "tan", "sign", "round", "floor",
-    "ceil", "clip", "cast", "alias", "is_null", "is_not_null", "is_nan", "is_not_nan",
-    "is_finite", "is_infinite", "is_between", "is_in", "fill_nan", "not_", "and_", "or_",
-    "xor", "eq", "ne", "lt", "le", "gt", "ge", "add", "sub", "mul", "truediv", "floordiv",
-    "mod", "neg", "then", "otherwise", "when",
-}
 
 
 _WORDS = {"true": True, "false": False, "null": None, "none": None}
@@ -2438,7 +2434,7 @@ class _NoNaN:
     def __init__(self) -> None:
         self.found: list = []  # one mask per compared value of the current chunk
 
-    def wrap(self, side):
+    def wrap(self, side, positions=None):
         import polars as pl
 
         if not isinstance(side, pl.Expr):
@@ -2451,7 +2447,7 @@ class _NoNaN:
                 return values
             nan = values.is_nan().fill_null(False)
             if nan.any():
-                self.found.append(nan)
+                self.found.append((nan, positions))
                 return values.fill_nan(None)
             return values
 
@@ -2460,24 +2456,28 @@ class _NoNaN:
     def skipped(self, matched) -> int:
         """How many of the chunk's messages had a NaN in a comparison and aren't in ``matched``
         (``x.is_nan() | (x > 1)`` holds for them); resets for the next chunk."""
-        masks, self.found = [m for m in self.found if len(m) == len(matched)], []
-        if not masks:
+        if not self.found:
             return 0
-        some = masks[0]
-        for m in masks[1:]:
-            some = some | m
-        return int((some & ~matched).sum())
+        import numpy as np
+
+        some = np.zeros(len(matched), dtype=bool)
+        for mask, positions in self.found:
+            if positions is None and len(mask) == len(matched):
+                some |= mask.to_numpy()
+            elif positions is not None and len(mask) == len(positions):
+                some[positions] |= mask.to_numpy()
+        self.found.clear()
+        return int((some & ~matched.to_numpy()).sum())
 
 
-def _compile_row_wise(where: str, nan: _NoNaN, schema=None):
-    """The checked expression for ``where``, and the fields it names. To run
-    it, compile it with the ``schema`` of the table."""
+def _compile_row_wise(where: str, nan: _NoNaN):
+    """The checked code for ``where`` and the fields it names."""
     import ast
 
     import polars as pl
 
     from resurrector.core.transforms import (
-        TOO_DEEP, compile_expression, make_expression, validate_polars_expression,
+        ROW_WISE_METHODS, TOO_DEEP, compile_expression, make_expression, validate_polars_expression,
     )
 
     if not where.strip():
@@ -2495,7 +2495,7 @@ def _compile_row_wise(where: str, nan: _NoNaN, schema=None):
                 if node.attr not in _ROW_WISE_PL and node.attr not in _PL_DTYPES:
                     raise ToolError("bad_expression", f"pl.{node.attr} isn't allowed in find_events.",
                                     hint=f"Allowed: pl.{', pl.'.join(sorted(_ROW_WISE_PL))} and dtype names.")
-            elif node.attr not in _ROW_WISE_METHODS:
+            elif node.attr not in ROW_WISE_METHODS:
                 raise ToolError(
                     "bad_expression",
                     f".{node.attr}() isn't one of the methods find_events runs. It reads the topic in chunks, "
@@ -2508,13 +2508,14 @@ def _compile_row_wise(where: str, nan: _NoNaN, schema=None):
                       and not a.value.startswith("^") and a.value != "*"]
 
     try:
-        expr, _ = make_expression(compile_expression(tree), schema, no_nan=nan.wrap)
+        code = compile_expression(tree)
+        expr, _ = make_expression(code, None, no_nan=nan.wrap)
     except Exception as e:  # noqa: BLE001
         raise ToolError("bad_expression", f"{type(e).__name__}: {e}", hint=_WHERE_HINT) from e
     if not isinstance(expr, pl.Expr):
         raise ToolError("bad_expression", "`where` names no field, so it is the same for every message.",
                         hint=_WHERE_HINT)
-    return expr, list(dict.fromkeys(names))
+    return code, list(dict.fromkeys(names))
 
 
 @_tool(read_only=True, long_running=True, trim_hint=lambda key, kept, result: (
@@ -2541,13 +2542,14 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     import polars as pl
 
     from resurrector.core.streaming import for_expression
+    from resurrector.core.transforms import make_expression
 
     ctx = _ctx()
     bf = _open_bag(bag)
     info = _topic_info(bf, topic)
     _check_decodable(bf, [topic])
     nan = _NoNaN()
-    expr, names = _compile_row_wise(where, nan)
+    code, names = _compile_row_wise(where, nan)
     s, e, s_ns, stop_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
@@ -2556,7 +2558,7 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     if not math.isfinite(min_duration_ms) or min_duration_ms < 0:
         raise ToolError("invalid_arguments", "min_duration_ms must be finite and nonnegative.",
                         "Use 0 to include single-message events.")
-    min_ns = ms_to_ns(min_duration_ms)
+    min_ns = ms_to_ns(min_duration_ms, bound="min")
 
     events: list[dict[str, Any]] = []
     total = 0
@@ -2585,10 +2587,11 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
             ctx.tick(seen, info.message_count, "find_events")
             seen += chunk.height
             table = for_expression(chunk)
-            if schema != chunk.schema:
-                schema = chunk.schema
-                expr, names = _compile_row_wise(where, nan, schema)
             try:
+                if schema != chunk.schema:
+                    expr, needs = make_expression(code, chunk.schema, no_nan=nan.wrap, table=chunk)
+                    # Another chunk can have the same types but a different range.
+                    schema = None if needs.checked_values else chunk.schema
                 # A scalar predicate still describes every message in the chunk.
                 mask_s = table.select("timestamp_ns", expr.alias("_m"))["_m"]
             except (Exception, pl.exceptions.PanicException) as ex:  # noqa: BLE001
@@ -2749,7 +2752,7 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
                         hint="It is in seconds from the bag's first message, not wall-clock time.")
     t_ns = bf.metadata.start_time_ns + sec_to_ns(time_sec)
     try:
-        w_ns = sec_to_ns(number("window_sec", window_sec))
+        w_ns = sec_to_ns(number("window_sec", window_sec), bound="max")
     except ValueError as e:
         raise ToolError("invalid_arguments", f"{e}.", hint="It is seconds either side of time_sec; 2 is the default.") from None
     arr, frame_ns = read_nearest_frame(bf.path, topic, t_ns, w_ns)

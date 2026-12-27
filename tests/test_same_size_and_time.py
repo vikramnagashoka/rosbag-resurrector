@@ -8,6 +8,7 @@ a damaged copy kept its 100/100, whatever you scanned.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import struct
 import sys
@@ -152,19 +153,47 @@ def test_a_good_copy_of_an_unreadable_bag_is_offered_a_scan(tmp_path, client):
     assert "Indexed 1 of 1" in cli("scan", path).stdout and "100/100" in cli("list").stdout
 
 
-@pytest.mark.parametrize("keeps_time", [True, False], ids=["cp -p", "cp"])
-def test_the_frames_and_the_hash_are_the_ones_of_the_file_that_is_there(tmp_path, client, keeps_time):
-    """Would catch: a repaired camera topic without the frames of the part that was damaged, and
-    ``--full-hash`` giving the hash of the damaged file for the good one."""
-    path, kind = tmp_path / "cam.mcap", "sensor_msgs/msg/Image"
+def camera(path, shift=0):
+    kind = "sensor_msgs/msg/Image"
     with open(path, "wb") as f:
         w = Writer(f, compression=CompressionType.NONE, chunk_size=200_000)
         w.start(profile="ros2", library="test")
         cam = w.register_channel("/cam", "cdr", w.register_schema(kind, "ros2msg", DEFINITIONS[kind].encode()))
         for i in range(100):
-            t = START + i * 10**8
+            t = START + i * 10**8 - (shift if i == 64 else 0)
             w.add_message(cam, log_time=t, publish_time=t, data=raw_msg("rgb8", bytes([i]) * 30_000, 300, h=100, w=100))
         w.finish()
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("moved", [False, True])
+def test_healthy_copy_with_a_different_frame_time(tmp_path, full, moved):
+    path = tmp_path / "cam.mcap"
+    camera(path)
+    assert cli("scan", path, "--full-hash").exit_code == 0
+    before = path.stat()
+    prefix = path.read_bytes()[:1 << 20]
+    if moved:
+        path = path.rename(tmp_path / "renamed.mcap")
+    camera(path, shift=5_000_000)
+    put(path, path.read_bytes(), before)
+    assert path.read_bytes()[:1 << 20] == prefix
+    assert cli("scan", path, *(["--full-hash"] if full else [])).exit_code == 0
+    index = BagIndex()
+    try:
+        [(bag_id, sha)] = index.conn.execute("SELECT id, sha256_full FROM bags").fetchall()
+        assert sha == (hashlib.sha256(path.read_bytes()).hexdigest() if full else None)
+        assert index.get_frame_timestamp(bag_id, "/cam", 64) == START + 64 * 10**8 - 5_000_000
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("keeps_time", [True, False], ids=["cp -p", "cp"])
+def test_the_frames_and_the_hash_are_the_ones_of_the_file_that_is_there(tmp_path, client, keeps_time):
+    """Would catch: a repaired camera topic without the frames of the part that was damaged, and
+    ``--full-hash`` giving the hash of the damaged file for the good one."""
+    path = tmp_path / "cam.mcap"
+    camera(path)
 
     def known():
         index = BagIndex()

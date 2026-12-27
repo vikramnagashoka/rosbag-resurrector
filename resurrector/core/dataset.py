@@ -65,7 +65,7 @@ class BagRef:
         BagRef(path="session_001.mcap")
         BagRef(path="long_run.mcap", topics=["/imu/data"], start_time="10s", end_time="60s")
     """
-    path: str
+    path: str | os.PathLike[str]
     topics: list[str] | None = None  # None = all topics
     start_time: str | float | None = None  # time slice start
     end_time: str | float | None = None  # time slice end
@@ -374,7 +374,7 @@ class DatasetManager:
         _check_given(bag_refs, sync_config, metadata)
         topics = topic_list(topics)
         action_topics = topic_list(action_topics, "action_topics", may_be_empty=True) or []
-        bag_refs = [replace(br, topics=topic_list(br.topics)) for br in bag_refs]
+        bag_refs = [replace(br, path=os.fspath(br.path), topics=topic_list(br.topics)) for br in bag_refs]
         # Each of these would otherwise be stored and fail only at export.
         missing = [br.path for br in bag_refs if not user_path(br.path).exists()]
         format_ok = export_format in EXPORT_FORMATS
@@ -914,7 +914,8 @@ def changed_since(ref: dict[str, Any], now: dict[str, Any] | None = None) -> str
 
 def _file_state(ref: dict[str, Any]) -> str | None:
     """``"missing"``, ``"changed"`` (:func:`_check_unchanged` refuses it) or
-    None, for lists: a file with the recorded size and time isn't read."""
+    None, for lists. A copy can preserve the size and modification time.
+    Skip the fingerprint only when the system's change time agrees too."""
     from resurrector.ingest.indexer import is_missing
 
     path = Path(ref["path"])
@@ -922,7 +923,8 @@ def _file_state(ref: dict[str, Any]) -> str | None:
         return "missing"
     try:
         now = path.stat()
-        if path.is_file() and (now.st_size, now.st_mtime_ns) == (ref.get("size"), ref.get("mtime_ns")):
+        if (path.is_file() and now.st_ctime_ns == ref.get("ctime_ns")
+                and (now.st_size, now.st_mtime_ns) == (ref.get("size"), ref.get("mtime_ns"))):
             return None
         return "changed" if changed_since(ref) == "replaced" else None
     except OSError:  # one this user may not read

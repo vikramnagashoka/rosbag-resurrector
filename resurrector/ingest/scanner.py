@@ -48,8 +48,8 @@ class ScannedFile:
 
     The ``fingerprint`` field is a fast change-detection hash computed
     from the first 1 MB plus the file size — NOT a real cryptographic
-    digest of the file's full contents. Bag files are typically large
-    and write-once, so the fingerprint is enough for cache invalidation.
+    digest of the file's full contents. Two copies with identical
+    fingerprints can have different frames beyond that prefix.
     Users who need a real SHA256 (reproducibility, supply-chain audit)
     must opt in via ``resurrector scan --full-hash``, which populates
     ``sha256_full`` in the index.
@@ -73,6 +73,9 @@ class ScannedFile:
         return "unknown"
 
 
+FINGERPRINT_BYTES = 1024 * 1024
+
+
 def _fingerprint_fast(path: Path, chunk_size: int = 8192) -> str:
     """Compute a fast change-detection fingerprint.
 
@@ -86,10 +89,9 @@ def _fingerprint_fast(path: Path, chunk_size: int = 8192) -> str:
     """
     h = hashlib.sha256()
     bytes_read = 0
-    max_bytes = 1024 * 1024  # 1 MB
     with open(path, "rb") as f:
-        while bytes_read < max_bytes:
-            chunk = f.read(chunk_size)
+        while bytes_read < FINGERPRINT_BYTES:
+            chunk = f.read(min(chunk_size, FINGERPRINT_BYTES - bytes_read))
             if not chunk:
                 break
             h.update(chunk)

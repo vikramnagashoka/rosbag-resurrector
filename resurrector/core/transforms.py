@@ -21,7 +21,7 @@ from typing import Any, Iterable, Iterator
 import numpy as np
 import polars as pl
 
-from resurrector.core.streaming import as_floats, concat_chunks, first_whole, fitting, for_expression, kept_beside
+from resurrector.core.streaming import as_floats, concat_chunks, fitting, for_expression, kept_beside
 from resurrector.core.units import number
 from resurrector.ingest.parser import flatten_into
 
@@ -319,7 +319,14 @@ def apply_transform(
 
     param = _param(op, params)
     s = df.get_column(column)
-    s = as_floats(s, less=first_whole(s) if op == "derivative" else 0)
+    if op == "derivative" and s.dtype.is_integer():
+        # Subtract each adjacent pair before rounding. A fixed origin would
+        # lose small steps on the far side of a counter reset.
+        s = s.cast(pl.Int128).diff().cast(pl.Float64)
+    else:
+        s = as_floats(s)
+        if op == "derivative":
+            s = s.diff()
 
     if op == "abs":
         return s.abs().alias(f"abs({column})")
@@ -357,7 +364,7 @@ def apply_transform(
             deriv = np.full_like(x, np.nan)
             dt = np.diff(t_ns)
             later = np.flatnonzero(dt > 0)
-            deriv[later + 1] = np.diff(x)[later] / (dt[later] / 1e9)
+            deriv[later + 1] = x[later + 1] / (dt[later] / 1e9)
             return pl.Series(f"d({column})/dt", deriv)
         # integral: cumulative trapezoid over the values there are, so one NaN
         # doesn't make the rest of the sum NaN.
@@ -557,6 +564,28 @@ def _is_plain(name) -> bool:
 _ADD_UP = {"sum", "cum_sum", "rolling_sum", "rolling_sum_by", "dot", "sum_horizontal", "mean_horizontal"}
 
 
+ROW_WISE_METHODS = {
+    "abs", "sqrt", "pow", "exp", "log", "log10", "sin", "cos", "tan", "sign", "round", "floor",
+    "ceil", "clip", "cast", "alias", "is_null", "is_not_null", "is_nan", "is_not_nan",
+    "is_finite", "is_infinite", "is_between", "is_in", "fill_nan", "not_", "and_", "or_",
+    "xor", "eq", "ne", "lt", "le", "gt", "ge", "add", "sub", "mul", "truediv", "floordiv",
+    "mod", "neg", "then", "otherwise", "when",
+}
+
+
+@functools.lru_cache(maxsize=128)
+def _power_limit(degree: int) -> int:
+    """Largest magnitude whose positive power fits in a signed Int128."""
+    low, high = 0, 1 << ((127 + degree - 1) // degree)
+    while high - low > 1:
+        mid = (low + high) // 2
+        if mid**degree < 2**127:
+            low = mid
+        else:
+            high = mid
+    return low
+
+
 class _Numbers:
     """What an expression from :func:`whole_numbers_dont_wrap` calls, for a
     table whose columns have the types ``own`` before
@@ -564,11 +593,16 @@ class _Numbers:
     known yet, and only what the expression says is checked.
 
     A whole number is worked out in 128 bits. ``most`` keeps how large each
-    can get, from the types of the columns it is made of; where 128 bits may
-    not be enough (the square of a clock time, summed), it is a float.
+    can get. If the types alone can't prove a product fits, check the
+    operands before falling back to a float. This matters for a small value
+    in a UInt64 column and for Int64 columns inferred from smaller types.
     """
 
-    def __init__(self, own, nan: bool = True):
+    def __init__(self, own, nan: bool = True, table: pl.DataFrame | None = None):
+        self.table = table
+        self.split: pl.Series | None = None
+        self.row_wise = True
+        self.checked_values = False  # the expression cannot be reused on another table
         self.nan = nan  # whether a column can hold one; arithmetic can make one either way
         self.own = None if own is None else dict(own)
         self.columns = for_expression(pl.LazyFrame(schema=own or {}))
@@ -612,6 +646,40 @@ class _Numbers:
             names = value.meta.root_names()
             kinds = [t for n, t in self.own.items() if t.is_integer() and (n in names or not names)]
         return max((_largest(t) for t in kinds), default=0)
+
+    def measured(self, side) -> int:
+        """Tighten a bound only where a type's full range could overflow."""
+        if not isinstance(side, pl.Expr):
+            return self.largest(side)
+        self.checked_values = True
+        if self.table is None:
+            return self.largest(side)
+        column = self.column(side)
+        if column is not None:
+            values = [self.table[column]]
+        else:
+            # Measure the operand itself: (counter - start) can be small
+            # despite a large bound for each term.
+            ready = for_expression(self.table.lazy(), self.beside)
+            values = ready.select(side).collect(engine="in-memory").get_columns()
+        return max((max(abs(v.min() or 0), abs(v.max() or 0)) for v in values), default=0)
+
+    def some_fit(self, too_large: pl.Expr) -> bool:
+        """Check the bound on each row. Remember the first operation
+        that needs different arithmetic on different rows.
+        """
+        if self.table is None or not self.row_wise:
+            return False
+        ready = for_expression(self.table.lazy(), self.beside)
+        flags = ready.select(too_large.fill_null(False)).collect(engine="in-memory")
+        if flags.width != 1 or flags.height != self.table.height:
+            return False
+        mask = flags.to_series()
+        if not mask.any():
+            return True
+        if self.split is None and not mask.all():
+            self.split = mask
+        return False
 
     def keep(self, made, largest: int, kinds: list | None = None):
         self.most[id(made)] = made, largest
@@ -680,6 +748,8 @@ class _Numbers:
     # What the expression does.
 
     def called(self, of, name: str, /, *args, **given):
+        if name not in ROW_WISE_METHODS and not (of is pl and name in _SAFE_PL_NAMES):
+            self.row_wise = False
         if name == "rolling":
             return self.rolling(of, *args, **given)
         if name == "exclude" and self.own is not None:
@@ -730,6 +800,22 @@ class _Numbers:
             return self.keep(do(a, b), 0, [pl.Float64] if real else None)
         most = self.largest(a), self.largest(b)
         largest = most[0] * most[1] if name == "mul" else most[0] if name == "floordiv" else sum(most)
+        if name == "mod":
+            largest = most[1]
+        if largest >= 2**127 and name in ("mul", "add", "sub"):
+            left, right = self.measured(a), self.measured(b)
+            largest = left * right if name == "mul" else left + right
+            if largest >= 2**127 and self.table is not None and max(most) < 2**127:
+                # The two largest values need not occur on the same row.
+                x, y = (self.wide(v) if isinstance(v, pl.Expr) else pl.lit(v, pl.Int128) for v in (a, b))
+                limit = pl.lit(2**127 - 1, pl.Int128)
+                if name == "mul":
+                    overflow = x.abs() > limit // y.abs()
+                else:
+                    same_sign = (x < 0) == (y < 0)
+                    overflow = (same_sign if name == "add" else ~same_sign) & (x.abs() > limit - y.abs())
+                if self.some_fit(overflow):
+                    largest = 2**127 - 1
         if largest >= 2**127:
             return do(self.real(a), self.real(b))
         kinds = [pl.Int128] if self.whole(a) or self.whole(b) else [pl.Boolean] if name in _BIT_OPS.values() else None
@@ -745,6 +831,12 @@ class _Numbers:
             return base ** exponent
         if type(exponent) is int and 0 <= exponent < 127:
             largest = self.largest(base) ** exponent
+            if largest >= 2**127:
+                largest = self.measured(base) ** exponent
+            if largest >= 2**127 and self.table is not None:
+                limit = pl.lit(_power_limit(exponent), pl.Int128)
+                if self.some_fit(self.wide(base).abs() > limit):
+                    largest = 2**127 - 1
             if largest < 2**127:
                 return self.keep(self.wide(base) ** exponent, largest, [pl.Int128])
         return self.real(base) ** self.real(exponent)
@@ -765,20 +857,42 @@ def _largest(kind) -> int:
     return 2**bits - 1 if kind.is_unsigned_integer() else 2 ** (bits - 1)
 
 
-def make_expression(code, own, no_nan=None, nan: bool = True) -> tuple[Any, _Numbers]:
+def make_expression(
+    code, own, no_nan=None, nan: bool = True, table: pl.DataFrame | None = None, positions: np.ndarray | None = None,
+    *, inputs: dict[str, pl.Expr] | None = None,
+) -> tuple[Any, _Numbers]:
     """What the code from :func:`compile_expression` stands for, on a table whose columns have the types
     ``own``, and what it needs of :func:`~resurrector.core.streaming.for_expression` (``beside``).
 
     ``own=None`` checks what the expression says by itself. ``no_nan`` makes
     NaN null on each side of a comparison; without one, :meth:`_Numbers.no_nan` does.
-    ``nan``: whether the columns can hold one.
+    ``nan``: whether the columns can hold one. ``positions`` gives the original
+    row numbers when evaluating one group of a chunk.
     """
-    n = _Numbers(own, nan)
-    return eval(code, {  # noqa: S307 - validate_polars_expression let it through
-        "__builtins__": {}, "pl": pl, "_no_nan": no_nan or n.no_nan, "_worked": n.worked, "_power": n.power,
+    n = _Numbers(own, nan, table)
+    clean = n.no_nan if no_nan is None else lambda side: no_nan(side, positions)
+    expr = eval(code, {  # noqa: S307 - validate_polars_expression let it through
+        "__builtins__": {}, "pl": pl, "_no_nan": clean, "_worked": n.worked, "_power": n.power,
         "_minus": n.minus, "_called": n.called, "_float": n.as_float, "_own": n.as_recorded, "_time": n.time,
         "_ordered": n.ordered, "_columns": n.columns_of, "_selected": n.selected,
-    }, {}), n
+    }, inputs or {})
+    if n.split is not None and n.row_wise:
+        # Re-evaluate each group independently, including the rest of the
+        # predicate. Different operands can overflow on different rows.
+        groups = []
+        for mask in (n.split, ~n.split):
+            rows = table.filter(mask)
+            selected = np.flatnonzero(mask) if positions is None else positions[mask.to_numpy()]
+            part, needs = make_expression(code, own, no_nan=no_nan, nan=nan, table=rows, positions=selected)
+            ready = for_expression(rows.lazy(), needs.beside)
+            values = ready.select(part).collect(engine="in-memory")
+            if values.width != 1 or values.height != rows.height:
+                return expr, n
+            groups.append(values)
+        order = np.empty(table.height, dtype=np.int64)
+        order[np.concatenate([np.flatnonzero(n.split), np.flatnonzero(~n.split)])] = np.arange(table.height)
+        expr = pl.lit(pl.concat(groups, how="vertical_relaxed").to_series().gather(order))
+    return expr, n
 
 
 def compile_expression(tree):
@@ -878,7 +992,7 @@ def apply_polars_expression(
     NaN matches no comparison: ``pl.col("x") > 0.9`` is null for it, and
     ``pl.col("x").is_nan()`` finds it. Whole numbers are worked out in 128
     bits, and the result has that type when 64 don't hold it. Where 128
-    might not hold it (a product of a column, a power of 3 and more), it's a
+    might not hold it (a product of a column, a large power), it's a
     float.
 
     Raises ``ValueError`` if the expression uses a forbidden name or the
@@ -886,10 +1000,33 @@ def apply_polars_expression(
     ``AttributeError`` — those are wrapped so the API can return clean
     400 responses.
     """
-    code = compile_expression(validate_polars_expression(expr_str))
+    import ast
+
+    tree = validate_polars_expression(expr_str)
+    code = compile_expression(tree)
 
     try:
-        expr, needs = make_expression(code, df.schema)
+        expr, needs = make_expression(code, df.schema, table=df)
+        if needs.split is not None and not needs.row_wise:
+            # Reduce the reassembled predicate even if the summary is
+            # aliased or compared. compile_expression has already validated
+            # and rewritten method calls as _called(operand, method, ...).
+            inputs = {}
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and node.func.id == "_called" and isinstance(node.args[1], ast.Constant)
+                        and node.args[1].value in {"sum", "min", "max", "mean", "median", "any", "all", "count"}):
+                    continue
+                operand = node.args[0]
+                part = compile(ast.Expression(operand), "<expression>", "eval")
+                value, used = make_expression(part, df.schema, table=df)
+                if used.split is not None and used.row_wise:
+                    key = f"_input{len(inputs)}"
+                    inputs[key] = value
+                    node.args[0] = ast.copy_location(ast.Name(key, ast.Load()), operand)
+            if inputs:
+                code = compile(tree, "<expression>", "eval")
+                expr, needs = make_expression(code, df.schema, table=df, inputs=inputs)
         # Lazily, the columns that the expression doesn't use are left as they are.
         # Polars 2's own choice, "streaming", adds up in the order its threads
         # end: the last digits of a mean or a sum differ from run to run.
@@ -970,17 +1107,23 @@ def _checked(expr_str: str):
 
 
 @functools.lru_cache(maxsize=256)
-def _expression(expr_str: str, columns: tuple, nan: bool) -> tuple[Any, Any]:
+def _expression(expr_str: str, columns: tuple, nan: bool):
     """What a filter's text stands for, and what makes a message's table the one for it. Kept:
     with an ``.is_in()`` of 2,000 values, making it takes 80 times as long as
     using it, and the bridge uses it for every message."""
     schema = dict(columns)
-    expr, needs = make_expression(_checked(expr_str), schema, nan=nan)
+    code = _checked(expr_str)
+    expr, needs = make_expression(code, schema, nan=nan)
+    if needs.checked_values:
+        def evaluate(table):
+            actual, required = make_expression(code, schema, nan=nan, table=table)
+            return for_expression(table, required.beside).select(actual)
+        return evaluate
     used = list(schema) if needs.every or not isinstance(expr, pl.Expr) else expr.meta.root_names()
     if not needs.beside and not any(schema[name].is_integer() for name in used if name in schema):
-        return expr, lambda table: table
+        return lambda table: table.select(expr)
     kept = [name for name in schema if name in used or name in needs.beside]
-    return expr, lambda table: for_expression(table.select(kept), needs.beside)
+    return lambda table: for_expression(table.select(kept), needs.beside).select(expr)
 
 
 def filter_message(
@@ -1010,8 +1153,8 @@ def filter_message(
     try:
         df = pl.DataFrame([row])
         nan = any(v != v for v in row.values())
-        expr, ready = _expression(expr_str, tuple(df.schema.items()), nan)
-        result_df = ready(df).select(expr)
+        evaluate = _expression(expr_str, tuple(df.schema.items()), nan)
+        result_df = evaluate(df)
     except (Exception, pl.exceptions.PanicException) as e:
         # Polars errors (column not found in this particular message,
         # type mismatch, malformed input) → fail-closed for THIS

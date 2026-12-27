@@ -101,6 +101,14 @@ class TestDatasetManager:
         assert len(ds["versions"]) == 1
         assert ds["versions"][0]["version"] == "1.0"
 
+    @pytest.mark.parametrize("sync", [None, SyncConfig()])
+    def test_a_path_object_with_one_topic(self, mgr, healthy_bag, tmp_dir, sync):
+        """The note about syncing a single topic looks the path up by name."""
+        mgr.create("ds")
+        mgr.create_version("ds", "v1", [BagRef(healthy_bag)], topics=["/imu/data"], sync_config=sync)
+        assert mgr.list_datasets()[0]["versions"][0]["bags"] == [str(healthy_bag)]
+        assert (mgr.export_version("ds", "v1", tmp_dir) / "imu_data.parquet").is_file()
+
     def test_a_list_of_versions_says_what_each_holds(self, mgr, healthy_bag):
         # Would catch: versions told apart by name and format only.
         mgr.create("myds")
@@ -907,6 +915,38 @@ class TestTimeRanges:
 
 
 class TestChangedBag:
+    def test_listing_and_export_agree_after_a_copy_with_the_same_time(self, mgr, tmp_dir):
+        import time
+
+        from mcap.writer import CompressionType
+        from mcap_ros2.writer import Writer
+
+        from resurrector.core.exceptions import BagChangedError
+
+        bag = tmp_dir / "a.mcap"
+
+        def record(value):
+            with Writer(str(bag), compression=CompressionType.NONE) as writer:
+                kind = writer.register_msgdef("std_msgs/msg/Float64", "float64 data\n")
+                writer.write_message("/a", kind, {"data": value}, log_time=10**9, publish_time=10**9)
+
+        record(1.0)
+        mgr.create("ds")
+        mgr.create_version("ds", "1", [BagRef(str(bag))])
+        before = bag.stat()
+        time.sleep(0.02)  # The change time can advance in 10 ms steps.
+        # Keep the size and modification time, as a copy with cp -p can.
+        for value, changed in ((2.0, True), (1.0, False)):
+            record(value)
+            os.utime(bag, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert bag.stat().st_size == before.st_size
+            assert mgr.list_datasets()[0]["versions"][0]["changed"] == ([str(bag)] if changed else [])
+            if changed:
+                with pytest.raises(BagChangedError):
+                    mgr.export_version("ds", "1", tmp_dir)
+            else:
+                assert (mgr.export_version("ds", "1", tmp_dir) / "a.parquet").is_file()
+
     def test_export_refuses_a_bag_that_is_not_the_one_recorded(self, mgr, healthy_bag, tmp_dir):
         """Would catch: version 1.0 exporting other data than it did last
         month, with a README that calls it reproducible."""

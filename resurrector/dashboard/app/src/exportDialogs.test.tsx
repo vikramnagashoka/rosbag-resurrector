@@ -4,7 +4,7 @@
 // accessibility wiring) is the real component.
 
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { api, ApiError, type Bag, type CapabilityMap, type SystemPaths } from './api'
 import { ErrorToastProvider } from './ErrorToast'
 import ClassicExportDialog from './components/ExportDialog'
@@ -157,6 +157,20 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     fireEvent.change(field, { target: { value: '/data/out' } })
     expect(exportButton().disabled).toBe(false)
     expect(screen.queryByText('Enter an output folder.')).toBeNull()
+  })
+
+  it('keeps the selected folder text steady while suggestions arrive', async () => {
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/bags/run_7.mcap' } as Bag)
+    vi.spyOn(api, 'getSystemPaths').mockResolvedValue({ output_base: '/data/bags' } as SystemPaths)
+    renderDialog(Dialog)
+    const field = screen.getByLabelText('Output directory')
+    fireEvent.focus(field)
+    await act(async () => {}) // both requests have resolved
+    expect(field).toHaveValue('./export')
+    fireEvent.change(field, { target: { value: '  ' } })
+    fireEvent.blur(field)
+    expect(field).toHaveValue('  ')
+    expect(exportButton()).toBeDisabled()
   })
 
   it('suggests a folder the dashboard may write', async () => {

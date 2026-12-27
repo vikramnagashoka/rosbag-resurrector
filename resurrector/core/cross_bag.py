@@ -35,7 +35,7 @@ import polars as pl
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import (
-    as_floats, concat_chunks, first_whole, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
+    as_floats, concat_chunks, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
     view_range,
 )
 from resurrector.core.topic_names import comma_note
@@ -161,75 +161,131 @@ def difference_of_bags(
         sides.reverse()
     (base, base_zero, _, (first, last)), (other, *_) = sides
     has_column = set()
-    zero_value = None  # taken off both sides before they become floats
 
     def chunks(view, zero: int, name: str) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        nonlocal zero_value
         for chunk in view.iter_chunks(chunk_size=50_000):
+            if not chunk.height:
+                continue
             kind = chunk.schema.get(column)
-            if chunk.height and kind is not None and (kind.is_numeric() or kind == pl.Boolean):
+            if kind is None or not (kind.is_numeric() or kind == pl.Boolean):
+                # A missing array element is a gap even if absent for a whole chunk.
+                v = np.full(chunk.height, np.nan)
+            else:
                 has_column.add(name)
-                if zero_value is None and chunk[column].null_count() < chunk.height:
-                    zero_value = first_whole(chunk[column])
-                v = as_floats(chunk[column], less=zero_value or 0).to_numpy()
-                yield chunk["timestamp_ns"].to_numpy() - zero, v
+                if kind.is_integer():
+                    # Python integers keep even a uint64 - int64 exact. Nulls
+                    # mustn't force the rest of the column through Float64.
+                    v = np.asarray(chunk[column].to_list(), dtype=object)
+                    if chunk[column].null_count():
+                        v[chunk[column].is_null().to_numpy()] = np.nan
+                else:
+                    v = as_floats(chunk[column]).to_numpy()
+            yield chunk["timestamp_ns"].to_numpy() - zero, v
 
     # Interpolating across a silence would compare the other bag with values nobody recorded.
     gap = silence_ns(other) or np.inf
 
     def frames() -> Iterator[pl.DataFrame]:
-        for t, v, at in _interpolated(chunks(*sides[0][:3]), chunks(*sides[1][:3]), gap):
-            yield pl.DataFrame({"timestamp_ns": t, column: (v - at) if flip else (at - v)})
+        for t, _, delta in _interpolated(chunks(*sides[0][:3]), chunks(*sides[1][:3]), gap, difference=True):
+            yield pl.DataFrame({"timestamp_ns": t, "delta": -delta if flip else delta})
 
     t, v = stream_series(
         frames(), max_points=max(4, whole_number("max_points", max_points)), message_count=base.message_count,
         time_range=(first - base_zero, last - base_zero), gap_ns=silence_ns(base),
-    ).get(column, (np.array([], dtype=np.int64), np.array([])))
+    ).get("delta", (np.array([], dtype=np.int64), np.array([])))
     for _, _, name, _ in sides:
         if name not in has_column:
             raise ValueError(f"Bag {name!r} has no numbers in {column!r} on {topic!r}")
     return t / 1e9, v
 
 
-def _interpolated(base, other, gap: float) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """``base``'s chunks ``(times, values)``, in pieces, each with ``other``
-    interpolated to its times. Both come in time order. Where several samples
-    have one time, as on simulated time, each goes with the other's in its place.
-    NaN outside ``other``, and between two of its samples more than ``gap`` apart."""
+def _interpolated(
+    base, other, gap: float, *, difference: bool = False,
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Yield base times, values and the other stream at those times, optionally
+    less the base values. Match samples at the same time by their order,
+    repeating the last available sample when one stream has more of them.
+    Carry one sample across chunks, even when simulated time has stopped.
+    """
     ot, ov = np.array([], dtype=np.int64), np.array([])
+    skipped = 0  # earlier samples at ot[0] already consumed
     more = True
     last = (None, 0)  # base's newest time, and how many samples it had there
     for t, v in base:
-        first = np.searchsorted(t, t, side="left")  # of each sample's time
-        place = np.arange(len(t)) - first
-        if len(t):
-            place[first == 0] += last[1] if t[0] == last[0] else 0
-            last = (t[-1], place[-1] + 1)
+        if not len(t):
+            continue
+        place = np.arange(len(t)) - np.searchsorted(t, t)
+        if t[0] == last[0]:
+            place[:np.searchsorted(t, t[0], side="right")] += last[1]
+        last = (t[-1], place[-1] + 1)
         while len(t):
-            # Everything before other's newest time can be answered now: more may come at that one.
-            ready = len(t) if not more else int(np.searchsorted(t, ot[-1])) if len(ot) else 0
+            ready = len(t) if not more else 0
+            if more and len(ot):
+                # Before the newest time, both neighbours are known. At that
+                # time we can already pair as many samples as we have seen.
+                ready = int(np.searchsorted(t, ot[-1]))
+                available = len(ot) - np.searchsorted(ot, ot[-1])
+                if ot[0] == ot[-1]:
+                    available += skipped
+                if ready < len(t) and t[ready] == ot[-1]:
+                    end = np.searchsorted(t, ot[-1], side="right")
+                    ready = min(end, ready + max(0, available - place[ready]))
             if ready:
-                yield t[:ready], v[:ready], _at(t[:ready], place[:ready], ot, ov, gap)
+                less = v[:ready] if difference else None
+                yield t[:ready], v[:ready], _at(t[:ready], place[:ready], ot, ov, gap, skipped, less)
                 t, v, place = t[ready:], v[ready:], place[ready:]
                 continue
             nt, nv = next(other, (None, None))
             if nt is None:
                 more = False
-            else:
-                newest = np.searchsorted(ot, ot[-1:]).sum()  # the first at the newest time
-                ot, ov = np.concatenate((ot[newest:], nt)), np.concatenate((ov[newest:], nv))
+            elif len(nt):
+                if len(ot):
+                    skipped = available - 1
+                    ot, ov = np.concatenate((ot[-1:], nt)), np.concatenate((ov[-1:], nv))
+                else:
+                    ot, ov = nt, nv
 
 
-def _at(t: np.ndarray, place: np.ndarray, ot: np.ndarray, ov: np.ndarray, gap: float) -> np.ndarray:
+def _at(t, place, ot, ov, gap, skipped, less) -> np.ndarray:
+    """Value at each time, or NaN outside the other stream and in silences.
+    Subtract before rounding a counter, even at interpolated times.
+    """
+    result = np.full(len(t), np.nan)
     if not len(ot):
-        return np.full(len(t), np.nan)
-    v = np.interp(t, ot, ov, left=np.nan, right=np.nan)
-    first, end = np.searchsorted(ot, t, side="left"), np.searchsorted(ot, t, side="right")
+        return result
+    if less is not None and (ov.dtype == object) != (less.dtype == object):
+        # A counter may be an integer in one recording and a float in the
+        # other. Subtracting a float directly would round the integer too.
+        def whole_values(values):
+            if values.dtype == object:
+                return values
+            return np.asarray([int(x) if x.is_integer() else x for x in values.tolist()], dtype=object)
+        ov, less = whole_values(ov), whole_values(less)
+    first = np.searchsorted(ot, t)
+    end = np.searchsorted(ot, t, side="right")
     there = end > first
-    after = first.clip(1, len(ot) - 1)
-    v[~there & (ot[after] - ot[after - 1] > gap)] = np.nan
-    v[there] = ov[np.minimum(first + place, end - 1)[there]]
-    return v
+    indices = first + place - (t == ot[0]) * skipped
+    row = np.minimum(indices, end - 1)[there]
+    result[there] = ov[row] if less is None else ov[row] - less[there]
+
+    between = np.flatnonzero(~there & (first > 0) & (first < len(ot)))
+    if len(between):
+        right = first[between]
+        between = between[ot[right] - ot[right - 1] <= gap]
+        right = first[between]
+        left = right - 1
+        a, b = ov[left], ov[right]
+        span, step = ot[right] - ot[left], t[between] - ot[left]
+        if less is not None and a.dtype == less.dtype == object:
+            # Weight the two exact differences in whole nanoseconds. Even a
+            # line spanning a reset can pass within one tick of a sample.
+            reference = less[between]
+            result[between] = ((a - reference) * (span - step) + (b - reference) * step) / span
+        else:
+            a, b = a.astype(float), b.astype(float)
+            interpolated = a + (b - a) * (step / span)
+            result[between] = interpolated if less is None else interpolated - less[between]
+    return result
 
 
 _OWN_COLUMNS = ("bag_label", "relative_t_sec")
@@ -253,7 +309,7 @@ def align_bags_by_offset(
         labels: Per-bag display labels. Defaults to the bags' file names, with
             their folders where two are the same (:func:`unique_labels`).
         max_points_per_bag: Each bag's series is reduced to
-            at most ``2 * (max_points_per_bag // 2)`` points before
+            at most ``max_points_per_bag`` points before
             concatenation, so a 100-message bag and a 1M-message bag
             both render smoothly. Memory bounded per bag — never
             materializes the full topic.
@@ -284,7 +340,7 @@ def align_bags_by_offset(
         )
 
     labels = labels or unique_labels(bag_paths)
-    num_buckets = max(1, whole_number("max_points_per_bag", max_points_per_bag) // 2)
+    max_points_per_bag = whole_number("max_points_per_bag", max_points_per_bag)
 
     pieces: list[pl.DataFrame] = []
     for i, raw_path in enumerate(bag_paths):
@@ -292,7 +348,7 @@ def align_bags_by_offset(
         view, bag_start, bag_end = _open_topic(path, topic)
         # Stream-aggregate this bag's topic to bucketed min/max points.
         df = stream_bucketed_minmax_from_view(
-            view, num_buckets=num_buckets, bag_start_ns=bag_start, bag_end_ns=bag_end,
+            view, max_points=max_points_per_bag, bag_start_ns=bag_start, bag_end_ns=bag_end,
         )
         if df.height == 0:
             logger.warning("%s has no messages on %s, so it isn't in the overlay.", labels[i], topic)

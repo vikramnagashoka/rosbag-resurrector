@@ -19,7 +19,7 @@ export function toLines(series: Record<string, SeriesLine>): Line[] {
 // header stamps, PX4's timestamp and timestamp_sample, sequence numbers, where
 // an image's bytes are. One of them on a shared y axis (1.7e9 seconds)
 // flattens every signal into a line.
-const CLOCK_NAME = /((^|[._])stamp([._](sec|secs|nsec|nsecs|nanosec|nanoseconds))?$|(^|[._])(seq|sequence)$|(^|\.)timestamp(_\w+)?$|(^|\.)(stamp|time)_ns$|^_\w+_data_(offset|length)$|^data_length$)/i
+const CLOCK_NAME = /((^|[._])stamp([._](sec|secs|nsec|nsecs|nanosec|nanoseconds))?$|(^|[._])(seq|sequence)$|(^|\.)timestamp(_(sample|ns|us|ms|s|sec))?$|(^|\.)(stamp|time)_ns$|^_\w+_data_(offset|length)$|^data_length$)/i
 const EPOCH_SEC = 1e9
 
 export function isClockName(label: string): boolean {

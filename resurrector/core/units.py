@@ -8,18 +8,34 @@ is, it leaves out the message at 4.1 s.
 from __future__ import annotations
 
 import math
-from typing import Any
+from decimal import Decimal
+from typing import Any, Literal
 
 FOREVER_NS = 2**63 - 1  # the last time a table can hold
 
 
-def sec_to_ns(sec: float) -> int:
-    """The nearest whole nanosecond, infinity as :data:`FOREVER_NS`."""
+def _limit_ns(value: float, scale: int, bound: Literal["min", "max"]) -> int:
+    """First whole nanosecond inside a decimal limit.
+
+    A duration of 1 ns meets a 1.1 ns maximum but misses a 1.1 ns minimum.
+    Convert the written decimal before rounding so that 1.001 ms stays
+    inclusive in either direction.
+    """
+    ns = max(min(Decimal(str(value)) * scale, FOREVER_NS), -FOREVER_NS)
+    return math.ceil(ns) if bound == "min" else math.floor(ns)
+
+
+def sec_to_ns(sec: float, *, bound: Literal["min", "max"] | None = None) -> int:
+    """Nearest whole nanosecond (or inward at a limit), infinity as :data:`FOREVER_NS`."""
+    if bound is not None:
+        return _limit_ns(sec, 1_000_000_000, bound)
     return round(max(min(sec * 1e9, FOREVER_NS), -FOREVER_NS))
 
 
-def ms_to_ns(ms: float) -> int:
+def ms_to_ns(ms: float, *, bound: Literal["min", "max"] | None = None) -> int:
     """:func:`sec_to_ns` for milliseconds."""
+    if bound is not None:
+        return _limit_ns(ms, 1_000_000, bound)
     return round(max(min(ms * 1e6, FOREVER_NS), -FOREVER_NS))
 
 

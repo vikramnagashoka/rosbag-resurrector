@@ -1322,10 +1322,14 @@ def between_sends(intervals: np.ndarray) -> np.ndarray:
     from one send to the next: else each pause between two would be a silence."""
     from resurrector.core.streaming import SHORTEST_GAP_NS
 
-    apart = intervals[intervals >= _TOGETHER_NS]
-    # Under ten are a fast topic's outages, and what lasts longer isn't one send.
-    if len(apart) >= 10 and (intervals.sum() - apart.sum()) / len(apart) < SHORTEST_GAP_NS:
-        return apart
+    pauses = intervals >= _TOGETHER_NS
+    # A sustained fast run isn't a burst, even if a later slow mode brings
+    # the *average* burst length down. Include the first and last runs.
+    if np.count_nonzero(pauses) >= 10:
+        fast_time = np.cumsum(np.where(pauses, 0, intervals))
+        durations = np.diff(np.r_[0, fast_time[pauses], fast_time[-1]])
+        if durations.max() < SHORTEST_GAP_NS:
+            return intervals[pauses]
     return intervals
 
 

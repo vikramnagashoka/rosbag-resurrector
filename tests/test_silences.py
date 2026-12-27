@@ -109,6 +109,23 @@ def test_a_topic_of_three_nodes_that_send_together_has_no_silences(tmp_path):
     assert silence_ns(BagFrame(p)["/diag"]) > S
 
 
+def test_switching_to_a_slower_mode_does_not_hide_an_earlier_outage(tmp_path, monkeypatch):
+    from resurrector.agent import tools
+    from resurrector.core.cross_bag import difference_of_bags
+
+    def recorded(name, times_ms):
+        return write_typed_bag(tmp_path / name, {"/t": FLOAT}, [
+            (ms * 10**6, "/t", {"data": 1.0}) for ms in times_ms])
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    reference = recorded("nominal.mcap", range(3000))
+    actual = recorded("actual.mcap", [*range(1000), *range(1400, 2400), *range(2649, 7400, 250)])
+    stats = tools.call("topic_stats", {"bag": str(actual), "topic": "/t"})
+    ts, diff = difference_of_bags(reference, actual, "/t", "data", max_points=6000)
+    assert stats["gaps"]["count"] > 0
+    assert np.isnan(diff[np.argmin(abs(ts - 1.2))])
+
+
 def _ten_hz(path, sent=lambda i: True):
     return write_typed_bag(path, {"/ten": FLOAT}, [
         (i * S // 10, "/ten", {"data": 1.0}) for i in range(120) if sent(i)])

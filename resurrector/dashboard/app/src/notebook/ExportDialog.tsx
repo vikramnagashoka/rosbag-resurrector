@@ -7,7 +7,7 @@ import ExportFailure from '../components/ExportFailure'
 import ExportLeftovers from '../components/ExportLeftovers'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
-import { useExport, useExportFolder, useTicked } from '../lib/useExport'
+import { useExport, useExportDirectory, useTicked } from '../lib/useExport'
 import CopyCommand from './CopyCommand'
 import {
   LEROBOT_DEFAULT_FPS,
@@ -62,9 +62,8 @@ export default function ExportDialog({
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
   const [downsampleHz, setDownsampleHz] = useState('')
-  const folder = useExportFolder(bagId)
-  const [typedDir, setTypedDir] = useState<string | null>(null)
-  const outputDir = typedDir ?? folder
+  const directory = useExportDirectory(bagId)
+  const outputDir = directory.value
   const noFolder = !outputDir.trim()
   const { run, exporting, result, problem } = useExport(
     overwrite => api.exportBag(bagId, {
@@ -76,7 +75,7 @@ export default function ExportDialog({
     }),
     {
       outputOf: r => r.output_path, errorPrefix: 'Export failed',
-      form: [selectedTopics.join(), format, outputDir, sync, downsampleHz, selectedPreset],
+      form: [JSON.stringify(selectedTopics), format, outputDir, sync, downsampleHz, selectedPreset],
     },
   )
   const presetId = useId()
@@ -235,8 +234,7 @@ export default function ExportDialog({
           <label htmlFor={folderId}>Output directory</label>
           <input
             id={folderId}
-            value={outputDir}
-            onChange={e => setTypedDir(e.target.value)}
+            {...directory}
             aria-invalid={noFolder || undefined}
             aria-describedby={noFolder ? folderNoteId : undefined}
           />

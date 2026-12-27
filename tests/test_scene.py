@@ -181,6 +181,25 @@ class TestTFTreeBasics:
 class TestTransformLog:
     """Its answers are those of a pass from the start, at any time and in any order."""
 
+    def test_static_recalibration_is_not_retroactive(self, tmp_path):
+        """A late first calibration places early clouds. Later updates only move later clouds."""
+        from mcap.writer import Writer
+
+        path = tmp_path / "static.mcap"
+        with path.open("wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2")
+            ch = w.register_channel("/tf_static", "cdr", w.register_schema("tf2_msgs/msg/TFMessage", "ros2msg", b""))
+            for t, x in [(1, 1.0), (2, math.nan), (3, 5.0)]:
+                raw = _build_tf_message([("base", "lidar", 0, (x, 0, 0), (0, 0, 0, 1))])
+                w.add_message(ch, t, raw, t)
+            w.finish()
+        log = TransformLog(MCAPParser(path))
+        for t, x in [(3, 5), (0, 1), (2, 1), (1, 1), (4, 5)]:
+            tree = log.at(t)
+            assert tree.lookup_at("lidar", t).translation[0] == x
+            assert tree.ignored == ({"lidar": 1} if t >= 2 else {})
+
     @pytest.fixture(scope="class")
     def bag(self, tmp_path_factory):
         from mcap.writer import Writer
@@ -433,9 +452,10 @@ class TestPointCloud2:
             data_offset=8, data_length=2 * (64 + pad))
         raw = bytes(8) + b"".join(row.tobytes() + bytes(pad) for row in wire)
         assert decode_pointcloud2_xyz(raw, meta, max_points=most).tolist() == points.reshape(-1, 3)[::2 if most else 1].tolist()
-        # Cut short: the whole rows that are there.
+        # Cut short: keep complete points even in a partial row.
         cut = decode_pointcloud2_xyz(raw[:-pad - 1], meta)
-        assert cut.tolist() == points[0].tolist()
+        assert cut.tolist() == points.reshape(-1, 3)[:-1].tolist()
+        assert decode_pointcloud2_xyz(raw[:8 + 31], meta).tolist() == points[0, :1].tolist()
 
     def test_one_row_that_was_cut_short(self):
         """Its whole points, whatever ``row_step`` says: drivers leave it at 0."""
@@ -520,13 +540,17 @@ def test_a_cloud_whose_points_were_cut_short_says_so(tmp_path, monkeypatch):
         channel = w.register_channel("/points", "cdr", w.register_schema("sensor_msgs/msg/PointCloud2", "", b""))
         w.add_message(channel, 0, whole, 0)
         w.add_message(channel, 10**9, whole[:-601], 10**9)
+        invalid = _build_pointcloud2(np.array([[x, 0, 0] for x in (0, np.nan, 2, np.inf)], np.float32))
+        w.add_message(channel, 2 * 10**9, invalid, 2 * 10**9)
         w.finish()
     monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
     monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
     client = TestClient(api.app, base_url="http://localhost")
     assert client.post("/api/scan", params={"path": str(tmp_path)}).status_code == 200
-    first, second = (client.get("/api/bags/1/scene/pointcloud", params={
-        "topic": "/points", "t_sec": t, "max_points": 40}).json() for t in (0, 1))
+    first, second, third = (client.get("/api/bags/1/scene/pointcloud", params={
+        "topic": "/points", "t_sec": t, "max_points": 40}).json() for t in (0, 1, 2))
     assert "warning" not in first and (first["n_points"], first["n_recorded"]) == (34, 100)
     assert (second["n_points"], second["n_recorded"]) == (25, 50)
     assert second["warning"] == "This message was cut short: 600 of its 1,200 bytes of points are there"
+    assert (third["n_points"], third["n_recorded"]) == (2, 4)
+    assert third["points"] == [[0, 0, 0], [2, 0, 0]]

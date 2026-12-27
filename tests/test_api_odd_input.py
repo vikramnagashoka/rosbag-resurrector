@@ -246,6 +246,36 @@ def test_the_way_round_the_size_limit_gives_the_same_numbers(client, monkeypatch
 NAMES = ["imu", "/imu", "/a b", "/pct%20x", "/q?x=1#h", "no/slash", "/x/frame/0", "/é", "/a,b", "/a"]
 
 
+def test_ambiguous_topic_lists_need_exact_names(tmp_path, monkeypatch):
+    """A non-ROS MCAP topic /x,/y must not replace the user's two selected topics."""
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    names = ["/x", "/y", "/x,/y"]
+    path = write_typed_bag(tmp_path / "topics.mcap", dict.fromkeys(names, FLOAT), [
+        (0, name, {"data": float(i)}) for i, name in enumerate(names)])
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(path)}).json()["indexed"] == 1
+    sync, export = "/api/bags/1/sync", "/api/bags/1/export"
+    dest = tmp_path / "out"
+    options = {"output_dir": str(dest), "format": "csv"}
+    for r in [client.get(sync, params={"topics": "/x,/y"}),
+              client.post(export, params={**options, "topics": "/x,/y"})]:
+        assert r.status_code == 400 and "Ambiguous" in r.text
+    assert client.post(export, params={**options, "topic": ""}).status_code == 400
+    assert client.get(sync, params={"topics": "/x", "topic": "/y"}).status_code == 400
+    for topics in [names[:2], names[1:]]:
+        r = client.get(sync, params={"topic": topics, "anchor": topics[1]})
+        assert r.status_code == 200 and len(r.json()["columns"]) == 3, r.text
+    r = client.post(export, params={**options, "topic": names[:2]})
+    assert r.status_code == 200, r.text
+    assert {f.name for f in dest.glob("*.csv")} == {"x.csv", "y.csv"}
+    single = tmp_path / "single"
+    r = client.post(export, params={**options, "output_dir": str(single), "topic": names[2]})
+    assert r.status_code == 200, r.text
+    [csv] = single.glob("*.csv")
+    assert float(csv.read_text().splitlines()[1].split(",")[-1]) == 2.0
+
+
 def test_a_topic_is_found_by_its_exact_name(tmp_path, monkeypatch):
     """Would catch: a bag that wasn't recorded by ROS, whose topic `imu` is "/imu not found"."""
     from urllib.parse import quote
