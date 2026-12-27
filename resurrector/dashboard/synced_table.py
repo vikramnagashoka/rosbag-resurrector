@@ -4,7 +4,7 @@ Moving the cursor asks for the rows around another time, and they don't
 change until the bag does. So the first request writes the synced table to a
 temporary file, and the ones after it read the batch or two they need: a few
 milliseconds, where another sync reads every message of every topic again.
-Memory: a chunk of rows, however long the table.
+Memory: that of ``LOADED_WHOLE`` messages at most, however long the table.
 """
 
 from __future__ import annotations
@@ -20,11 +20,17 @@ import polars as pl
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
+from resurrector.core import sync
+from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD, BagFrame, TopicView, to_arrow
+from resurrector.core.exceptions import SyncSchemaDriftError
 from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.cache import LruCache, file_version
 
 ROWS_PER_BATCH = 10_000
+
+# Topics with no more messages than this together are loaded whole, in up to half
+# the time. A sync of more reads them chunk by chunk.
+LOADED_WHOLE = 300_000
 
 # What a table keeps in memory when its file can't be written (a full disk).
 MAX_IN_MEMORY = 64 * 2**20
@@ -143,6 +149,20 @@ class SyncedTable:
         """The first row at or after a time."""
         i = int(np.searchsorted(self._starts, ts)) - 1
         return 0 if i < 0 else int(self._first_rows[i]) + int(self._batch(i)["timestamp_ns"].search_sorted(ts))
+
+
+def sync_to_file(views: dict[str, TopicView], **options: Any) -> SyncedTable:
+    """The table of :func:`~resurrector.core.sync.synchronize`, which it takes the options of."""
+    def table(engine: str) -> SyncedTable:
+        return SyncedTable(*sync.whole_table_chunks(views, engine=engine, **options))
+
+    if sum(view.message_count for view in views.values()) > LOADED_WHOLE:
+        try:
+            return table("streaming")
+        except SyncSchemaDriftError:  # a column's type changed late: that takes all of the topic to see
+            if any(view.message_count > LARGE_TOPIC_THRESHOLD for view in views.values()):
+                raise
+    return table("eager")
 
 
 # The tables the open notebooks show. Each takes the disk space of its rows.

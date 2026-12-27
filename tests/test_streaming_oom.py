@@ -695,13 +695,10 @@ print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20}))
 _SYNC_ROUTE_CHILD = """
 import json, resource, sys
 from fastapi.testclient import TestClient
-from resurrector.core import sync as sync_module
 from resurrector.dashboard.api import app
 from resurrector.dashboard.synced_table import synced_tables
 from resurrector.ingest.indexer import BagIndex, index_bag
 from resurrector.ingest.scanner import scan_path
-
-sync_module.LARGE_TOPIC_THRESHOLD = 0  # the streaming engine, the one big bags get
 
 def peak_bytes():
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -722,9 +719,9 @@ print(json.dumps(peaks))
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
 def test_dashboard_sync_bounded(agent_bags, tmp_path):
-    """50 rows of a synced table. Would catch: the whole table in memory
-    before it goes to its file. Measured Dec 26: 11 MB more for 8x the rows,
-    where the whole table takes 471 MB."""
+    """50 rows of a synced table, asked for as the page does. Would catch: a
+    table, or its topics, loaded whole. Measured Dec 26: 0 MB more for 8x the
+    rows, and 153 MB with the topics loaded."""
     env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path), "RESURRECTOR_ALLOWED_ROOTS": str(agent_bags["1x"].parent)}
     done = subprocess.run([sys.executable, "-c", _SYNC_ROUTE_CHILD, *(str(agent_bags[k]) for k in ("1x", "8x"))],
                           capture_output=True, text=True, env=env, timeout=600)

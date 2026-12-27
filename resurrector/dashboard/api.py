@@ -1320,7 +1320,7 @@ def get_synced_data(
     """
     bag = _indexed_bag(bag_id)
 
-    from resurrector.core.sync import check_method, effective_tolerance_ms, tolerance_used, views_of, whole_table_chunks
+    from resurrector.core.sync import check_method, effective_tolerance_ms, tolerance_used, views_of
 
     topic_list = _topics_asked(bag, topics)
     try:
@@ -1331,7 +1331,7 @@ def get_synced_data(
     if anchor is not None and anchor not in topic_list:
         raise HTTPException(400, not_synced(anchor, topic_list))
 
-    from resurrector.dashboard.synced_table import SyncedTable, WatchedBag, synced_tables, table_key
+    from resurrector.dashboard.synced_table import SyncedTable, WatchedBag, sync_to_file, synced_tables, table_key
 
     bf = WatchedBag(bag["path"], request)
 
@@ -1360,8 +1360,8 @@ def get_synced_data(
     used: list[str] = []
     try:
         with _core_notes() as said:
-            table = SyncedTable(*whole_table_chunks(
-                views_of(bf, topic_list), method=method, tolerance_ms=most_ms, anchor=anchor, on_anchor=used.append))
+            table = sync_to_file(
+                views_of(bf, topic_list), method=method, tolerance_ms=most_ms, anchor=anchor, on_anchor=used.append)
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers name the topics, or the bag and what's wrong with it
     except KeyError as e:

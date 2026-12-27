@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import gc
 import math
+import os
+import struct
 import weakref
 
 import polars as pl
@@ -103,6 +105,56 @@ def test_it_holds_what_sync_returns(changing, monkeypatch, method, engine, ancho
         assert got.schema == expected.schema and got.equals(expected, null_equal=True), (first, rows)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", core_sync.SYNC_METHODS)
+async def test_a_long_table_has_the_rows_of_a_short_one(changing, tmp_path, monkeypatch, method):
+    """Would catch: a table read chunk by chunk that refuses or changes what
+    one loaded whole holds: a type that changes late, a field that starts late."""
+    from httpx import ASGITransport, AsyncClient
+    from mcap.writer import Writer
+
+    from resurrector.dashboard.api import app
+    from resurrector.ingest.indexer import BagIndex, index_bag
+    from resurrector.ingest.scanner import scan_path
+
+    path = tmp_path / "numbers.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2")
+        whole, broken, other = (
+            w.register_channel(topic, "cdr", w.register_schema(name, "ros2msg", text)) for topic, name, text in (
+                ("/n", "std_msgs/msg/Int32", b"int32 data"), ("/n", "std_msgs/msg/Float64", b"float64 data"),
+                ("/m", "std_msgs/msg/Int32", b"int32 data")))
+        for i in range(200):
+            at = T0 + i * 10**7
+            w.add_message(broken if i >= 90 else whole, at, b"\0\1\0\0" + (
+                struct.pack("<d", i / 4) if i >= 90 else struct.pack("<i", i)), at)
+            w.add_message(other, at + 5, b"\0\1\0\0" + struct.pack("<i", -i), at + 5)
+        w.finish()
+    for name, size in {"_MIN_READ_CHUNK": 1, "SYNC_CHUNK_SIZE": 16, "SCHEMA_ROWS": 32}.items():
+        monkeypatch.setattr(core_sync, name, size)
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", f"{tmp_path}{os.pathsep}{changing.parent}")
+    index = BagIndex(tmp_path / "index.db")
+    ids = {p: index_bag(index, scan_path(p)[0])[0] for p in (path, changing)}
+    index.close()
+    asked = [(path, "/n,/m", "/n"), (path, "/n,/m", "/m"), (changing, "/joints,/counts,/text", "/joints"),
+             (changing, "/joints,/counts,/more", "/counts")]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as page:
+        for bag, topics, anchor in asked:
+            answers = []
+            for most in (10**6, 0):
+                synced_tables.clear()
+                monkeypatch.setattr(synced_table, "LOADED_WHOLE", most)
+                r = await page.get(f"/api/bags/{ids[bag]}/sync", params={
+                    "topics": topics, "anchor": anchor, "method": method, "limit": 500})
+                assert r.status_code == 200, r.text
+                answers.append({**r.json(), "columns": sorted(r.json()["columns"])})
+            assert answers[0] == answers[1], (topics, anchor)
+            assert answers[0]["total"] == BagFrame(bag).sync(
+                topics.split(","), method=method, anchor=anchor).height
+
+
 def _disk_with_room_for(size: int, monkeypatch) -> list[weakref.ref]:
     """Writes half of what doesn't fit, and then says that the disk is full.
     Returns the files made on it."""
@@ -135,7 +187,7 @@ async def test_the_file_goes_with_the_answer(client, known, monkeypatch, room, i
     """Would catch: a disk that stays full, with a file that has no name, until
     Python looks for reference cycles."""
     files = _disk_with_room_for(room, monkeypatch)
-    monkeypatch.setattr(core_sync, "LARGE_TOPIC_THRESHOLD", 0)  # rows are written while messages are read
+    monkeypatch.setattr(synced_table, "LOADED_WHOLE", 0)  # rows are written while messages are read
     for size, n in {"_MIN_READ_CHUNK": 1, "SYNC_CHUNK_SIZE": 16, "SCHEMA_ROWS": 32}.items():
         monkeypatch.setattr(core_sync, size, n)
     monkeypatch.setattr(synced_table, "MAX_IN_MEMORY", in_memory)
