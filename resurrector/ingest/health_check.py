@@ -2360,11 +2360,14 @@ MISSING_FILE_ADVICE = ("Copy the missing part of the recording into its folder: 
 
 def missing_file_issue(path: Path) -> HealthIssue | None:
     """What a split recording at ``path`` lacks. An ERROR: the score is that of
-    the file that was read, and nobody can tell what the missing one held."""
-    from resurrector.ingest.scanner import missing_note
+    the file that was read, and nobody can tell what the missing one held. A
+    WARNING when only the files' numbers show it, which can be numbered by hand."""
+    from resurrector.ingest.scanner import missing_note, numbering_note
 
-    note = missing_note(path)
-    return HealthIssue("missing_file", Severity.ERROR, note) if note else None
+    if note := missing_note(path):
+        return HealthIssue("missing_file", Severity.ERROR, note)
+    note = numbering_note(path)
+    return HealthIssue("missing_file", Severity.WARNING, note) if note else None
 
 
 def _recommendations(

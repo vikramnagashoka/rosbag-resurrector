@@ -465,6 +465,10 @@ def test_wrong_times_in_a_chunks_header_without_an_index(tmp_path, compression, 
         assert (e.value.start_sec, e.value.end_sec) == pytest.approx((first, last), abs=0.002)
     said = tools.call("health_check", {"bag": str(path)})
     assert "other times than its messages" in json.dumps(said)
+    # A range that lies wholly in the time the header leaves out: from it, the chunk isn't in the range.
+    for a in (first + 0.05, last - 0.25):
+        with pytest.raises(DamagedBagError, match="its header has other times than its messages"):
+            BagFrame(path).time_slice(a, a + 0.2)["/a"].to_polars()
     # What the error says to do: read beside it.
     for a, b, rows in ((0, first, first * 100), (last + 0.002, None, 799 - last * 100)):
         assert BagFrame(path).time_slice(a, b)["/a"].to_polars().height == round(rows)

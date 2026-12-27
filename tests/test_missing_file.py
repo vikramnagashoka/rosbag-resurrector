@@ -459,3 +459,16 @@ def test_an_ai_summary_comes_with_it_too(trip, tmp_path, monkeypatch, cut):
     said = " ".join(CliRunner().invoke(app, ["report", str(bag), "--start", "0", "--end", "1", "--llm",
                                              "-o", str(tmp_path / "cli.md")], env={"COLUMNS": "400"}).output.split())
     assert SAYS in said and "rule-based" not in said, said
+
+
+def test_a_skipped_number_is_a_warning_in_health(trip, tmp_path):
+    (trip / "metadata.yaml").unlink()
+    part = trip / "trip_0.mcap"
+    (issue,) = [i for i in BagFrame(part).health_report().issues if i.check_name == "missing_file"]
+    assert issue.severity.value == "warning" and "trip_1.mcap isn't there" in issue.message
+    tool = tools.call("health_check", {"bag": str(part)})
+    assert [i["severity"] for i in tool["issues"] if i["check"] == "missing_file"] == ["warning"]
+    for command in ("health", "qc", "info"):
+        shown = json.loads(CliRunner().invoke(app, [command, str(part), "--json", "-"]).stdout)
+        assert "trip_1.mcap isn't there" in json.dumps(shown), command
+    assert CliRunner().invoke(app, ["qc", str(trip), "--fail-on-error"]).exit_code == 0

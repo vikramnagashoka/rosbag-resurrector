@@ -382,6 +382,8 @@ def _iterate(
         if (_in_range(ci, start_time, end_time) or ci.message_start_time > ci.message_end_time)
         and (wanted is None or not wanted.isdisjoint(ci.message_index_offsets))
     ]
+    if not summary.chunk_indexes:
+        chunks += _beside(summary, start_time, end_time, wanted)
     if file_order:
         chunks.sort(key=lambda ci: ci.chunk_start_offset)
     else:
@@ -399,6 +401,7 @@ def _iterate(
         getattr(summary, "unchecked", False) or not summary.chunk_indexes)
     n_read: Counter[int] = Counter()  # per channel
     checked: set[int] = vars(summary).setdefault("checked_chunks", set())  # by file offset
+    times_hold: set[tuple] = vars(summary).setdefault("times_hold", set())  # by file offset and channels
 
     def load(ci) -> list[_Entry]:
         try:
@@ -408,6 +411,7 @@ def _iterate(
             if _in_range(e.ci, start_time, end_time):
                 raise
             return []
+        times_hold.add((ci.chunk_start_offset, wanted))
         checked.add(ci.chunk_start_offset)
         return entries
 
@@ -784,6 +788,20 @@ def _merge(chunks: list, read) -> Iterator[_Entry]:
         if k < n:
             e = entries[k]
             heapq.heappush(heap, (e[0], offset, e[1], entries, k))
+
+
+def _beside(summary, start_time: int | None, end_time: int | None, wanted) -> list:
+    """The chunks right before a time range and right after it, by the times in
+    their headers. No checksum covers those: a wrong one can put a chunk
+    outside a range that its messages are in. One that was read isn't read again."""
+    chunks = [ci for ci in summary.found_chunks if not isinstance(ci, _Span)]
+    before = [ci for ci in chunks if start_time is not None and ci.message_end_time < start_time]
+    after = [ci for ci in chunks if end_time is not None and ci.message_start_time >= end_time]
+    beside = [*([max(before, key=lambda ci: ci.message_end_time)] if before else []),
+              *([min(after, key=lambda ci: ci.message_start_time)] if after else [])]
+    known = getattr(summary, "times_hold", ())
+    return [ci for ci in beside
+            if ci.message_start_time <= ci.message_end_time and (ci.chunk_start_offset, wanted) not in known]
 
 
 def _in_range(ci, start_time: int | None, end_time: int | None) -> bool:
