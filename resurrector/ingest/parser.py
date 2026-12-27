@@ -356,6 +356,7 @@ def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_t
             if summary.unchecked:  # this reader sorts chunks by the times in the index
                 fast_mcap.check_times(f, summary, range(len(summary.chunk_indexes)))
             own.chunk_indexes = summary.chunk_indexes
+            fast_mcap.check_headers(f, summary, start_time_ns, end_time_ns)
         for schema, channel, msg in reader.iter_messages(
             topics=topics, start_time=start_time_ns, end_time=end_time_ns, log_time_order=log_time_order,
         ):

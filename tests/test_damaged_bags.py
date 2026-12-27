@@ -20,6 +20,7 @@ import zlib
 from types import SimpleNamespace
 
 import pytest
+import zstandard
 from fastapi.testclient import TestClient
 from mcap._chunk_builder import ChunkBuilder
 from mcap.reader import make_reader
@@ -645,6 +646,68 @@ def test_a_part_that_cant_be_found_has_messages_as_late_as_the_rest(tmp_path, ca
         assert len(said) == 1 and re.search(r"run.mcap is damaged, and nothing after about \d\.\d\d\d s of it", said[0])
         caplog.clear()
     assert read > (80 if not order else 60 if "late" in order else 3)
+
+
+@pytest.mark.parametrize("kind", ["no index", "no message index", "as on Windows"])
+@pytest.mark.parametrize("compression", CODECS)
+@pytest.mark.parametrize("late", [0, HALF], ids=["in order", "late messages"])
+def test_zeros_over_a_chunks_header(tmp_path, monkeypatch, kind, compression, late):
+    """A block of the disk that was never written. Would catch: a chunk that looks as if it had no messages,
+    and 79 of 100 rows for a time range, without a word."""
+    good, bad = two_bags(tmp_path, compression=compression, late=late, index_types={
+        "no index": IndexType.NONE, "no message index": IndexType.CHUNK}.get(kind, IndexType.ALL))
+    if kind == "as on Windows":
+        monkeypatch.delattr(os, "pread")
+    rows, data, read = BagFrame(good)["/a"].to_polars(), good.read_bytes(), 0
+    at = middle(records(good, 0x06))
+    first, last = ((t - START) / 1e9 for t in struct.unpack_from("<QQ", data, at))
+    # From: the record's start, its length, its times, its sizes. To: into the messages.
+    for start, n in ((-9, 512), (-4, 64), (0, 64), (0, 512), (8, 512), (16, 512), (16, 32)):
+        bad.write_bytes(data[:at + start] + bytes(n) + data[at + start + n:])
+        for a, b in [(None, None), (first + 0.05, last - 0.05), *((t / 10, t / 10 + 0.5) for t in range(0, 80, 5))]:
+            lo, hi = (START + round((a or 0) * SEC), START + (round(b * SEC) if b else 2**40))
+            want = rows.filter((rows["timestamp_ns"] >= lo) & (rows["timestamp_ns"] < hi))
+            try:
+                got = BagFrame(bad).time_slice(a or 0, b)["/a"].to_polars()
+            except DamagedBagError as e:
+                assert a is None or e.start_sec < b and e.end_sec > a
+                continue
+            assert got.rows() == want.rows(), (start, n, a, b)
+            read += 1
+    assert read > 40  # of 126: beside that chunk, the bag reads
+
+
+@pytest.mark.parametrize("kind", ["no message index", "as on Windows"])
+@pytest.mark.parametrize("crc", [True, False], ids=["checksums", "none"])
+def test_a_length_past_the_end_of_the_file(tmp_path, monkeypatch, kind, crc):
+    """How long a chunk's compressed data is. Would catch: a MemoryError from the mcap reader, which reads that much."""
+    path = write_bag(tmp_path / "run.mcap", chunk_size=15000, enable_crcs=crc,
+                     index_types=IndexType.CHUNK if "index" in kind else IndexType.ALL)
+    if kind == "as on Windows":
+        monkeypatch.delattr(os, "pread")
+    data, at = path.read_bytes(), middle(records(path, 0x06)) + 32 + len("zstd")
+    good = BagFrame(path).time_slice(0, 1)["/a"].to_polars()
+    for bit in range(64):
+        damaged = bytearray(data)
+        damaged[at + bit // 8] ^= 1 << bit % 8
+        path.write_bytes(damaged)
+        with pytest.raises(UnreadableBagError):
+            BagFrame(path)["/a"].to_polars()
+        assert BagFrame(path).time_slice(0, 1)["/a"].to_polars().equals(good)
+
+
+def test_a_size_that_no_memory_holds():
+    """Compressed data says how large it is unpacked, which a flipped bit can make any number. Would catch: a
+    MemoryError, as if the computer had too little for this bag."""
+    raw = os.urandom(1000)
+    packed = zstandard.ZstdCompressor().compress(raw)
+    assert packed[4] >> 6 == 1  # the size is in the next 2 bytes; 3: in 8
+    damaged = packed[:4] + bytes([packed[4] | 0xC0]) + (2**60).to_bytes(8, "little") + packed[7:]
+    with pytest.raises(MemoryError):
+        zstandard.ZstdDecompressor().decompress(damaged)
+    with pytest.raises(fast_mcap._Unreadable, match="decompress"):
+        fast_mcap.checked_records("zstd", damaged, 1000, 0, 1000)
+    assert fast_mcap.checked_records("zstd", packed, 1000, 0, 1000) == raw
 
 
 def test_times_found_by_reading_outlast_the_summary(tmp_path, caplog):
