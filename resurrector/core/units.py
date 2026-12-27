@@ -8,7 +8,8 @@ is, it leaves out the message at 4.1 s.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -29,6 +30,21 @@ def called(name: str) -> str:
     else the name itself."""
     flags = FLAGS.get()
     return flags.get(name) or flags.get(_AS_A_COMMAND.get(name, "")) or name
+
+
+@contextmanager
+def settings_of_a_new_version() -> Iterator[None]:
+    """In the block, :func:`called` says where a dataset version's settings come
+    from: they are fixed when it is made, so the export takes none of them."""
+    names = {"sync_anchor": "sync_anchor", "tolerance_ms": "sync_tolerance_ms", "downsample_hz": "downsample"}
+    flags = FLAGS.get()
+    made_with = " (`dataset add-version`)" if flags else ""
+    token = FLAGS.set({**flags, **{
+        name: (f"--{flag.replace('_', '-')}" if flags else name) + f" of a new version{made_with}" for name, flag in names.items()}})
+    try:
+        yield
+    finally:
+        FLAGS.reset(token)
 
 
 def sec_to_ns(sec: float) -> int:

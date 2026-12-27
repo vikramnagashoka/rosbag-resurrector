@@ -364,9 +364,11 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   export's record, a dataset's README and card, a contract. It is an error in
   the health report and a violation in `contract check`, so `qc`, `contract
   check` and `benchmark` fail as gates, `diff` and `report --baseline` don't
-  compare it, and the library and `list` mark it. For `.db3` files the error
+  compare it, and the library and `list` mark it and say which file. For `.db3` files the error
   has the `ros2 bag reindex` command that makes the rest readable.
 - `export --json` has the export's `notes`, as the agent tool does.
+- A note about a dataset version's sync names the options of
+  `dataset add-version`, where they are set.
 
 ### Bridge
 

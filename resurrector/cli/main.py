@@ -1007,7 +1007,7 @@ def list_bags(
         bag["missing"], bag["changed"] = is_missing(bag["path"]), has_changed(bag)
         bag["missing_part"] = None if bag["missing"] else missing_note(Path(bag["path"]))
         if bag["missing_part"]:
-            say_missing(Path(bag["path"]))
+            say_missing(Path(bag["path"]), log=json_output is not None)  # the table has a line for each below
     if json_output is not None:
         emit_json(_list_payload(bags, total), json_output, "Bag list")
         return
@@ -1030,6 +1030,12 @@ def list_bags(
     _print_first(LIST_DAMAGED, damaged, lambda b: (
         f"[yellow]Damaged: {rich_escape(names[b['path']])}: {rich_escape(b['damage'])}[/yellow]"),
         f"{_command('health', _holding(b['path'] for b in damaged))} names the damaged parts")
+    incomplete: dict[tuple[Path, str], list[str]] = {}  # one line for all of a recording's files
+    for b in bags:
+        if b["missing_part"]:
+            incomplete.setdefault((Path(b["path"]).parent, b["missing_part"]), []).append(names[b["path"]])
+    _print_first(LIST_DAMAGED, [(some(of), note) for (_, note), of in incomplete.items()], lambda i: (
+        f"[yellow]Incomplete: {rich_escape(i[0])}: {rich_escape(i[1])}[/yellow]"), "--json - names them all")
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
                       f"index: {rich_escape(_command('prune', db=db))}[/yellow]", highlight=False, soft_wrap=True)
@@ -1040,7 +1046,7 @@ def list_bags(
 
 
 LIST_LIMIT = 100  # rows `resurrector list` shows without --limit
-LIST_DAMAGED = 5  # of them, how many it says the damaged part of
+LIST_DAMAGED = 5  # of them, how many it says the damaged part, or the missing file, of
 
 
 def _list_payload(bags: list[dict], total: int) -> dict:

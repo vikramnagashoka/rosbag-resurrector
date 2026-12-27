@@ -581,6 +581,7 @@ class DatasetManager:
         )
         from resurrector.core.output_folder import output_folder
         from resurrector.core.topic_names import each_clash_once
+        from resurrector.core.units import settings_of_a_new_version
 
         ds = self._get_dataset_by_name(dataset_name)
         if ds is None:
@@ -626,7 +627,7 @@ class DatasetManager:
         output_path = user_path(output_dir) / dataset_name / version
         about = {**export_about(export_format, topics, [bf for bf, _ in episodes]),
                  "dataset": dataset_name, "version": version}
-        with each_clash_once(), output_folder(
+        with settings_of_a_new_version(), each_clash_once(), output_folder(
             output_path, [*writes, *_RECORD_FILES], overwrite=overwrite, alone=export_format == "lerobot",
             earlier=_files_of_an_older_export(output_path, recorded), about=about,
         ) as folder:

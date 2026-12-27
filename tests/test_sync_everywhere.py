@@ -25,6 +25,7 @@ from resurrector.dashboard.api import app
 from resurrector.ingest.indexer import BagIndex, index_bag
 from resurrector.ingest.scanner import scan_path
 from tests.fixtures.rlds import fake_tensorflow
+from tests.test_bag_diff import _numbers
 from tests.test_tables_and_rates import scalars, write
 
 INT = "int64 data\n"
@@ -134,7 +135,7 @@ def test_every_door_says_which_values_are_held(stops, tmp_path, caplog, toleranc
         assert said[0] in out["notes"], out
     caplog.clear()
     version(tmp_path, [stops], BOTH, SyncConfig(method="sample_and_hold", tolerance_ms=tolerance))
-    assert caplog.messages == said
+    assert caplog.messages == lines(50, 0, "tolerance_ms of a new version")
     caplog.clear()
     flags = [] if tolerance is None else ["--sync-tolerance-ms", tolerance]
     r = CliRunner().invoke(cli, ["export", str(stops), "-t", "/a", "-t", "/b", "--sync", "sample_and_hold", *flags,
@@ -236,7 +237,52 @@ def test_an_anchor_that_one_part_lacks_is_not_picked(tmp_path, caplog):
     train, val = tables(tmp_path / "y", HALVES)
     assert (train.height, val.height) == (500, 50)
     said = [m for m in caplog.messages if m.startswith("No topic has messages in every split")]
-    assert len(said) == 1 and said[0].endswith("name it with sync_anchor.")
+    assert len(said) == 1 and said[0].endswith("name it with sync_anchor. A split without messages on it is left out.")
+    out = BagFrame(bag).export(BOTH, output=str(tmp_path / "z"), sync=True, split=HALVES, sync_anchor="/a")
+    assert [p.parent.name for p in out.rglob("synced.parquet")] == ["train"]
+
+
+@pytest.mark.parametrize("shares", ["a topic without messages", "no topic"])
+@pytest.mark.parametrize("door", ["python", "cli"])
+def test_a_versions_export_names_settings_that_can_be_given(tmp_path, monkeypatch, caplog, door, shares):
+    """Would catch: "name it with sync_anchor" and "Set tolerance_ms" from `dataset export`, which takes neither."""
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "v.db"))
+    five = ("float64 data", [i * 10**8 for i in range(50)])
+    short = ("float64 data", [10**8])
+    other = {"/c": five, "/d": short} | ({"/a": ("float64 data", [])} if shares != "no topic" else {})
+    bags = [_numbers(tmp_path / "one.mcap", {"/a": five, "/b": short}), _numbers(tmp_path / "two.mcap", other)]
+
+    def export(name, anchor=None, bags=bags):
+        caplog.clear()
+        out = tmp_path / "out" / door / name
+        if door == "python":
+            mgr = DatasetManager(tmp_path / "v.db")
+            try:
+                mgr.get_dataset("d") or mgr.create("d")
+                mgr.create_version("d", name, [BagRef(str(b)) for b in bags],
+                                   sync_config=SyncConfig("sample_and_hold", anchor=anchor))
+                mgr.export_version("d", name, str(out))
+            finally:
+                mgr.close()
+        else:
+            CliRunner().invoke(cli, ["dataset", "create", "d"])
+            for args in (["add-version", "d", name, *(a for b in bags for a in ("-b", str(b))), "--sync", "sample_and_hold",
+                          *(["--sync-anchor", anchor] if anchor else [])], ["export", "d", name, "-o", str(out)]):
+                r = CliRunner().invoke(cli, ["dataset", *args])
+                assert r.exit_code == 0, r.output
+        return [m for m in caplog.messages if m.startswith("No topic has")], [m for m in caplog.messages if "to leave" in m], out
+
+    flags = {"python": ("sync_anchor of a new version", "tolerance_ms of a new version"),
+             "cli": ("--sync-anchor of a new version (`dataset add-version`)", "--sync-tolerance-ms of a new version (`dataset add-version`)")}
+    (anchor,), late, _ = export("1")
+    assert late and all(f"Set {flags[door][1]} to leave" in m for m in late), late
+    if shares == "no topic":
+        assert anchor.endswith("To sync all to one topic, use only bags that have it.")
+        assert not export("2", bags=bags[:1])[0]
+    else:
+        assert anchor.endswith(f"name it with {flags[door][0]}. A bag without messages on it is left out.")
+        none, _, out = export("2", anchor="/a")
+        assert not none and len(list(out.rglob("synced.parquet"))) == 1
 
 
 # ------------------------------------------------ the types of an RLDS dataset's splits

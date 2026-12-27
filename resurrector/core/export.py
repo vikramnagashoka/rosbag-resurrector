@@ -1418,9 +1418,11 @@ def shared_anchor(parts: Sequence[tuple["BagFrame", Sequence[str]]], what: str) 
               and (n := {t: c for t in topics if (c := bag[t].message_count)})]
     shared = [t for t in (counts[0] if counts else ()) if all(t in n for n in counts)]
     if counts and not shared:
+        in_all = set.intersection(*(set(topics) for _, topics in parts if len(topics) > 1))
         logger.warning("No topic has messages in every %s, so each is synced to its own topic with the most messages, "
-                       "and their rows and columns differ. To sync all to one topic, name it with %s.",
-                       what, called("sync_anchor"))
+                       "and their rows and columns differ. To sync all to one topic, %s.", what,
+                       f"name it with {called('sync_anchor')}. A {what} without messages on it is left out" if in_all else
+                       f"use only {what}s that have it")
     return max(shared, key=lambda t: sum(n[t] for n in counts), default=None)
 
 

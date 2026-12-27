@@ -243,11 +243,30 @@ def test_commands_that_read_only_the_index_name_it_too(trip, tmp_path, caplog):
     """The second scan reads no bag, and list and tag never do."""
     db = str(tmp_path / "i.db")
     assert CliRunner().invoke(app, ["scan", str(trip), "--db", db]).exit_code == 0
-    for command in (["scan", str(trip)], ["list"], ["tag", str(trip / "trip_0.mcap")]):
+    for command in (["scan", str(trip)], ["list"], ["list", "--json", "-"], ["tag", str(trip / "trip_0.mcap")]):
         caplog.clear()
         scanner.SAID.get().clear()  # a new process
-        assert CliRunner().invoke(app, [*command, "--db", db]).exit_code == 0
-        assert caplog.text.count(SAYS) == 1, command
+        result = CliRunner().invoke(app, [*command, "--db", db], env={"COLUMNS": "60"})
+        assert result.exit_code == 0
+        assert caplog.text.count(SAYS) == (command != ["list"]), command
+        if command == ["list"]:  # under the table, which says "incomplete", as for a damaged bag
+            table, _, below = result.stdout.partition("2 bags.")
+            assert "incomplete" in table and SAYS not in table
+            assert [x for x in below.splitlines() if SAYS in x] == [
+                f"Incomplete: trip_0.mcap, trip_2.mcap: Part of this recording is missing: {SAYS}"], result.stdout
+
+
+def test_list_names_what_each_recording_lacks(tmp_path):
+    """Two robots, one folder name: the same sentence for each, by the bags' names."""
+    for robot in "abcdefg":
+        (tmp_path / robot).mkdir()
+        folder = _folder(tmp_path / robot, listed=["trip_0.mcap", "trip_1.mcap"])
+        generate_bag(folder / "trip_0.mcap", BagConfig(duration_sec=0.2))
+    db = str(tmp_path / "i.db")
+    assert CliRunner().invoke(app, ["scan", str(tmp_path), "--db", db]).exit_code == 0
+    said = [x for x in CliRunner().invoke(app, ["list", "--db", db]).stdout.splitlines() if x.startswith("Incomplete: ")]
+    assert len(said) == 5 and len(set(said)) == 5, said
+    assert "2 more" in CliRunner().invoke(app, ["list", "--db", db]).stdout
 
 
 def test_it_is_not_the_cause_of_what_happened_in_a_window(trip, tmp_path):
