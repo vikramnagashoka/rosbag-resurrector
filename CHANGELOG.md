@@ -28,8 +28,8 @@ Python 3.12, memory added by the call:
   whatever the tolerance, so none is too wide.
 - `resurrector scan` takes 1.5 s for a 1.6 GB camera bag (6.6 s in 0.9.0).
 - A second scan of a folder reads only the bags that are new or changed.
-- `health` on a 344 MB recording without chunks (ROS 2's `fastwrite`)
-  takes 77 MB of memory (710 MB in 0.9.0).
+- `health` on a 346 MB recording without chunks (ROS 2's `fastwrite`)
+  adds 5 MB of memory (355 MB in 0.9.0).
 
 ### Coding agents
 
