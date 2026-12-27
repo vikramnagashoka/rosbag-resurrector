@@ -838,14 +838,7 @@ def _chunk_entries(fd: int, ci, wanted, prefix=None, checked=False) -> list[_Ent
     if len(records) != records_len:
         raise _Unreadable("it is cut short")
     _, _, size, crc, _ = _CHUNK.unpack_from(chunk, _RECORD.size)
-    if size != ci.uncompressed_size:  # one of the two is damaged, and it's what gets allocated
-        raise _Unreadable("it hasn't the size its index says")
-    if compression:
-        records = memoryview(_decompress(compression, records, size))
-    elif records_len != size:
-        raise _Unreadable("it hasn't the size its index says")
-    if crc and zlib.crc32(records) != crc:
-        raise _Unreadable("its checksum doesn't match")
+    records = checked_records(compression, records, size, crc, ci.uncompressed_size)
     index = b""
     if ci.message_index_length and (partial or not crc):
         index = os.pread(fd, ci.message_index_length, ci.chunk_start_offset + ci.chunk_length)
@@ -1149,6 +1142,21 @@ def _index_owners(index: bytes, ci, wanted) -> tuple[list[int], list[int], dict[
     every.sort()
     mine.sort()
     return every, mine, owner
+
+
+def checked_records(compression: str, data, size: int, crc: int, size_in_index: int) -> memoryview:
+    """The records in a chunk's ``data``, once they have the size and the CRC (0: none stored) the chunk
+    says. Whatever takes records out of a chunk goes through here: a changed byte raises, as a
+    ``ValueError`` that says what is wrong in a few words."""
+    if size != size_in_index:  # one of the two is damaged, and it's what gets allocated
+        raise _Unreadable("it hasn't the size its index says")
+    if compression:
+        data = _decompress(compression, data, size)
+    elif len(data) != size:
+        raise _Unreadable("it hasn't the size its index says")
+    if crc and zlib.crc32(data) != crc:
+        raise _Unreadable("its checksum doesn't match")
+    return memoryview(data)
 
 
 def _decompress(compression: str, data, size: int) -> bytes:

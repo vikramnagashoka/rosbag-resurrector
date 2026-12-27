@@ -65,6 +65,7 @@ from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
 from resurrector.core.bag_text import sec_text, short_names
 from resurrector.core.exceptions import (
+    COPY_AGAIN,
     DAMAGED_PARTS_NAMED,
     ConversionError,
     DamagedBagError,
@@ -227,20 +228,27 @@ def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
         data.update(topics_total=len(topics), topics_truncated=True,
                     topics_hint="bag_summary(offset=...) marks every such topic with decodable: false.")
     call = call or _current_call.get(None)
+    loadable, damaged = any(u.loadable for u in und), any(u.damaged for u in und)
     if call is not None:
         data["follow_up"] = _undecodable_follow_up(call[0], call[1], [u.topic for u in und], selected)
+    if not loadable:  # their type isn't known, or they aren't ROS messages
+        data["choices"].remove("load_definitions")
+        data.get("follow_up", {}).pop("load_definitions", None)
+    them = "it" if len(topics) == 1 else "them"
+    why = (f"{'its' if len(topics) == 1 else 'their'} message definition was in a part of the bag that is damaged"
+           if damaged and not loadable else f"the bag has no usable message definition for {them}")
     return ToolError(
         "undecodable_topics",
-        f"Resurrector can't decode {names}: the bag has no usable message definition for "
-        f"{'it' if len(topics) == 1 else 'them'}." if anchor is None else
-        anchor_problem(UndecodableTopic(**topics[0])),
-        hint=(
-            "Find the folder of .msg definitions: look in the workspace (<package>/msg/<Type>.msg, e.g. "
-            "under ~/ros2_ws/src), or ask the user. Call load_definitions(path) with it, then retry this "
-            "call. " + (
-                "Or go on without these topics: follow_up.health_only is that call (the health checks "
-                "still cover them)." if anchor is None else "Or pass another anchor, or none for the topic with the most messages.")
-        ),
+        f"Resurrector can't decode {names}: {why}." if anchor is None else anchor_problem(UndecodableTopic(**topics[0])),
+        hint=" ".join([
+            *([COPY_AGAIN] if damaged else []),
+            *(["Find the folder of .msg definitions: look in the workspace (<package>/msg/<Type>.msg, e.g. "
+               "under ~/ros2_ws/src), or ask the user. Call load_definitions(path) with it, then retry this "
+               "call."] if loadable else ["No definitions can help with that."]),
+            "Or pass another anchor, or none for the topic with the most messages." if anchor is not None else
+            f"Or go on without {'this topic' if len(topics) == 1 else 'these topics'}: follow_up.health_only is that "
+            f"call{'' if damaged else f' (the health checks still cover {them})'}.",
+        ]),
         **data,
     )
 

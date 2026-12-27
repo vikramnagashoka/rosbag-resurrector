@@ -192,6 +192,28 @@ test.describe('Explorer', () => {
     })
   })
 
+  test('a topic whose definition is in a damaged part says so, and is not decoded without it', async ({ page, request }) => {
+    // Would catch: values read one field to the left of where they are, from a changed
+    // definition; "the bag doesn't say what type it is"; and a folder of definitions asked for.
+    await withBag(request, bag.root, 'lost_definition', 'lost_definition', async ({ id }) => {
+      await page.goto(`/n/nb-bag-${id}`)
+      const notice = page.getByRole('region', { name: "Topics that can't be decoded" })
+      await expect(notice).toContainText(/\/own\s*unknown\s*its definition was in a damaged part of the bag, from 0\.000 s to \d\.\d+ s: its checksum doesn't match/)
+      await expect(notice).toContainText('Copy the bag again from where it was recorded if you can.')
+      await expect(notice.getByLabel('Folder of .msg files')).toHaveCount(0)
+      const read = (topic: string) => request.get(`/api/bags/${id}/topics/${topic}`, { params: { start_sec: 6, end_sec: 9 } })
+      expect((await read('/own')).status()).toBe(422)
+      expect((await read('/later')).ok()).toBe(true)
+
+      await page.locator('.nb-cmd-input').fill('bf["/own"].plot()')
+      await page.locator('.nb-cmd-input').press('Enter')
+      await expect(page.getByText("/own has no decoder, so its fields can't be read. The notice above says why.")).toBeVisible()
+      await notice.getByRole('button', { name: 'Hide' }).click()
+      await page.getByRole('button', { name: 'Why?' }).click()
+      await expect(notice).toBeVisible()
+    })
+  })
+
   test('part of a split recording is marked until the rest is back', async ({ page, request }) => {
     // Would catch: a green score for a trip with half its files gone, and the
     // note only in the terminal the dashboard was started from.

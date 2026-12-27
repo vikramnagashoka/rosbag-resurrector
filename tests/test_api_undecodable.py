@@ -52,7 +52,7 @@ def test_lists_undecodable_topics(setup):
         "undecodable": [{
             "topic": "/gizmo",
             "message_type": "acme_msgs/msg/Gizmo",
-            "reason": "the bag has only a ros2idl definition of it",
+            "reason": "the bag has only a ros2idl definition of it", "loadable": True, "damaged": False,
         }],
         "loaded_paths": [],
     }

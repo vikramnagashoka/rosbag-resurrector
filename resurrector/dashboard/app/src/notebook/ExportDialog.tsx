@@ -269,8 +269,8 @@ export default function ExportDialog({
           )}
           {undecodableTopics.length > 0 && (
             <div className="nb-export-hint">
-              Not exportable (no decoder): {undecodableTopics.join(', ')}. Load their .msg
-              definitions from the notice above the notebook to include them.
+              Not exportable (no decoder): {undecodableTopics.join(', ')}. The notice above
+              the notebook says why, and how to include them if they can be.
             </div>
           )}
         </div>

@@ -37,6 +37,7 @@ from resurrector.core import invocation
 from resurrector.core.bag_text import sec_text
 from resurrector.core.topic_names import not_synced, topic_list
 from resurrector.core.exceptions import (
+    COPY_AGAIN,
     BagNotFoundError,
     ClipModelError,
     DamagedBagError,
@@ -1562,7 +1563,7 @@ def _one_bag_error(exc: UnreadableBagError) -> str:
     if not isinstance(exc, DamagedBagError) or exc.anywhere:  # neither names flags or Python calls
         return exc.message
     return (
-        f"Can't read {exc.path}: {exc.what} Copy the bag again from where it was recorded if you can."
+        f"Can't read {exc.path}: {exc.what} {COPY_AGAIN}"
         + (" To save the rest as a bag of its own, plot a topic in the Explorer and use Trim manually."
            if exc.before or exc.after else "")
     )
@@ -1573,20 +1574,25 @@ def _undecodable_detail(topics: list, anchor: str | None = None) -> dict[str, An
     the ``anchor`` of a sync when that is the topic."""
     n = len(topics)
     listed = "; ".join(f"{t.topic} ({t.message_type}: {t.reason})" for t in topics)
+    it = "it" if n == 1 else "them"
+    damaged = any(t.damaged for t in topics)
+    ways_out = [
+        *([COPY_AGAIN[:-1]] if damaged else []),
+        *(["Load a folder of .msg definitions in the notice at the top of the bag's notebook"]
+          if any(t.loadable for t in topics) else []),
+    ]
+    last = "choose another anchor" if anchor is not None else f"leave {it} out{'' if damaged else f'; health still covers {it}'}"
+    way_out = f"{'. '.join(ways_out)}, or {last}." if ways_out else f"No definitions can help with that: {last}."
     return {
         "code": "undecodable_topics",
         "message": (
             f"{n} topic{'' if n == 1 else 's'} use{'s' if n == 1 else ''} a message type "
             f"Resurrector can't decode, so {'its' if n == 1 else 'their'} fields can't be "
-            f"read: {listed}. Load a folder of .msg definitions in the notice at "
-            f"the top of the bag's notebook, or leave {'it' if n == 1 else 'them'} out; health still covers "
-            f"{'it' if n == 1 else 'them'}."
-        ) if anchor is None else (
-            f"{anchor_problem(topics[0])} Load a folder of .msg definitions in the notice at the top of the bag's "
-            f"notebook, or choose another anchor."
-        ),
+            f"read: {listed}. {way_out}"
+        ) if anchor is None else f"{anchor_problem(topics[0])} {way_out}",
         "topics": [
-            {"topic": t.topic, "message_type": t.message_type, "reason": t.reason}
+            {"topic": t.topic, "message_type": t.message_type, "reason": t.reason,
+             "loadable": t.loadable, "damaged": t.damaged}
             for t in topics
         ],
     }

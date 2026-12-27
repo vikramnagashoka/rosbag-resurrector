@@ -179,7 +179,7 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
   const topicProblem = (name: string, wanted: string[], what: string): string | null => {
     if (wanted.includes(name)) return null
     if (!nb.bagTopics.some(t => t.name === name)) return `This bag has no topic ${name}. Type part of a name to see its topics.`
-    if ((nb.undecodableTopics ?? []).includes(name)) return `${name} has no decoder, so its fields can't be read. Load its .msg definitions from the notice above.`
+    if ((nb.undecodableTopics ?? []).includes(name)) return `${name} has no decoder, so its fields can't be read. The notice above says why.`
     return what
   }
 

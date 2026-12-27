@@ -27,7 +27,7 @@ import polars as pl
 from resurrector.core.bag_text import length_text, rate_text, sec_text
 from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError,
-    UnreadableBagError,
+    UnreadableBagError, went_without,
 )
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
@@ -1355,15 +1355,12 @@ class BagFrame:
         if undecodable:
             if not skip_undecodable:
                 raise UndecodableTopicError(undecodable, export=True)
-            left_out = {t.topic for t in undecodable}
-            topic_names = [t for t in selected if t not in left_out]
-            action_topics = [t for t in action_topics or [] if t not in left_out]
+            gone = {t.topic for t in undecodable}
+            topic_names = [t for t in selected if t not in gone]
+            action_topics = [t for t in action_topics or [] if t not in gone]
             if not topic_names:
                 raise UndecodableTopicError(undecodable)
-            logger.warning(
-                "Left out %s: the message type can't be decoded. The health checks still cover %s.",
-                ", ".join(sorted(left_out)), "it" if len(left_out) == 1 else "them",
-            )
+            logger.warning("%s", went_without(undecodable))
 
         # Checked even where they do nothing, so a typo doesn't pass for a setting.
         check_method(resolved["sync_method"])

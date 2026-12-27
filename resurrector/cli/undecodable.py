@@ -24,7 +24,7 @@ from resurrector.cli.console import Console, Table
 from rich.markup import escape as rich_escape
 from rich.prompt import Prompt
 
-from resurrector.core.exceptions import UndecodableTopic, anchor_problem
+from resurrector.core.exceptions import COPY_AGAIN, UndecodableTopic, anchor_problem, went_without
 from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders
 
 console = Console()
@@ -73,6 +73,8 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True, other_anchor
     can_skip = can_skip and not other_anchor
     if not _interactive() or not (loadable or can_skip):
         _print_problems(problems, err_console, other_anchor)
+        if any(t.damaged for t in problems):
+            err_console.print(COPY_AGAIN)
         if loadable:
             err_console.print(
                 f"Pass --decoders PATH (a folder of .msg files, or a Python file that calls "
@@ -135,11 +137,7 @@ def own_note(module: str = "bag_frame", starts: str = "Left out ") -> Iterator[N
 
 
 def left_out_note(problems: list[UndecodableTopic]) -> None:
-    names = ", ".join(t.topic for t in problems)
-    console.print(
-        f"[yellow]Left out {rich_escape(names)}: the message type can't be decoded. "
-        f"The health checks still cover {_them(problems)}.[/yellow]"
-    )
+    console.print(f"[yellow]{rich_escape(went_without(problems))}[/yellow]")
 
 
 def info_note(problems: list[UndecodableTopic]) -> None:

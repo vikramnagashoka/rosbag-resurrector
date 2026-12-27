@@ -13,7 +13,7 @@ beforeEach(() => {
     bag(1, 'a.mcap', ['/imu', '/joints', '/odd', '/tf']), bag(2, 'b.mcap', ['/imu', '/joints', '/odd', '/gps']),
   ])
   vi.spyOn(api, 'getBagDecoders').mockResolvedValue({
-    undecodable: [{ topic: '/odd', message_type: 'my/Odd', reason: '' }], loaded_paths: [] })
+    undecodable: [{ topic: '/odd', message_type: 'my/Odd', reason: '', loadable: true, damaged: false }], loaded_paths: [] })
 })
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 

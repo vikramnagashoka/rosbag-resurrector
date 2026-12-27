@@ -32,7 +32,7 @@ logger = logging.getLogger("resurrector.ingest.parser")
 
 from mcap.exceptions import McapError
 from mcap.reader import make_reader
-from mcap.records import Channel, Schema
+from mcap.records import Channel, Chunk, Message as McapMessage, Schema
 from mcap.stream_reader import StreamReader, breakup_chunk
 
 from resurrector.core.bag_text import short_repr
@@ -200,38 +200,80 @@ def _summary_intact(f) -> bool | None:
     return zlib.crc32(footer[:-12], zlib.crc32(f.read(end - start))) == crc
 
 
+@dataclass
+class _LostChannel(Channel):
+    """A channel whose message definition was in a part of the file that is damaged."""
+    lost: str = ""  # where, and what is wrong there
+
+
 def add_schemas(f, summary) -> None:
     """Add the message definitions the index leaves out, as with the noRepeatedSchemas
     storage option: they are among the messages, each before the first that uses it.
 
     Most recorders write one right before that message, and some all of them at
-    the start, so those chunks are read first and seldom any other."""
+    the start, so those chunks are read first and seldom any other. A chunk that
+    is damaged gives none: a changed definition would decode every message of
+    its topic wrongly. The channels left without one become :class:`_LostChannel`."""
     counts = summary.statistics.channel_message_counts if summary.statistics else None
     needed = {ch.id: ch.schema_id for ch in summary.channels.values()
               if ch.schema_id and ch.schema_id not in summary.schemas and (counts is None or counts.get(ch.id))}
     if not needed:
         return
     chunks = {ci.chunk_start_offset: ci for ci in sorted(summary.chunk_indexes, key=lambda ci: ci.chunk_start_offset)}
-    first: dict[int, int] = {}
+    first: dict[int, int] = {}  # where in the file each channel's first message is
     for at, ci in chunks.items():
         for cid in needed.keys() & ci.message_index_offsets.keys():
             first.setdefault(cid, at)
+    broken: list[tuple[int, DamagedBagError]] = []  # what doesn't read, and where in the file it is
+
+    def take(record, here: int, size_in_index: int) -> None:
+        records = [record]
+        if isinstance(record, Chunk):
+            data = fast_mcap.checked_records(record.compression, record.data, record.uncompressed_size,
+                                             record.uncompressed_crc, size_in_index)
+            records = breakup_chunk(replace(record, compression="", data=bytes(data)))
+        for r in records:
+            if isinstance(r, Schema):
+                summary.schemas.setdefault(r.id, r)
+            elif isinstance(r, McapMessage) and r.channel_id in needed:
+                first[r.channel_id] = min(first.get(r.channel_id, here), here)
+
+    def doesnt_read(e: Exception, here: int, start: int, end: int) -> None:
+        why = e if isinstance(e, fast_mcap._Unreadable) else ValueError(
+            f"it can't be read: {e.strerror}" if isinstance(e, OSError) else "its bytes don't parse")
+        broken.append((here, fast_mcap.damaged(f.name, summary, why, start, end)))
+
+    wanted = set(needed.values())
     for at in dict.fromkeys([*list(chunks)[:1], *sorted(first.values()), *chunks]) or [0]:
+        ci = chunks.get(at)  # None: there is no index, and this goes through all of the file
+        whole = ci or summary.statistics
+        here, start, end = at, whole.message_start_time if whole else 0, whole.message_end_time if whole else 0
         try:
             f.seek(at)
-            records = StreamReader(f, skip_magic=at > 0, emit_chunks=at > 0, record_size_limit=None).records
-            if at:
-                chunk = next(records)
-                if chunk.uncompressed_size != chunks[at].uncompressed_size:
-                    continue
-                records = breakup_chunk(chunk)
-            for record in records:
-                if isinstance(record, Schema):
-                    summary.schemas.setdefault(record.id, record)
-                    if summary.schemas.keys() >= set(needed.values()):
-                        return
-        except Exception as e:  # each decompressor has its own; reading the messages says what is damaged
-            logger.debug("No definitions read from offset %d: %r", at, e)
+            for record in StreamReader(f, skip_magic=at > 0, emit_chunks=True, record_size_limit=None).records:
+                here = at or f.tell()
+                if ci is not None and not isinstance(record, Chunk):
+                    raise fast_mcap._Unreadable("the index points at something else")
+                times = ci or (record if isinstance(record, Chunk) else None)
+                try:
+                    take(record, here, times.uncompressed_size if times else 0)
+                except Exception as e:  # what follows this chunk may read
+                    doesnt_read(e, here, times.message_start_time, times.message_end_time)
+                if summary.schemas.keys() >= wanted:
+                    return
+                if ci is not None:
+                    break
+                start = max(start, times.message_end_time if times else 0)
+        except Exception as e:
+            doesnt_read(e, here, start, max(start, end))
+    for cid, schema_id in needed.items():
+        # It was written before the channel's first message.
+        lost = [e for at, e in broken if at <= first.get(cid, at)]
+        if schema_id not in summary.schemas and lost:
+            e = lost[0].together_with(lost[1:])
+            part = "one of the damaged parts" if e.parts[1:] else "a damaged part"
+            summary.channels[cid] = _LostChannel(**vars(summary.channels[cid]), lost=(
+                f"its definition was in {part} of the bag, {e.where}: {'; '.join(e.reasons)}"))
 
 
 def _ros1_to_ros2(summary) -> None:
@@ -242,7 +284,7 @@ def _ros1_to_ros2(summary) -> None:
     it is, without a ``to_cdr``."""
     schemas = {}
     for cid, channel in summary.channels.items():
-        if channel.message_encoding != "ros1":
+        if channel.message_encoding != "ros1" or isinstance(channel, _LostChannel):
             continue
         schema = summary.schemas.get(channel.schema_id)
         to_cdr = None
@@ -461,7 +503,7 @@ class MCAPParser:
                     msg_type, schema, self._bag_bodies, channel, self._first_size(channel.topic))
             if reason is not None:
                 found[channel.topic] = UndecodableTopic(
-                    channel.topic, msg_type, reason, loadable=schema is not None and _not_cdr(channel, schema) is None)
+                    channel.topic, msg_type, reason, _loadable(channel, schema), isinstance(channel, _LostChannel))
         return [found[t] for t in sorted(found)]
 
     def _first_size(self, topic: str) -> int | None:
@@ -669,9 +711,9 @@ class MCAPParser:
                                       data=_decode_failure(msg_type, data, exc, failures))
                         continue
                 parsed = _decode_with(decoder, msg_type, data, failures)
-                if parsed.get("_unparsed") and msg_type not in warned:
-                    _warn_unparsed(channel.topic, msg_type, reason)
-                    warned.add(msg_type)
+                if parsed.get("_unparsed") and (kind := msg_type if schema else channel.topic) not in warned:
+                    _warn_unparsed(channel.topic, msg_type, reason, _loadable(channel, schema))
+                    warned.add(kind)
                 yield Message(topic=channel.topic, timestamp_ns=log_time, data=parsed,
                               raw_data=data, sequence=sequence, publish_time_ns=publish_time)
         finally:
@@ -1173,6 +1215,11 @@ def _not_cdr(channel, schema) -> str | None:
     return "it's ROS 1 data"
 
 
+def _loadable(channel, schema) -> bool:
+    """Whether loading definitions could decode the channel, where nothing does yet."""
+    return schema is not None and _not_cdr(channel, schema) is None
+
+
 def _choose_decoder(
     msg_type: str, schema, bag_bodies: Callable[[], dict[str, str]] = _no_bodies, channel=None,
     size: int | None = None,
@@ -1196,6 +1243,8 @@ def _choose_decoder(
     and so has a type whose writer just left its definition out. ``size``, a
     message's length, tells them apart: the second kind's messages hold data.
     """
+    if isinstance(channel, _LostChannel):
+        return None, None, channel.lost
     decoder = _DECODER_REGISTRY.get(msg_type)
     not_cdr = _not_cdr(channel, schema)
     if not_cdr is not None:
@@ -1416,11 +1465,11 @@ class _FailureLog:
         self.counts.clear()
 
 
-def _warn_unparsed(topic: str, msg_type: str, reason: str | None = None) -> None:
+def _warn_unparsed(topic: str, msg_type: str, reason: str | None = None, loadable: bool = True) -> None:
     logger.warning(
-        "Topic '%s': can't decode %s%s, so its messages carry raw bytes only. "
-        "Load its definitions with resurrector.load_decoders(path).",
+        "Topic '%s': can't decode %s%s, so its messages carry raw bytes only.%s",
         topic, msg_type, f" ({reason})" if reason else "",
+        " Load its definitions with resurrector.load_decoders(path)." if loadable else "",
     )
 
 
@@ -1575,9 +1624,9 @@ def _row_maker(
 
     def make(data: bytes, ts: int) -> dict:
         parsed = _decode_with(decoder, msg_type, data, failures)
-        if parsed.get("_unparsed") and msg_type not in warned:
-            _warn_unparsed(topic, msg_type, reason)
-            warned.add(msg_type)
+        if parsed.get("_unparsed") and (kind := msg_type if schema else topic) not in warned:
+            _warn_unparsed(topic, msg_type, reason, _loadable(channel, schema))
+            warned.add(kind)
         row = {"timestamp_ns": ts}
         if "_parse_error" in parsed or "_unparsed" in parsed:
             return row

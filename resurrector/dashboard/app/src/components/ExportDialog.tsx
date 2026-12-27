@@ -327,8 +327,9 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
           )}
           {undecodableTopics.length > 0 && (
             <div style={{ fontSize: 12, color: '#8b949e', marginTop: 6 }}>
-              Not exportable (no decoder): {undecodableTopics.join(', ')}. Load their .msg
-              definitions in <a href={`/n/nb-bag-${bagId}`} style={{ color: '#58a6ff' }}>this bag&apos;s notebook</a> to include them.
+              Not exportable (no decoder): {undecodableTopics.join(', ')}.{' '}
+              <a href={`/n/nb-bag-${bagId}`} style={{ color: '#58a6ff' }}>This bag&apos;s notebook</a> says why, and
+              how to include them if they can be.
             </div>
           )}
         </div>

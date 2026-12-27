@@ -188,6 +188,8 @@ export interface UndecodableTopicInfo {
   topic: string
   message_type: string
   reason: string
+  loadable: boolean   // whether definitions could help
+  damaged: boolean    // its definition was in a part of the bag that is damaged
 }
 
 export interface BagDecoders {

@@ -35,7 +35,7 @@ from mcap.opcode import Opcode
 from mcap.records import Attachment, Metadata
 from mcap.stream_reader import MAGIC_SIZE
 
-from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
+from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError, UndecodableTopicError
 from resurrector.core.export import refuse_to_overwrite_source
 from resurrector.core.output_folder import output_file, refuse_to_replace_file
 from resurrector.core.paths import user_path
@@ -171,6 +171,8 @@ def trim_to_mcap(
             .mcap (``BagEndingError``), the range is empty or has a NaN, or
             ``topics`` is an empty list.
         TopicNotFoundError: One of ``topics`` isn't in the bag.
+        UndecodableTopicError: The definition of one of ``topics`` was in a part of
+            the bag that is damaged, so nothing could read the copy's messages.
         EmptyExportError: No message in the range, so no file is written.
             (A latched topic on its own still gets its message from before.)
     """
@@ -190,6 +192,8 @@ def trim_to_mcap(
     known = [t.name for t in metadata.topics]
     if missing := [t for t in topics or [] if t not in known]:
         raise TopicNotFoundError(missing, known, source)
+    if lost := [t for t in parser.undecodable_topics(topics) if t.damaged]:
+        raise UndecodableTopicError(lost)
     refuse_to_replace_file(output, overwrite)
     bag_start_ns = metadata.start_time_ns
     target_start_ns = bag_start_ns + max(sec_to_ns(start_sec), 0)

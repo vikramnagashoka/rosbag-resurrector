@@ -407,6 +407,19 @@ class UndecodableTopic:
     # Whether loading .msg definitions could help: not when the messages
     # aren't ROS 2's serialization at all, or their type isn't known.
     loadable: bool = True
+    # The bag's definition of it was in a part that is damaged.
+    damaged: bool = False
+
+
+COPY_AGAIN = "Copy the bag again from where it was recorded if you can."
+
+
+def went_without(topics: Sequence[UndecodableTopic], of: str = "") -> str:
+    """What an export or a playback says of the topics it goes on without; ``of`` names the bag."""
+    said = f"Left out {', '.join(sorted(t.topic for t in topics))}{of and f' of {of}'}: the message type can't be decoded"
+    if why := "; ".join(dict.fromkeys(t.reason for t in topics if t.damaged)):
+        return f"{said}; {why}. {COPY_AGAIN}"
+    return f"{said}. The health checks still cover {'it' if len(topics) == 1 else 'them'}."
 
 
 def anchor_problem(t: UndecodableTopic) -> str:
@@ -446,24 +459,26 @@ class UndecodableTopicError(ResurrectorError, ValueError):
         if anchor is not None:
             lines = [anchor_problem(t) for t in self.topics]
         it = "it" if n == 1 else "them"
-        other = "Or"
+        other, covers = "Or", f"; health_report() still covers {it}"
+        if damaged := any(t.damaged for t in self.topics):
+            lines.append(COPY_AGAIN)
+            covers = ""  # it raises
         if any(t.loadable for t in self.topics):
             lines.append(
                 "Load the message definitions with resurrector.load_decoders(path): a "
                 "folder of .msg files (your ROS workspace or an installed share/ "
                 "folder), or a Python file that calls register_decoder."
             )
-        else:
+        elif not damaged:
             other = "No definitions can help with that:"
         if anchor is not None:
             lines.append(f"{other} choose another anchor.")
         elif export:
             lines.append(
-                f"{other} pass skip_undecodable=True to export the other topics; "
-                f"health_report() still covers {it}."
+                f"{other} pass skip_undecodable=True to export the other topics{covers}."
             )
         else:
-            lines.append(f"{other} leave {it} out; health_report() still covers {it}.")
+            lines.append(f"{other} leave {it} out{covers}.")
         self.message = "\n".join(lines)
         super().__init__(self.message)
 
@@ -1105,7 +1120,7 @@ class DamagedBagError(UnreadableBagError):
         if self.anywhere:
             rest = (" The mcap command-line tool (https://mcap.dev/guides/cli) can save the messages that are there: "
                     f"mcap recover {shlex.quote(str(path))} -o fixed.mcap")
-        super().__init__(path, self.reason, f"{self.what} Copy the bag again from where it was recorded if you can.{rest}")
+        super().__init__(path, self.reason, f"{self.what} {COPY_AGAIN}{rest}")
 
     def together_with(self, others: list[DamagedBagError]) -> DamagedBagError:
         """This error for the bag's ``others`` too, its damaged parts after
@@ -1153,11 +1168,15 @@ class DamagedBagError(UnreadableBagError):
             return f"some of its messages are missing, and nothing tells which ({why})."
         if not (self.before or self.after):
             return f"all of its data is damaged ({why})."
+        return f"its data {self.where} is damaged ({why})."
+
+    @property
+    def where(self) -> str:
+        """The damaged parts, as "from 1.000 s to 2.000 s and from ..."."""
         named = [f"from {sec_text(start, 3)} s to {sec_text(end, 3)} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]
         if more := len(self.parts) - len(named):
             named.append(f"in {more} more part{'s' if more > 1 else ''}")
-        listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
-        return f"its data {listed} is damaged ({why})."
+        return named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
 
 
 class ImpossibleTimeError(UnreadableBagError):

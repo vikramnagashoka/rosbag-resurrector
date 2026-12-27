@@ -44,6 +44,7 @@ from resurrector.core.exceptions import (  # noqa: F401
     InvalidNameError,
     UndecodableTopicError,
     UnreadableBagError,
+    went_without,
 )
 
 if TYPE_CHECKING:
@@ -1203,13 +1204,12 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
         _check_anchor(config, ref, bf, [*topics, *actions])
         check_anchor(bf, anchor, [*topics, *actions], export_format, sync_cfg is not None)
         if skip_undecodable and (undecodable := bf.undecodable_topics([*topics, *actions])):
-            left_out = {t.topic for t in undecodable}
-            topics = [t for t in topics if t not in left_out]
-            actions = [t for t in actions if t not in left_out]
+            gone = {t.topic for t in undecodable}
+            topics = [t for t in topics if t not in gone]
+            actions = [t for t in actions if t not in gone]
             if not topics:
                 raise UndecodableTopicError(undecodable)
-            logger.warning("Left out %s of %s: the message type can't be decoded.",
-                           ", ".join(sorted(left_out)), names[ref["path"]])
+            logger.warning("%s", went_without(undecodable, names[ref["path"]]))
         episodes.append((bf, check_export(bf, topics, export_format, config.get("downsample_hz"),
                                           sync=sync_cfg is not None, anchor=anchor, action_topics=actions)))
     return episodes
