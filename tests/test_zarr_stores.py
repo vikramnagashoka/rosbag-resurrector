@@ -213,7 +213,7 @@ def test_a_column_that_fails_beside_one_of_the_same_letters(tmp_path, zarr_forma
     """Would catch: the array that was written being removed for the one that wasn't."""
     from resurrector.core import export
 
-    def columns(chunks, append):
+    def columns(chunks, append, *_):
         append("T", np.array([1.0, 2.0]), False)
         append("t", np.array([3.0]), False)
         return 2, [export.ExportColumnFailure("t", "ValueError", "no")]

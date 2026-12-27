@@ -466,6 +466,10 @@ def _runs_of(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[list[np.ndarra
     return runs, sizes[sizes >= 0]
 
 
+def _joined(runs: list[np.ndarray]) -> np.ndarray:
+    return np.concatenate([np.zeros(0, dtype=np.int64), *runs])
+
+
 class MCAPParser:
     """Parser for MCAP format files (ROS2 default)."""
 
@@ -873,27 +877,34 @@ class MCAPParser:
 
     def interval_runs(self, topic: str) -> list[np.ndarray]:
         """Intervals between messages of ``topic`` over the whole bag, in runs: all of a small
-        topic's as one, else RUNS samples (:meth:`sampled_timing`). From the message index, or
+        topic's as one, else RUNS samples (:meth:`iter_samples`). From the message index, or
         without one from the messages. Empty where the times don't read."""
+        return self._from_runs(topic, "intervals", list) or []
+
+    def intervals_ns(self, topic: str) -> np.ndarray:
+        """:meth:`interval_runs` in one array, for what doesn't mind where a run ends."""
+        return _joined(self.interval_runs(topic))
+
+    def _from_runs(self, topic: str, name: str, make: Callable[[list[np.ndarray]], Any]) -> Any:
+        """What ``make`` makes of the :meth:`interval_runs` of ``topic``, and of the others that
+        cost no more; None without a message. It is kept with the summary as ``name``, for as
+        long as the file is the same. The runs of 1000 topics are 16 MB: who needs a number of
+        each keeps that."""
         from resurrector.ingest.health_check import EXACT_MESSAGES
 
         count = self._infos()[topic].message_count
         if not count:
-            return []
+            return None
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
-            # Kept with the summary, for as long as the file is the same.
-            kept = summary.__dict__.setdefault("intervals", {})
+            kept = summary.__dict__.setdefault(name, {})
             if topic not in kept:
                 if count > EXACT_MESSAGES:
-                    kept.update({t: runs for t, (runs, _) in self.sampled_timing().items()})
+                    found = ((t, runs) for t, (runs, _) in self.iter_samples())
                 else:
-                    kept.update(self._small_intervals(f, summary, topic))
-        return kept.get(topic, [])
-
-    def intervals_ns(self, topic: str) -> np.ndarray:
-        """:meth:`interval_runs` in one array, for what doesn't mind where a run ends."""
-        return np.concatenate([np.zeros(0, dtype=np.int64), *self.interval_runs(topic)])
+                    found = self._small_intervals(f, summary, topic).items()
+                kept.update((t, make(runs)) for t, runs in found)
+        return kept.get(topic)
 
     def _small_intervals(self, f, summary, topic: str) -> dict[str, list[np.ndarray]]:
         """:meth:`interval_runs` of a topic with no more than EXACT_MESSAGES, and of the others that cost no more."""
@@ -950,7 +961,8 @@ class MCAPParser:
         """How long ``topic`` usually takes from one send to the next
         (:func:`usual_interval`): what a silence is measured in. None without a rate."""
         rate = self._infos()[topic].frequency_hz
-        return usual_interval(self.intervals_ns(topic)) or (1e9 / rate if rate else None)
+        usual = self._from_runs(topic, "usual_intervals", lambda runs: usual_interval(_joined(runs)))
+        return usual or (1e9 / rate if rate else None)
 
     def _infos(self) -> dict[str, TopicInfo]:
         if self._topics is None:

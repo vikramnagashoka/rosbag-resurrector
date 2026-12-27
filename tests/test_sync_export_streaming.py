@@ -455,12 +455,12 @@ def test_zarr_appends_whole_chunks_for_a_synced_export(bag, tmp_path, monkeypatc
     heights: list[int] = []
     real = export_module._write_numpy_columns
 
-    def spy(chunks, append):
+    def spy(chunks, append, *rest):
         def tap():
             for chunk in chunks:
                 heights.append(chunk.height)
                 yield chunk
-        return real(tap(), append)
+        return real(tap(), append, *rest)
 
     monkeypatch.setattr(export_module, "_write_numpy_columns", spy)
     bf = BagFrame(bag)
