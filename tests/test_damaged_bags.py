@@ -481,7 +481,7 @@ def everything(path, folder, ranges):
 
     def health(part):
         report = part.health_report()
-        return report.score, [i.message for i in report.issues]
+        return report.score, [i.message for i in report.issues if i.check_name != "damaged_file"]
     for a, b in [(None, None), *ranges]:
         part = bf if a is b is None else bf.time_slice(a, b)
         to = folder / f"{path.parent.name}-{a}-{b}"
@@ -516,6 +516,11 @@ def warned(caplog):
     return [r.message for r in caplog.records if "wrong times" in r.message]
 
 
+def faults(path):
+    """What the health report says of the file itself."""
+    return [i.message for i in BagFrame(path).health_report().issues if i.check_name == "damaged_file"]
+
+
 @pytest.mark.parametrize("late", [0, HALF], ids=["in order", "late messages"])
 @pytest.mark.parametrize("wrong", WRONG_TIMES | HARMLESS)
 def test_wrong_times_in_a_chunks_header_without_an_index(tmp_path, caplog, wrong, late):
@@ -527,7 +532,7 @@ def test_wrong_times_in_a_chunks_header_without_an_index(tmp_path, caplog, wrong
     ranges = [(first - 0.1, last + 0.1), (first + 0.05, first + 0.2), (last - 0.2, last), (0, first), (last + 0.01, None)]
     assert everything(bad, tmp_path, ranges) == everything(good, tmp_path, ranges)
     assert not diff_bags(good, bad).has_changes
-    assert len(warned(caplog)) == (wrong not in HARMLESS)
+    assert len(warned(caplog)) == len(faults(bad)) == (wrong not in HARMLESS)
 
 
 @pytest.mark.parametrize("compression", CODECS)
@@ -538,7 +543,63 @@ def test_a_writer_that_leaves_out_chunk_times(tmp_path, caplog, compression):
         change_times(bad, at, WRONG_TIMES["not given"])
     ranges = [(1.0, 2.0), (1.4, 1.5), (7.0, None)]
     assert everything(bad, tmp_path, ranges) == everything(good, tmp_path, ranges)
-    assert not warned(caplog)
+    assert not warned(caplog) and not faults(bad)
+
+
+@pytest.mark.parametrize("pread", [True, False], ids=["", "as on Windows"])
+@pytest.mark.parametrize("crc", [True, False], ids=["checksums", "none"])
+@pytest.mark.parametrize("headers", [True, False], ids=["headers too", "index only"])
+@pytest.mark.parametrize("some", [1, 2], ids=["all", "every other"])
+def test_a_writer_that_leaves_chunk_times_out_of_the_index(tmp_path, caplog, monkeypatch, pread, crc, headers, some):
+    """Would catch: 0 rows for a time range, without a word, or with one that says that none is left out."""
+    if not pread:
+        monkeypatch.delattr(os, "pread")
+    good, bad = two_bags(tmp_path, enable_crcs=crc, compression=CompressionType.NONE)
+    chunks = records(bad, 0x08)
+    for at in chunks[::some] + (records(bad, 0x06) if headers else []):
+        change_times(bad, at, WRONG_TIMES["not given"])
+    data = bytearray(bad.read_bytes())
+    if crc:
+        start = struct.unpack_from("<Q", data, len(data) - 28)[0]
+        struct.pack_into("<I", data, len(data) - 12, zlib.crc32(data[start:-12]))
+        bad.write_bytes(bytes(data))
+    ranges = [(1.0, 2.0), (1.4, 1.5), (7.0, None)]
+    assert everything(bad, tmp_path, ranges) == everything(good, tmp_path, ranges)
+    assert len(warned(caplog)) == 1 and f"in its index for {len(chunks[::some])} chunk" in faults(bad)[0]
+
+
+@pytest.mark.parametrize("crc", [True, False], ids=["checksums", "none"])
+def test_health_says_that_a_file_has_wrong_times(tmp_path, crc):
+    """Wherever health is shown. The messages are all there, so no score or gate changes. The wrong entry is the
+    second, which starts and ends between its neighbours: only a read of the whole file shows it."""
+    good, bad = two_bags(tmp_path, enable_crcs=crc, compression=CompressionType.NONE)
+    change_times(bad, records(bad, 0x08)[1], lambda s, e: (s + SEC // 10, e - SEC // 10))
+    data = bytearray(bad.read_bytes())
+    if crc:
+        start = struct.unpack_from("<Q", data, len(data) - 28)[0]
+        struct.pack_into("<I", data, len(data) - 12, zlib.crc32(data[start:-12]))
+        bad.write_bytes(bytes(data))
+    says = "This file has wrong times in its index for 1 chunk. The messages' own are used here"
+    for path, want in ((good, 0), (bad, 1)):
+        report = BagFrame(path).health_report()
+        assert [i.severity.value for i in report.issues if i.message.startswith(says)] == ["warning"] * want
+        out = tools.call("health_check", {"bag": str(path)})
+        assert sum(i["message"].startswith(says) for i in out["issues"]) == want
+        shown = CliRunner().invoke(app, ["health", str(path)], env={"COLUMNS": "400"}).output
+        assert (says in " ".join(shown.split())) == want
+        assert out["score"] == report.score == BagFrame(good).health_report().score
+        for gate in (["qc", str(path)], ["health", str(path), "--json", "-"]):
+            ran = CliRunner().invoke(app, gate)
+            assert ran.exit_code == 0 and (says in " ".join(ran.output.split())) == want, ran.output
+
+
+def test_health_of_a_part_before_what_is_lost(tmp_path):
+    path = write_bag(tmp_path / "run.mcap", index_types=IndexType.NONE)
+    data, at = bytearray(path.read_bytes()), middle(records(path, 0x06))
+    data[at - 6] ^= 4  # the third byte of the record's length
+    path.write_bytes(data)
+    issues = BagFrame(path).time_slice(0, 1).health_report().issues
+    assert [i.severity.value for i in issues if "of it can be found" in i.message] == ["warning"]
 
 
 @pytest.mark.parametrize("compression", CODECS)
@@ -615,7 +676,7 @@ def test_wrong_times_in_an_index_without_a_checksum(tmp_path, caplog, monkeypatc
     assert {k: v for k, v in got.items() if k not in errors} == {k: v for k, v in right.items() if k not in errors}
     # Where chunks overlap, an entry whose times could be right is only found out while its messages are read.
     assert not errors or late and pread and where == "a chunk's entry" and wrong in ("starts later", "both later")
-    assert len(warned(caplog)) == 1 or errors
+    assert errors or len(warned(caplog)) == len(faults(bad)) == 1
 
 
 @pytest.mark.parametrize("chunked", [True, False], ids=["chunks", "no chunks"])

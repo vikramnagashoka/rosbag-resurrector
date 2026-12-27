@@ -170,7 +170,9 @@ def _summary(f, reader):
             if intact is False:
                 raise ValueError("the index doesn't match its checksum")
             summary.unchecked = intact is None
-            if summary.unchecked and not fast_mcap.index_holds_up(f, summary):
+            if not summary.unchecked:
+                fast_mcap.fill_in_times(f, summary)
+            elif not fast_mcap.index_holds_up(f, summary):
                 raise ValueError("the index lists data the file doesn't have")
     if summary is None:
         raise UnreadableBagError(f.name, ValueError("it has no index"))
@@ -376,6 +378,7 @@ def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_t
             own.schemas = _Definitions({**summary.schemas, **own.schemas})  # with what add_schemas found
             if summary.unchecked:  # this reader sorts chunks by the times in the index
                 fast_mcap.check_times(f, summary, range(len(summary.chunk_indexes)))
+                fast_mcap.say_wrong(f, summary)
             own.chunk_indexes = summary.chunk_indexes
             fast_mcap.check_headers(f, summary, start_time_ns, end_time_ns)
         for schema, channel, msg in reader.iter_messages(
@@ -794,6 +797,13 @@ class MCAPParser:
         writes none by default) a changed byte can't be told from a real value."""
         with open(self.path, "rb") as f:
             return fast_mcap.has_checksums(f, _summary(f, _reader(f)))
+
+    def file_faults(self) -> tuple[str, str]:
+        """What was found wrong with the file though its messages read, so far: its times, and
+        a part that can't be found. Each a sentence that begins after the file's name, or ""."""
+        with open(self.path, "rb") as f:
+            summary = _summary(f, _reader(f))
+        return fast_mcap.wrong_times(summary), fast_mcap.kept(summary).lost
 
     def iter_raw(
         self,

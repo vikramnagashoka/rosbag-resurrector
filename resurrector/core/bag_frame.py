@@ -1130,6 +1130,9 @@ class BagFrame:
         if missing := missing_file_issue(self._parser.path):
             report.issues = _worst_first([*report.issues, missing])
             report.recommendations.insert(0, MISSING_FILE_ADVICE)
+        if faults := [HealthIssue("damaged_file", Severity.WARNING, f"This file {what}")
+                      for what in self._parser.file_faults() if what]:
+            report.issues = _worst_first([*report.issues, *faults])
         if not self.has_checksums:
             report.issues.append(HealthIssue("checksums", Severity.INFO, (
                 "This file stores no chunk checksums, so damage that only changes a value can't be detected")))
