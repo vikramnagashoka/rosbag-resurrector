@@ -14,7 +14,6 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import UndecodableTopicError, UnreadableBagError
 from resurrector.core.trim import trim_to_mcap
 from resurrector.ingest import fast_mcap
-from resurrector.ingest import parser as parser_mod
 from tests.test_damaged_bags import _isolated, cli, damage, flip, summary, write_bag  # noqa: F401
 
 S = 10**9
@@ -73,8 +72,8 @@ def _agent_output(tmp_path, monkeypatch):
 def opened(monkeypatch):
     """How many chunks were taken apart to look for definitions."""
     took = []
-    breakup = parser_mod.breakup_chunk
-    monkeypatch.setattr(parser_mod, "breakup_chunk", lambda chunk: took.append(chunk) or breakup(chunk))
+    look = fast_mcap.schemas_and_channels
+    monkeypatch.setattr(fast_mcap, "schemas_and_channels", lambda records: took.append(records) or look(records))
     return took
 
 

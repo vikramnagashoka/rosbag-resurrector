@@ -24,6 +24,7 @@ import zstandard
 from fastapi.testclient import TestClient
 from mcap._chunk_builder import ChunkBuilder
 from mcap.reader import make_reader
+from mcap.records import Chunk, Schema
 from mcap.writer import CompressionType, IndexType, Writer
 from typer.testing import CliRunner
 
@@ -36,7 +37,7 @@ from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, Un
 from resurrector.core.invocation import command_line
 from resurrector.core.qc import run_qc
 from resurrector.core.trim import trim_to_mcap
-from resurrector.ingest import fast_mcap
+from resurrector.ingest import fast_mcap, parser
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.scanner import SAID, scan_path
 from tests.fixtures.cli_logging import restored_logging
@@ -708,6 +709,57 @@ def test_a_size_that_no_memory_holds():
     with pytest.raises(fast_mcap._Unreadable, match="decompress"):
         fast_mcap.checked_records("zstd", damaged, 1000, 0, 1000)
     assert fast_mcap.checked_records("zstd", packed, 1000, 0, 1000) == raw
+
+
+@pytest.mark.parametrize("index", [IndexType.ALL, IndexType.CHUNK, IndexType.NONE], ids=["index", "chunks only", "none"])
+@pytest.mark.parametrize("compression", CODECS)
+@pytest.mark.parametrize("damaged", ["the definition of /a", "the definition of /b", "nothing", "/a's, which the third has"])
+def test_a_lost_definition_is_looked_for_up_to_the_first_messages(tmp_path, monkeypatch, index, compression, damaged):
+    """With the noRepeatedSchemas storage option. /b starts halfway, and /c has the type of /a and starts late.
+    Would catch: all of the file read each time it is opened, 45 s a GB, for a definition that isn't further on."""
+    path = tmp_path / "run.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f, compression=compression, chunk_size=1000, index_types=index, repeat_schemas=False)
+        w.start(profile="ros2")
+        one = w.register_schema("demo/msg/One", "ros2msg", b"float64 one")
+        a, b, c = w.register_channel("/a", "cdr", one), None, None
+        for i in range(800):
+            if i == 400:
+                b = w.register_channel("/b", "cdr", w.register_schema("demo/msg/Two", "ros2msg", b"float64 two"))
+            if i == 700:
+                c = w.register_channel("/c", "cdr", one)
+            if i == 55 and "third" in damaged:
+                w._Writer__chunk_builder.add_schema(Schema(one, b"float64 one", "ros2msg", "demo/msg/One"))
+            for ch in (a, b, c):
+                if ch:
+                    w.add_message(ch, START + i * 10**7, b"\0\1\0\0" + struct.pack("<d", i), START)
+        w.finish()
+    chunks = records(path, 0x06)
+    half = next(k for k, at in enumerate(chunks) if struct.unpack_from("<Q", path.read_bytes(), at + 8)[0] >= START + 4 * SEC)
+    if damaged != "nothing":
+        data = bytearray(path.read_bytes())
+        for k in [0, 1] if "third" in damaged else [half if "/b" in damaged else 0]:
+            data[chunks[k] + 60] ^= 0xFF
+        path.write_bytes(data)
+    read, real = [], parser.StreamReader
+
+    class Counting(real):
+        @property
+        def records(self):
+            for r in super().records:
+                read.append(r)
+                yield r
+    monkeypatch.setattr(parser, "StreamReader", Counting)
+    lost = {t.topic: t.reason for t in BagFrame(path)._parser.undecodable_topics()}
+    assert set(lost) == {"the definition of /a": {"/a", "/c"}, "the definition of /b": {"/b"}}.get(damaged, set())
+    for why in lost.values():
+        assert "its definition was in a damaged part of the bag" in why, why
+    for topic, name in (("/b", "two"), ("/c", "one")):
+        if topic not in lost:
+            assert name in BagFrame(path).time_slice(7.5, None)[topic].to_polars().columns
+    # What /b needs can be anywhere up to its first message, halfway.
+    n = sum(isinstance(r, Chunk) for r in read)
+    assert len(chunks) > 40 and n <= (half + 3 if "/b" in damaged or index != IndexType.ALL else 5), (n, half, len(chunks))
 
 
 def test_times_found_by_reading_outlast_the_summary(tmp_path, caplog):

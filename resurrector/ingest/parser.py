@@ -9,6 +9,7 @@ an MCAP file come out of here in their ROS 2 form, name, definition and bytes
 from __future__ import annotations
 
 import errno
+import math
 import os
 import re
 import shlex
@@ -31,7 +32,7 @@ import numpy as np
 from mcap.exceptions import McapError
 from mcap.reader import make_reader
 from mcap.records import Channel, Chunk, Message as McapMessage, Schema
-from mcap.stream_reader import StreamReader, breakup_chunk
+from mcap.stream_reader import StreamReader
 
 from resurrector.core.bag_text import short_repr
 from resurrector.core.exceptions import (
@@ -229,7 +230,12 @@ def add_schemas(f, summary) -> None:
     Most recorders write one right before that message, and some all of them at
     the start, so those chunks are read first and seldom any other. A chunk that
     is damaged gives none: a changed definition would decode every message of
-    its topic wrongly. The channels left without one become :class:`_LostChannel`."""
+    its topic wrongly. The channels left without one become :class:`_LostChannel`.
+
+    A lost one costs no read of the whole file: past the first chunk that reads
+    and has a message of the channel (the second of those the index lists, should
+    its definition be repeated) there's nothing to look for. Only one that was
+    written long before the first message takes a read of all that lies between."""
     counts = summary.statistics.channel_message_counts if summary.statistics else None
     needed = {ch.id: ch.schema_id for ch in summary.channels.values()
               if ch.schema_id and ch.schema_id not in summary.schemas and (counts is None or counts.get(ch.id))}
@@ -237,30 +243,45 @@ def add_schemas(f, summary) -> None:
         return
     chunks = {ci.chunk_start_offset: ci for ci in sorted(summary.chunk_indexes, key=lambda ci: ci.chunk_start_offset)}
     first: dict[int, int] = {}  # where in the file each channel's first message is
+    enough: dict[int, int] = {}  # and up to where to look for its definition
     for at, ci in chunks.items():
         for cid in needed.keys() & ci.message_index_offsets.keys():
-            first.setdefault(cid, at)
+            if first.setdefault(cid, at) == enough.get(cid, at):
+                enough[cid] = at
     broken: list[tuple[int, DamagedBagError]] = []  # what doesn't read, and where in the file it is
 
     def take(record, here: int, size_in_index: int) -> None:
-        records = [record]
         if isinstance(record, Chunk):
-            data = fast_mcap.checked_records(record.compression, record.data, record.uncompressed_size,
-                                             record.uncompressed_crc, size_in_index)
-            records = breakup_chunk(replace(record, compression="", data=bytes(data)))
-        for r in records:
-            if isinstance(r, Schema):
-                summary.schemas.setdefault(r.id, r)
-            elif isinstance(r, McapMessage) and r.channel_id in needed:
-                first[r.channel_id] = min(first.get(r.channel_id, here), here)
+            schemas, channels = fast_mcap.schemas_and_channels(fast_mcap.checked_records(
+                record.compression, record.data, record.uncompressed_size, record.uncompressed_crc, size_in_index))
+        else:
+            schemas = [record] if isinstance(record, Schema) else []
+            channels = {record.channel_id} if isinstance(record, McapMessage) else set()
+        for schema in schemas:
+            summary.schemas.setdefault(schema.id, schema)
+        for cid in channels & needed.keys():
+            first[cid] = min(first.get(cid, here), here)
+            enough.setdefault(cid, here)
+
+    def last_place() -> float:
+        """Up to where in the file to look for the definitions that are still missing."""
+        places: dict[int, float] = {}
+        for cid, schema_id in needed.items():
+            if schema_id not in summary.schemas:
+                places[schema_id] = min(places.get(schema_id, math.inf), enough.get(cid, math.inf))
+        return max(places.values(), default=-1)
 
     def doesnt_read(e: Exception, here: int, start: int, end: int) -> None:
         why = e if isinstance(e, fast_mcap._Unreadable) else ValueError(
             f"it can't be read: {e.strerror}" if isinstance(e, OSError) else "its bytes don't parse")
         broken.append((here, fast_mcap.damaged(f.name, summary, why, start, end)))
+        for cid in [cid for cid, at in enough.items() if at == here]:  # the next one may have it
+            enough[cid] = next((at for at, ci in chunks.items() if at > here and cid in ci.message_index_offsets), here)
 
-    wanted = set(needed.values())
+    until, known = last_place(), (len(enough), len(summary.schemas), 0)
     for at in dict.fromkeys([*list(chunks)[:1], *sorted(first.values()), *chunks]) or [0]:
+        if at > until:
+            continue
         ci = chunks.get(at)  # None: there is no index, and this goes through all of the file
         whole = ci or summary.statistics
         here, start, end = at, whole.message_start_time if whole else 0, whole.message_end_time if whole else 0
@@ -275,9 +296,9 @@ def add_schemas(f, summary) -> None:
                     take(record, here, times.uncompressed_size if times else 0)
                 except Exception as e:  # what follows this chunk may read
                     doesnt_read(e, here, times.message_start_time, times.message_end_time)
-                if summary.schemas.keys() >= wanted:
-                    return
-                if ci is not None:
+                if known != (known := (len(enough), len(summary.schemas), len(broken))):
+                    until = last_place()
+                if ci is not None or here >= until:
                     break
                 start = max(start, times.message_end_time if times else 0)
         except Exception as e:

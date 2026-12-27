@@ -61,7 +61,7 @@ from operator import itemgetter, sub
 from typing import IO, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 from mcap.data_stream import ReadDataStream
-from mcap.records import Chunk, ChunkIndex
+from mcap.records import Chunk, ChunkIndex, Schema
 
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError
 from resurrector.ingest.scanner import SAID
@@ -69,6 +69,7 @@ from resurrector.ingest.scanner import SAID
 logger = logging.getLogger("resurrector.ingest.fast_mcap")
 
 _OP_FOOTER = 0x02
+_OP_SCHEMA = 0x03
 _OP_MESSAGE = 0x05
 _OP_CHUNK = 0x06
 _OP_MESSAGE_INDEX = 0x07
@@ -1267,6 +1268,21 @@ def _scan(records: memoryview, wanted, records_at: int | None = None) -> list[_E
     if pos != end:
         raise _Unreadable("its bytes don't parse")
     return out
+
+
+def schemas_and_channels(records: memoryview) -> tuple[list[Schema], set[int]]:
+    """The schemas in a chunk's records, and the channels that have messages there."""
+    schemas, channels, pos, end = [], set(), 0, len(records)
+    while pos < end:
+        op, length = _RECORD.unpack_from(records, pos)
+        if op == _OP_MESSAGE:
+            channels.add(records[pos + 9] | records[pos + 10] << 8)
+        elif op == _OP_SCHEMA:
+            schemas.append(Schema.read(ReadDataStream(io.BytesIO(records[pos + 9:pos + 9 + length]))))
+        pos += 9 + length
+    if pos != end:
+        raise _Unreadable("its bytes don't parse")
+    return schemas, channels
 
 
 def _scan_prefixes(records: memoryview, wanted, records_at: int, prefix: dict[int, int]) -> list[_Entry]:
