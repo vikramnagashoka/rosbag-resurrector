@@ -1075,6 +1075,7 @@ class BagFrame:
                 runs_after=after or ti.name in later,
                 begins_ns=start if ti.name in earlier or before and first is not None else None,
                 ends_ns=end if ti.name in later or after and last is not None else None,
+                recorded_hz=whole.frequency_hz or 0.0,
             )
         # The usual interval and size of the bigger topics, from the index;
         # a smaller one is judged by all its messages.

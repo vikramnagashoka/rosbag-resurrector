@@ -368,6 +368,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   came late aren't counted as missing. It names the topics it can't judge, and
   why, and says when a file has no checksums to find damage with. A file
   without an index gets the same report as one with it.
+- Messages larger than usual, such as a list that grew, are a warning in
+  `health` and cost one point. The health of a time slice notes a topic that
+  is a quarter or more slower there than on average.
 - `contract check` fails for a topic that stopped before the end of the
   recording, if its average up to there is too low. `contract init` names what
   health found in the good run.

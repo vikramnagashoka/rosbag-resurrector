@@ -409,7 +409,7 @@ for issue in report.issues:
 
 "Expected" is the topic's own typical interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps. The report names those it can't judge, and why, except the latched ones.
 
-**Topics judged by their count.** On a topic of several nodes, such as `/tf`, no interval between two messages says that one is missing. The same goes for a node that sends many messages at a time, and for very uneven times. Health judges these by how many messages come. It tells a silence of the whole topic, and one of several nodes that stops, if that one sent about a tenth of the messages. In a short recording, or with nodes of 1 or 2 Hz, only a larger one shows, and the report says how large.
+**Topics judged by their count.** On a topic of several nodes, such as `/tf`, no interval between two messages says that one is missing. The same goes for a node that sends many messages at a time, and for very uneven times. Health judges these by how many messages come. It tells a silence of the whole topic, and one of several nodes that stops, if that one sent about a tenth of the messages. In a short recording, or with nodes of 1 or 2 Hz, only a larger one shows. The report says how large, or that it can't judge the topic.
 
 **Two readings.** Some times look the same whether messages were lost or the topic sends that way. The report then has a warning that names both, with the share that would be missing. It costs one point:
 
@@ -429,6 +429,8 @@ for issue in report.issues:
 - One of several nodes that stops, if it sent less than about 8% of the messages.
 - A silence on a topic that has nothing to send, such as `/cmd_vel`, `/joy`, contacts, or detections with nothing in view, looks like a gap. So does each pause of a second or more of a sensor that is switched on and off. Leave these out: see `--ignore-topic` below.
 - On a topic that sends one message for each object in view, fewer objects look like a slower rate.
+- A rate that changes, on a topic with fewer than about 30 messages.
+- In a time slice, a rate that is lower from its start to its end: a slice is judged by itself. A note says so when it is a quarter or more below the topic's average over the whole recording.
 
 A contract knows the rate: `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. The check fails when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`), or when the topic stopped before the end and its average up to there is. `contract init` says so when health has warnings or errors about the good run itself, but for those about message sizes, which a contract doesn't hold.
 
@@ -438,7 +440,7 @@ What is an **error**, and what a warning:
 |---|---|---|
 | A topic is silent, or slower | A second or more between messages, and at least five of its intervals, or of its longest usual silences where it is judged by its count | Shorter, or slower than usual for most of the recording, or slower on a node that sends whenever it is done with something |
 | A topic ends before the recording does | 10 seconds before, or a fifth of a recording shorter than 50 seconds. It costs a point per percent of the recording | Less, from 5% of the recording on |
-| Message sizes | A tenth of the messages have another size than usual | Fewer |
+| Message sizes | A tenth of the messages are smaller than usual | Fewer, or larger ones: a longer list or text, or a setting that changed. Larger ones cost one point |
 | Messages missing | A fifth of the topic | Fewer. Five lost messages of a 1 kHz IMU are 6 ms |
 | The whole recording pauses | Messages are missing. It takes up to 20 points off the bag's score, and none off a topic's | The messages came late and are all there |
 | Log times | 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, the same for every message, or a step back of 100 ms or more | A smaller step back |

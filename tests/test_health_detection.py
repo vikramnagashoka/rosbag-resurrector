@@ -369,7 +369,26 @@ class TestSizes:
         for at in (900, 1024):  # a changed setting, in the middle of a block of messages or between two
             cut = np.where(np.arange(1200) < at, 150_000, 256_000)
             th = report({"/camera": t}, sizes={"/camera": cut}).topic_scores["/camera"]
+            assert th.score == 99 and th.issues[0].severity is Severity.WARNING
+            assert "larger than usual (up to 256000 bytes, usually 150000)" in th.issues[0].message
+            cut = np.where(np.arange(1200) < at, 150_000, 60_000)
+            th = report({"/camera": t}, sizes={"/camera": cut}).topic_scores["/camera"]
             assert th.score < 100 and th.issues[0].severity is Severity.ERROR
+
+    def test_as_many_smaller_ones_are_a_fault_whatever_others_grew(self):
+        sizes = np.full(1000, 500)
+        sizes[300:420], sizes[700:780] = 2000, 10
+        (issue,) = report({"/a": every(10, 100)}, sizes={"/a": sizes}).topic_scores["/a"].issues
+        assert issue.severity is Severity.ERROR and "200 messages with abnormal size (10 to 2000 bytes" in issue.message
+
+    @pytest.mark.parametrize("share, times", [(0.15, 1), (0.3, 3), (0.45, 5)])
+    def test_a_list_that_grows_now_and_then_isnt_an_error(self, share, times):
+        """Would catch: qc failing for "656 messages with abnormal size" of detections that were empty until something came."""
+        sizes = np.full(3000, 64)
+        for at in np.linspace(100, 2000, times).astype(int):
+            sizes[at:at + int(3000 * share / times)] = 604
+        th = report({"/detections": every(10, 300)}, sizes={"/detections": sizes}).topic_scores["/detections"]
+        assert th.score == 99 and [i.severity for i in th.issues] == [Severity.WARNING]
 
 
 def test_a_silence_shared_by_every_topic_is_the_recorder():
@@ -645,8 +664,20 @@ class TestTimeSlices:
     def test_the_slice_has_its_own_usual_interval(self, sliceable):
         """Would catch: a slice judged by the rate of the whole bag: the first half
         of a topic that later doubles its rate read as 30 s of rate drop."""
-        for a, b in [(0, 29), (31, 60)]:
-            assert sliceable.time_slice(a, b).health_report().topic_scores["/faster"].issues == []
+        slower, faster = (sliceable.time_slice(a, b).health_report().topic_scores["/faster"] for a, b in [(0, 29), (31, 60)])
+        assert slower.score == faster.score == 100 and not faster.issues
+        assert ["on average over all of it" in i.message for i in slower.issues] == [True]
+
+    def test_events_that_came_less_often_in_a_slice_by_chance_have_no_note(self, tmp_path):
+        """Would catch: "~0.35Hz in this part of the recording, and ~0.5Hz on average" of button presses."""
+        for seed in range(6):
+            events = np.sort(np.random.default_rng(seed).uniform(0, 300, 150))
+            rows = [("/a", T0 + int(x * SEC), None) for x in events] + [("/b", int(x), None) for x in every(5, 300)]
+            bf = BagFrame(write_bag(tmp_path / f"{seed}.mcap", rows))
+            for a in range(0, 240, 25):
+                for length in (30, 60):
+                    th = bf.time_slice(a, a + length).health_report().topic_scores["/a"]
+                    assert not any("in this part" in i.message for i in th.issues), (seed, a, length)
 
     def test_a_topic_with_messages_elsewhere_did_record_some(self, sliceable):
         r = sliceable.time_slice(10, 15).health_report()
@@ -781,7 +812,7 @@ class TestOneLinePerTopicAndCheck:
         assert self.lines({**REF, "/a": every(100, 15, start=5)}) == [("error", "/a", "topic_completeness", (
             "Topic starts 5.0s after bag start; Topic ends 9.9s before bag end"))]
         ((*_, size),) = self.lines({"/a": every(10, 30)}, sizes={"/a": [100] * 150 + [900] + [100] * 149})
-        assert size.endswith("median: 100 bytes), first at 15.00s")
+        assert "usually 100)" in size and size.endswith(", first at 15.00s")
 
     def test_everything_stays_in_issues(self):
         r = report({"/a": holed(600, 30)})

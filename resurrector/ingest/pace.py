@@ -292,20 +292,32 @@ def _unevenness(d: np.ndarray) -> float:
 
 
 def _as_long_as_it_takes(pieces: list[np.ndarray]) -> bool:
-    """Whether each interval is as long as it is, whatever the one before was. After a longer one, a
-    timer's is shorter: whatever holds up its messages, the correlation of the two is -0.5."""
-    products = squares = 0.0
-    pairs = 0
+    """Whether each interval is as long as it is, whatever the one before was. After a longer one, a timer's is
+    shorter: whatever holds up its messages, the correlation of the two is -0.5, and nearer to 0 where one delay is like
+    the next. But eight of them together are about as long as any other eight, and those of a computation vary more."""
+    follows, grows, pairs = [], [], 0
     for d in pieces:
         own = d / (np.median(d) or np.inf)
-        usual = own < 1.6  # no message is missing
-        x = own - own[usual].mean()
+        usual = (own > 0.5) & (own < 1.6)  # no message is missing, or is another node's in between
         both = usual[1:] & usual[:-1]
+        if not both.any():
+            continue
         pairs += int(both.sum())
-        products += float((x[1:] * x[:-1])[both].sum())
-        squares += float((x[1:] ** 2 + x[:-1] ** 2)[both].sum()) / 2
-    # With many messages missing, the usual ones are too few to tell.
-    return products > -0.25 * squares and pairs >= max(32, 0.6 * sum(len(d) - 1 for d in pieces))
+        x = own - own[usual].mean()
+        if squares := float((x[1:] ** 2 + x[:-1] ** 2)[both].sum()) / 2:
+            follows.append(float((x[1:] * x[:-1])[both].sum()) / squares)
+        off = own - np.round(own)  # so that one is none where a message is missing, or another node's in between
+        if len(d) >= 17 and (one := np.abs(off - np.median(off)).mean()):
+            of_eight = np.convolve(off, np.ones(8), "valid")
+            grows.append(np.abs(of_eight - np.median(of_eight)).mean() / one)
+    # With many messages missing, the usual intervals are too few to tell.
+    if not follows or pairs < max(32, 0.6 * sum(len(d) - 1 for d in pieces)):
+        return False
+    # Of the middle piece: where the rate changes, the intervals before and after are like the ones next to them.
+    like_one = np.median(follows) / 0.25 + 1
+    if len(grows) >= 8:
+        like_one += (np.median(grows) - 1.65) / 0.6
+    return bool(like_one > 0)
 
 
 def _spread_of_counts(runs: list[np.ndarray]) -> float:
@@ -353,9 +365,7 @@ def _repeats_after(runs: list[np.ndarray]) -> int:
     """
     alike, weight, n = np.zeros(_LONGEST_PATTERN + 1), np.zeros(_LONGEST_PATTERN + 1), 0
     for d in runs:
-        lags = min(_LONGEST_PATTERN, max(3, len(d) // 4)) + 1
-        if len(d) < 9:
-            continue
+        lags = min(_LONGEST_PATTERN, len(d) // 4) + 1
         # A silence is no pattern, nor is a rate that changed: so not the intervals, but how
         # much each differs from the one before.
         x = np.diff(np.minimum(d, 3 * np.median(d)))
@@ -455,20 +465,30 @@ def _sent_together(runs: list[np.ndarray]) -> Pace | None:
     between, in_runs, sizes = [b for b in between if len(b)], sizes, np.concatenate(sizes)
     if len(sizes) < 10:
         return None
+    if sizes.std() > 0.8 * sizes.mean() and np.median([len(n) for n in in_runs]) < 9:
+        return None  # one message, 64, one, one: of several nodes, and a run has too few sends to show how they repeat
     pace = _one_by_one(between)
-    if pace.counted or not _whole_lengths(np.concatenate(between), pace.interval_ns):
+    if pace.counted or pace.interval_ns <= 0:
         return None
-    usual = int(np.bincount(sizes).argmax())
+    sends, usual = np.concatenate(between), int(np.bincount(sizes).argmax())
+    if not _whole_lengths(sends, pace.interval_ns):
+        # Those of a timer whose intervals vary by 15% are still all of one length. Where the sends aren't all
+        # alike, another node's come in between.
+        one_length = (np.abs(sends / pace.interval_ns - 1) <= 0.35).mean() >= 0.93
+        if not one_length or (sizes == usual).mean() < 0.95:
+            return None
     # One message for each object that is tracked: their number changes every now and then.
     alike = [int(n[0]) for n in in_runs if len(n) >= 8 and (n == n[0]).all()]
     changes = np.count_nonzero(np.diff(alike))
     # Nor does one lose messages from every other send: 250 Hz on a clock that ticks every 10 ms comes 3, 2, 3, 2 at a time.
-    whole = (usual > 1 and (sizes == usual).mean() >= 0.5 and (sizes > usual).mean() <= 0.02 and changes < 3
-             and _like_the_one_before(in_runs) > -0.3)
+    # Where many sends lack some, they are lost by chance if few messages are: one in five is an object out of sight as often.
+    full, lost_of = (sizes == usual).mean(), _lost_of(in_runs)
+    whole = (usual > 1 and (full >= 0.75 or full >= 0.5 and lost_of is not None and lost_of[1] <= 0.12)
+             and (sizes > usual).mean() <= 0.02 and changes < 3 and _like_the_one_before(in_runs) > -0.3)
     each = float(usual) if whole else float(sizes.mean())
     most = usual if whole else math.ceil(np.quantile(sizes, 0.99))
     return replace(pace, each=each, together_ns=0.4 * apart, whole=whole, most=most,
-                   vary=0.0 if whole else float(sizes.std()) / each, lost_of=None if whole else _lost_of(in_runs))
+                   vary=0.0 if whole else float(sizes.std()) / each, lost_of=None if whole else lost_of)
 
 
 def _lost_of(sizes: list[np.ndarray]) -> tuple[int, float] | None:
@@ -1194,20 +1214,24 @@ class Tally:
         return 1 - takes if on_beat is False and not slower and nodes != 1 else None
 
     def _on_beat(self, period: float) -> bool | None:
-        """Whether the longest silences are multiples of ``period``, give or take 1%, as those of one sender
+        """Whether the longest silences are multiples of ``period``, give or take 3%, as those of one sender
         are. None: that doesn't show. Those that are all as long as each other are of some period or other."""
         silences = self.silences(0)
         length = (silences[:, 1] - silences[:, 0]) / period
         length = length[(length > 1.5) & (length < 500)]
-        if len(length) < 20:
+        if len(length) < 5:
             return None
         _, which, many = np.unique(length.round(), return_inverse=True, return_counts=True)
-        near = np.linspace(0.99, 1.01, 161)
+        near = np.linspace(0.97, 1.03, 481)
         off = np.cos(2 * np.pi * length / near[:, None])
         fit, by_length = float(off.mean(axis=1).max()), float((off @ (1 / many[which])).max()) / len(many)
-        if len(many) >= 8 and by_length >= max(0.5, 1.7 * len(many) ** -0.5):
+        # Some period near this one fits a few silences of any lengths, the longer they are, the better. How
+        # unlikely it is that it fits these as well (Chernoff's bound), for each that is tried.
+        k = np.linspace(0, 100, 401)
+        unlikely = len(many) * float((k * by_length - np.log(np.i0(k))).max())
+        if by_length >= 0.5 and unlikely >= 4 + math.log(max(1.0, 0.06 * float(length.max()))):
             return True
-        return False if fit < 0.5 else None
+        return False if fit < 0.5 and len(length) >= 20 else None
 
     def silences(self, at_least: float, at_most: float = np.inf) -> np.ndarray:
         """Those of the longest silences that have such a length, in order."""

@@ -77,7 +77,7 @@ def test_a_size_step_between_two_blocks():
     for i in range(edge + 200):
         update_state(state, "/camera", T0 + i * 33_000_000, 150_000 if i < edge else 256_000, config)
     r = HealthChecker(config).run_streaming({"/camera": state}, T0, T0 + (edge + 199) * 33_000_000)
-    assert [i.message[:33] for i in r.issues] == ["200 messages with abnormal size ("] and r.score < 100
+    assert [i.message[:33] for i in r.issues] == ["200 messages larger than usual (u"] and r.score < 100
 
 
 @pytest.mark.parametrize("seed", range(60))

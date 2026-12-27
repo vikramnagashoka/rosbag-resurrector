@@ -211,10 +211,14 @@ class TestAPartOfARecording:
         assert "dropped to 5.0Hz (expected ~10.0Hz)" in drop.message
 
     def test_a_slice_with_its_own_rate_is_not_judged_by_the_whole(self, tmp_path):
-        """A camera at 10 Hz for 20 s of its 60, else at 30: within those it is a steady 10 Hz topic."""
+        """A camera at 10 Hz for 20 s of its 60, else at 30: within those it is a steady 10 Hz topic. Would catch: not
+        a word of that it has 23 Hz on average."""
         cam = np.concatenate([every(30, 20), every(10, 20, 20), every(30, 20, 40)])
         bf = BagFrame(bag_of(tmp_path / "b.mcap", {"/imu": every(100, 60), "/cam": jitter(cam)}, chunk_size=4096))
-        assert bf.time_slice(22, 38).health_report().topic_scores["/cam"].issues == []
+        part = bf.time_slice(22, 38).health_report().topic_scores["/cam"]
+        assert part.score == 100
+        assert [i.message for i in part.issues] == [
+            "~10.0Hz in this part of the recording, and ~23.3Hz on average over all of it"]
         (drop,) = warned(bf.time_slice(10, 40).health_report().topic_scores["/cam"].issues)
         assert "dropped to 10.0Hz" in drop.message or "rose to 30" in drop.message
 

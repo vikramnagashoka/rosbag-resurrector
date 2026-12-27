@@ -495,6 +495,7 @@ class TopicHealthState:
     begins_ns: int | None = None
     ends_ns: int | None = None
     known: bool = False  # the pace is that of the whole recording: the part has too few messages to tell
+    recorded_hz: float = 0.0  # its average over the whole recording
 
     count: int = 0
     begun: bool = False  # it has a message with a time
@@ -1106,10 +1107,17 @@ def _count_steady(state: TopicHealthState, judged: np.ndarray, final: bool) -> N
         state.steady_intervals += int(n.sum())
 
 
+def _by_chance(state: TopicHealthState, n: int, off: float, of: int) -> bool:
+    """Whether ``n`` intervals in a row of a node that sends when it is done can be longer or shorter by ``off`` usual
+    ones in all by chance. The more came (``of``), the more chances: some in a row that all took long come once an hour."""
+    chances = 3 + math.log(of + 1)
+    return state.when_done and off <= state.uneven * max(6 * n ** 0.5, (2 * n * chances) ** 0.5 + chances)
+
+
 def _record_slow(state: TopicHealthState, start: int, end: int, n: int, upto: int, config: HealthConfig) -> None:
     fewer = (end - start) / state.interval_ns - n
-    if state.when_done and fewer <= 6 * state.uneven * n ** 0.5:
-        return  # as many by chance
+    if _by_chance(state, n, fewer, state.intervals + upto):
+        return
     state.slow.join(start, end, n, state.intervals + upto, state, config)
     state.slow_ns += end - start
     state.lacking += max(0.0, fewer * state.each)
@@ -1189,9 +1197,10 @@ def _end_fast(state: TopicHealthState, run: _FastStretch, upto: int, config: Hea
     early = run.n_at_end - length / state.interval_ns  # so many more than usual
     late = run.before / state.interval_ns
     late += _give_or_take(state, late)
+    at = state.intervals + upto - run.n + run.n_at_end
     if (run.n_at_end >= 2 * _LOOK_BACK and length > ms_to_ns(config.rate_drop_window_ms)
-            and early > max(_FAST_BY, 1.02 * late + 1)):
-        state.fast.join(run.start, run.end, run.n_at_end, state.intervals + upto - run.n + run.n_at_end, state, config)
+            and early > max(_FAST_BY, 1.02 * late + 1) and not _by_chance(state, run.n_at_end, early, at)):
+        state.fast.join(run.start, run.end, run.n_at_end, at, state, config)
         state.fast_ns += length
 
 
@@ -1380,7 +1389,7 @@ def _find_missing(
 
 def _longest_usual(state: TopicHealthState) -> float:
     """How many typical intervals long one is by chance. What a computation takes varies by a factor."""
-    return math.exp(4.5 * state.uneven) if state.when_done else 1 + 3.5 * state.uneven
+    return math.exp(5.3 * state.uneven) if state.when_done else 1 + 3.5 * state.uneven
 
 
 def _record_missing(state: TopicHealthState, g: _LongInterval, config: HealthConfig) -> None:
@@ -1788,12 +1797,19 @@ def _rate_result(
             topic=topic, **_span_of(start, end),
             details={"rise_hz": hz, "expected_hz": expected, "count": state.fast.count},
         ))
+    here, due = state.tally.rate_while_sending(), state.recorded_hz * span / 1e9
+    # A part that is slower from its start to its end is steady by itself. Silences elsewhere only lower the average.
+    if (here < (1 - config.rate_drop_threshold) * state.recorded_hz and due - state.dated > 3 * due ** 0.5):
+        issues.append(HealthIssue(
+            check, Severity.INFO, f"~{rate_text(here)}Hz in this part of the recording, and ~{rate_text(state.recorded_hz)}Hz "
+            "on average over all of it", topic=topic, **_span_of(state.first_ts, state.last_ts),
+            details={"actual_hz": here, "recorded_hz": state.recorded_hz}))
     changed = _RATE_COST * state.fast_ns / span if span else 0.0
     if idles and not swings:  # else the messages that a slower stretch lacks are missing ones, and cost what those do
         changed += _RATE_COST * (state.slow_ns - state.fewer_ns) / span + _GAP_COST * state.fewer / (state.dated + state.fewer)
     score = max(0.0, 100 * (1 - changed))
     return _result(check, score, issues, significant_drops=state.slow.count, slow_sec=state.slow_ns / 1e9,
-                   rises=state.fast.count, one_of_several=one_of_several, sending_hz=state.tally.rate_while_sending(),
+                   rises=state.fast.count, one_of_several=one_of_several, sending_hz=here,
                    may_lack=(two_ways.share, two_ways.instead) if (two_ways := _two_ways(state)) else None)
 
 
@@ -2066,7 +2082,8 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
     # messages smaller, where the key frames of a video are larger.
     n, (_, apart, squares) = state.size_changes, state.size_apart
     regular = squares / (n - 1) <= 1.1 * (apart / (n - 1)) ** 2 if n >= 10 else False
-    varies = n >= 3 and n > 0.01 * state.size_count or regular or n >= 10 and state.size_larger >= 0.9 * state.size_off
+    larger = state.size_larger >= 0.9 * state.size_off
+    varies = n >= 3 and n > 0.01 * state.size_count or regular or n >= 10 and larger
     drifts = not state.size_jumped
     if drifts:
         severity = Severity.INFO
@@ -2077,6 +2094,10 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
         message = (f"Message size often changes ({state.size_min} to {state.size_max} bytes, usually "
                    f"{state.typical_size:.0f}): normal for a type with lists or text in it, "
                    f"a sign of corrupt messages in any other")
+    elif larger:
+        severity = Severity.WARNING
+        message = (f"{_count(state.size_off, 'message')} larger than usual (up to {state.size_max} bytes, usually "
+                   f"{state.typical_size:.0f}): a longer list or text, or a setting that changed")
     else:
         severity = Severity.WARNING if share < 0.1 else Severity.ERROR
         message = (f"{_count(state.size_off, 'message')} with abnormal size ({state.size_min} to "
@@ -2095,7 +2116,7 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
             "max_size": float(state.size_max),
         },
     )
-    return _result(check, 100 if varies or drifts else 100 * (1 - _SIZE_COST * share), [issue])
+    return _result(check, 100 if varies or drifts or larger else 100 * (1 - _SIZE_COST * share), [issue])
 
 
 def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
