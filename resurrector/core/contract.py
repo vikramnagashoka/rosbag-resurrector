@@ -17,6 +17,7 @@ Format: YAML (nicer to hand-edit) or JSON, by file extension.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from collections.abc import Iterable
@@ -33,6 +34,8 @@ from resurrector.core.units import at_most, number
 from resurrector.ingest.health_check import HealthConfig, Severity, _is_latched, sent_every
 from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
 from resurrector.ingest.scanner import missing_note, say_missing
+
+logger = logging.getLogger("resurrector.core.contract")
 
 # Default rate tolerance when inferring: widen the observed [min,max] by ±20%
 # so normal run-to-run jitter doesn't trip the contract.
@@ -153,6 +156,7 @@ class Contract:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Contract":
         """Raises :class:`ContractError` on an unknown key or a value of the wrong type."""
+        missing = d.get("_missing_parts") if isinstance(d, dict) else None
         d = _keys(d, CONTRACT_KEYS, None)
         version = d.get("version", 1)
         if isinstance(version, bool) or version not in (1, "1"):
@@ -171,6 +175,7 @@ class Contract:
                 for name, tc in topics.items() if not name.startswith("_")
             },
             tf_frames=list(frames),
+            missing_parts=[str(m) for m in missing] if isinstance(missing, list) else [],
         )
 
 
@@ -191,8 +196,11 @@ class ContractViolation:
 
 @dataclass
 class ContractResult:
+    """``notes`` tells what to know of the contract itself: that a file was
+    missing from a recording it was made from. That is no violation."""
     bag_path: str
     violations: list[ContractViolation] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
     __repr__ = short_repr
 
@@ -206,6 +214,7 @@ class ContractResult:
             "passed": self.passed,
             "n_violations": len(self.violations),
             "violations": [v.to_dict() for v in self.violations],
+            **({"notes": self.notes} if self.notes else {}),
         }
 
     def to_json(self, indent: int | None = 2) -> str:
@@ -408,6 +417,10 @@ def infer_contract(
 # ---------------------------------------------------------------------------
 
 
+def _made_without(contract: Contract) -> list[str]:
+    return [f"The contract may lack what a missing file held. When it was made: {note}" for note in contract.missing_parts]
+
+
 def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
     """Validate a bag against a contract. Collects all violations (doesn't
     stop at the first), so a CI run reports everything wrong at once.
@@ -415,7 +428,7 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
     A split recording with a file missing is one (``bag_incomplete``): nobody
     can tell what that file held."""
     bag_path = user_path(bag_path)
-    result = ContractResult(bag_path=str(bag_path))
+    result = ContractResult(bag_path=str(bag_path), notes=_made_without(contract))
 
     def unreadable(e: Exception) -> ContractResult:
         result.violations.append(ContractViolation(
@@ -572,4 +585,6 @@ def load_contract(path: str | Path) -> Contract:
         raise ContractError(e.problem, e.where, path) from None
     if not contract.topics and not contract.tf_frames:
         raise ContractError("it requires no topics and no TF frames, so every bag would pass", path=path)
+    for note in _made_without(contract):
+        logger.warning("%s: %s", Path(path).name, note)
     return contract

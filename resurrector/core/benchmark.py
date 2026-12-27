@@ -37,11 +37,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from resurrector.core.exceptions import BenchmarkFileError
+from resurrector.core.exceptions import BenchmarkFileError, IncompleteBagError
 from resurrector.core.export_listing import some
 from resurrector.core.paths import user_path
 from resurrector.core.units import at_most, limit_as_json
-from resurrector.ingest.scanner import missing_note
+from resurrector.ingest.scanner import missing_note, say_missing
 
 Direction = Literal["lower_is_better", "higher_is_better", "stable"]
 
@@ -338,8 +338,17 @@ def capture_baseline(bag_path: str | Path, specs: list[MetricSpec]) -> dict[str,
     Raises:
         UnknownMetricError: also for a metric that isn't a finite number (a
             column holding NaN), which nothing could be compared with.
+        IncompleteBagError: for a split recording with a file missing, whose
+            metrics are those of the files that are there.
     """
+    check_whole(bag_path)
     return as_baseline(compute_metrics(bag_path, [s.name for s in specs]))
+
+
+def check_whole(bag_path: str | Path) -> None:
+    """Raise what :func:`capture_baseline` does for a split recording with a file missing."""
+    if note := say_missing(user_path(bag_path), log=False):
+        raise IncompleteBagError(str(bag_path), note, baseline=True)
 
 
 def as_baseline(values: dict[str, float]) -> dict[str, float]:

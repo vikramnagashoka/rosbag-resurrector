@@ -1705,7 +1705,8 @@ def benchmark(
     A spec or baseline that can't be used, or a metric the baseline lacks
     under --fail-on-regression, is a one-line error and exit 2, so the gate
     never passes without comparing. A split recording with a file missing
-    fails it: the metrics are those of the file that is there.
+    fails it, and no baseline is written from one: the metrics are those of
+    the file that is there.
 
     Examples:
       Capture a baseline:
@@ -1717,10 +1718,9 @@ def benchmark(
               --baseline baseline.json --fail-on-regression
     """
     from resurrector.core.benchmark import (
-        UnknownMetricError, as_baseline, capture_baseline, load_baseline, load_specs, run_benchmark,
+        UnknownMetricError, as_baseline, capture_baseline, check_whole, load_baseline, load_specs, run_benchmark,
     )
-    from resurrector.core.exceptions import BenchmarkFileError
-    from resurrector.ingest.scanner import missing_note
+    from resurrector.core.exceptions import BenchmarkFileError, IncompleteBagError
 
     update = _command("benchmark", "GOOD.mcap", "--metrics", metrics,
                       "--baseline", baseline or "baseline.json", "--update-baseline")
@@ -1748,14 +1748,19 @@ def benchmark(
         if absent := [spec.name for spec in specs if spec.name not in baseline_values]:
             raise _stop(f"{baseline} has no value for {', '.join(absent)}, so nothing would be compared. "
                         f"Write it again from a good bag: {update}", 2)
+    # A baseline that isn't there yet is written from this bag, which is said below.
+    write_baseline = baseline is not None and baseline_values is None
+    if write_baseline:
+        try:
+            check_whole(bag)
+        except IncompleteBagError as e:
+            raise _stop(str(e))
     _open_bag(bag)
 
     from resurrector.cli import undecodable
     from resurrector.core.exceptions import UndecodableTopicError
 
     undecodable.load_paths(decoders)
-    # A baseline that isn't there yet is written from this bag, which is said below.
-    write_baseline = baseline is not None and baseline_values is None
     if write_baseline:
         check_writable("--baseline", baseline)
     while True:
@@ -1778,9 +1783,7 @@ def benchmark(
         console.print(f"[green]Baseline ({len(values)} metrics) written to {rich_escape(str(baseline))}[/green]",
                       highlight=False, soft_wrap=True)
         if json_output:  # no report to write: the values just captured
-            note = missing_note(bag)
-            emit_json({"baseline": str(baseline), "metrics": values, **({"missing_part": note} if note else {})},
-                      json_output, "Baseline")
+            emit_json({"baseline": str(baseline), "metrics": values}, json_output, "Baseline")
         return
 
     if json_output:

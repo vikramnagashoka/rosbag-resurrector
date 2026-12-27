@@ -1083,13 +1083,15 @@ class UnreadableBagError(ResurrectorError, ValueError):
 
 class IncompleteBagError(UnreadableBagError):
     """One of a split recording's files isn't in its folder. The others read;
-    this is for what would take one of them for all of the recording, such as a
-    comparison of two bags. ``reason`` is the FileNotFoundError."""
+    this is for what would take one of them for all of the recording: a
+    comparison of two bags, or a ``baseline`` that later ones are compared
+    with. ``reason`` is the FileNotFoundError."""
 
-    def __init__(self, path: str, note: str):
+    def __init__(self, path: str, note: str, baseline: bool = False):
         super().__init__(path, FileNotFoundError(note), (
-            f"{note} Copy it into the folder. To compare this file as it is, copy the file to another folder and compare the copy."))
-        self.message = f"Can't compare {self.path}: {self.why}"
+            f"{note} Copy it into the folder. To {'use' if baseline else 'compare'} this file as it is, "
+            f"copy the file to another folder and {'use' if baseline else 'compare'} the copy."))
+        self.message = f"Can't {'make a baseline from' if baseline else 'compare'} {self.path}: {self.why}"
         self.args = (self.message,)
 
 

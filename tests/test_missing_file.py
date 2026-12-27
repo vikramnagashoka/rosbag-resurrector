@@ -21,7 +21,8 @@ from resurrector.agent import tools
 from resurrector.cli.main import app
 from resurrector.core import copilot
 from resurrector.core.bag_diff import diff_bags
-from resurrector.core.contract import load_contract
+from resurrector.core.benchmark import MetricSpec, capture_baseline
+from resurrector.core.contract import check_contract, load_contract
 from resurrector.core.exceptions import ConversionError, IncompleteBagError, NotABagError, UnreadableBagError
 from resurrector.core.export_listing import LISTING
 from resurrector.core.publish import build_dataset_card
@@ -202,10 +203,10 @@ def test_every_result_names_it(setup, trip, tmp_path):
         "export": "export {bag} -t /imu/data -o {out}/e --json -",
         "export, split": "export {bag} -t /imu/data -o {out}/split --split a=0.5 --split b=0.5 --json -",
         "benchmark": "benchmark {bag} --metrics {out}/metrics.json --baseline {out}/base.json --json -",
-        "baseline": "benchmark {bag} --metrics {out}/metrics.json --baseline {out}/new.json --update-baseline --json -",
         "contract check": "contract check {bag} --contract {out}/contract.yaml --json -",
         "contract init": "contract init {bag} -o {out}/c.yaml",
         "contract init, JSON": "contract init {bag} {whole} -o {out}/c.json",
+        "contract check with that contract": "contract check {whole} --contract {out}/c.json --json -",
         "dataset create": "dataset create d",
         "dataset add-version": "dataset add-version d 1 --bag {bag} --bag {whole} -t /imu/data",
         "dataset list": "dataset list --json -",
@@ -240,6 +241,44 @@ def test_every_result_names_it(setup, trip, tmp_path):
     assert run("dataset export d 1 -o {out}/ds").exit_code == 0
     again = [made / name for name in (LISTING, "dataset_config.json", "README.md")]
     assert not [p.name for p in again if SAYS in p.read_text()]
+
+
+@pytest.mark.parametrize("command", [
+    "--baseline {out}/base.json --update-baseline", "--baseline {out}/base.json --update-baseline --json -",
+    "--baseline {out}/new.json --update-baseline", "--baseline {out}/new.json", "--baseline {out}/new.json --json -"])
+def test_no_baseline_is_made_from_it(setup, command):
+    """Would catch: {"message_count": 1200} written for a third of a recording, with only a line on
+    stderr to say so, and the next whole one compared with it."""
+    run, files = setup
+    new, base = (files["out"] / n for n in ("new.json", "base.json"))
+    before = base.read_text()
+    result = run("benchmark {bag} --metrics {out}/metrics.json " + command)
+    shown = " ".join(result.output.split())
+    assert result.exit_code == 1 and shown.count(SAYS) == 1 and "Can't make a baseline from" in shown, shown
+    assert result.stdout == "" and not new.exists() and base.read_text() == before
+    with pytest.raises(IncompleteBagError, match="Can't make a baseline from .* use the copy"):
+        capture_baseline(files["bag"], [MetricSpec("message_count")])
+    # What the error says to do, either way.
+    shutil.copy(files["bag"], files["out"] / "copy.mcap")
+    assert run("benchmark {out}/copy.mcap --metrics {out}/metrics.json " + command).exit_code == 0
+    new.unlink(missing_ok=True)
+    shutil.copy(files["bag"], files["bag"].with_name("trip_1.mcap"))
+    assert run("benchmark {bag} --metrics {out}/metrics.json " + command).exit_code == 0
+
+
+def test_a_contract_made_without_a_file_says_so_when_it_is_used(setup):
+    """Would catch: a note that only someone who opens the contract file sees."""
+    run, files = setup
+    assert run("contract init {bag} -o {out}/c.yaml").exit_code == 0
+    shutil.copy(files["bag"], files["bag"].with_name("trip_1.mcap"))
+    contract = load_contract(files["out"] / "c.yaml")
+    assert SAYS in contract.missing_parts[0]
+    checked = check_contract(files["whole"], contract)
+    assert checked.passed and "may lack what a missing file held" in checked.notes[0]
+    result = run("contract check {whole} --contract {out}/c.yaml")
+    assert result.exit_code == 0 and "PASS" in result.output
+    said = tools.call("run_qc", {"path": str(files["whole"]), "contract": str(files["out"] / "c.yaml")})
+    assert said["passed"] and [SAYS in n for n in said["notes"]] == [True]
 
 
 @pytest.mark.parametrize("json_to", [[], ["--json", "-"], ["--json", "{out}/r.json"]], ids=["table", "json", "json file"])
