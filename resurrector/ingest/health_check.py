@@ -43,7 +43,7 @@ import heapq
 import html
 import math
 from array import array
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -357,6 +357,8 @@ _EVENTS = {"rosout", "parameter_events"}
 # and isn't capped at those 25. The same for a topic that is gone before the
 # end, whose check has a weight of 15.
 _GAP_COST, _END_COST, _RATE_COST, _ORDER_COST, _SIZE_COST = 4, 100 / 15, 2, 10, 5
+# So many drops, for more than half of the time in all, are one of two rates.
+_SWINGS = 10
 # The most that silences of the whole recording and a clock set back cost the bag: a
 # point per percent of silence, and _STEP_COST for each step back.
 _PAUSE_COST, _STEP_COST = 20, 5
@@ -485,7 +487,6 @@ class TopicHealthState:
     # How many messages came when, whatever the pace: see _judge_by_count.
     tally: Tally = field(default_factory=Tally)
     by_count: bool = False  # whether _judge_by_count is done
-    bursts: bool = False  # and found that they come many at a time, with no steady rate
     maybe_lost: float = 0.0  # this share of them is missing, unless they come many at a time
     shows: float = 1.0  # judged by count: the smallest share of the messages whose loss for half of the time does
     larger: int = 0  # sends of more messages than ``each``, if every one should have as many
@@ -747,8 +748,7 @@ def _sends(state: TopicHealthState, times: np.ndarray, final: bool) -> np.ndarra
 
 def _sends_in(state: TopicHealthState, n: np.ndarray, due: np.ndarray) -> np.ndarray:
     """How many sends so many messages at once are, when ``due`` of them were."""
-    enough = due * state.each - np.sqrt(due) * (state.most - state.each)
-    sends = np.maximum(np.maximum(1, n // state.each), np.where(n >= enough, due, 1))
+    sends = np.maximum(1, n // state.each)
     return np.where(n >= np.where(due > 1, state.most + 1, 2 * state.most), sends, 1)
 
 
@@ -766,7 +766,7 @@ def _stalled_together(states: dict[str, TopicHealthState], config: HealthConfig)
     silent then, and they have different rates. Those of one node, or of one topic alone, can be how it sends."""
     judged = {t: s for t, s in states.items() if s.interval_ns and not _is_latched(t) and not _is_events(t)
               and s.dated >= config.min_messages_for_rate_check}
-    found = {t: p for t, s in judged.items() if (p := s.tally.pauses(_outage_ns(s, config)))}
+    found = {t: p for t, s in judged.items() if (p := s.tally.pauses())}
     if len(found) < 2:
         return {}
     usual = {t: s.tally.usual_interval() for t, s in judged.items()}
@@ -798,7 +798,7 @@ def _judge_by_count(state: TopicHealthState, topic: str, config: HealthConfig, s
             state.usually = at_a_time.rate
             _add_changes(state, at_a_time.fewer, at_a_time.more, config)
     outage_ns = state.tally.outage_from(_outage_ns(state, config))
-    in_steps, pauses = False, None if stalls_ns < np.inf else state.tally.pauses(outage_ns)
+    in_steps, pauses = False, None if stalls_ns < np.inf else state.tally.pauses()
     if state.together_ns or pauses and state.counted and not pauses.even:
         pauses = None  # those of several nodes, or of one that sends in batches
     many_at_a_time, maybe_lost = False, 0.0
@@ -816,13 +816,8 @@ def _judge_by_count(state: TopicHealthState, topic: str, config: HealthConfig, s
                 return
     found = state.tally.judge(state.interval_ns if state.counted else None, pauses, config.gap_multiplier, least,
                               outage_ns, stalls_ns, many_at_a_time or state.unsure)
-    if found and state.unsure and not found.steady and found.steady_batches:
-        found = replace(found, steady=True, fewer=[], more=[], shows=math.inf)  # its rate may wander: only silences are told
-    if found is None or not (state.counted or pauses or (found.steady_batches if many_at_a_time else found.steady)):
-        state.bursts = many_at_a_time and not maybe_lost
-        return
-    # Or it comes in bursts, or all topics were silent then: that isn't known yet.
-    if many_at_a_time and sum(s.end - s.start for s in found.silences) > 0.5 * _own_span(state):
+    if found is None or not (state.counted or pauses or found.steady
+                             or found.steady_batches and (many_at_a_time or state.unsure)):
         return
     if not state.counted:
         state.counted, state.in_turn, state.lost_of, state.uneven, state.together_ns = True, None, None, 0.0, 0.0
@@ -1419,7 +1414,7 @@ def _uneven(state: TopicHealthState, topic: str, *, between_silences: bool = Fal
     span, count = _own_span(state), state.dated
     if span <= _ONE_BURST_NS:
         return f"All {count} messages came within {_ms(span)}"
-    if state.bursts or state.outages >= 5 and state.outage_ns > 0.5 * span and count <= 20 * (state.outages + 1):
+    if state.outages >= 5 and state.outage_ns > 0.5 * span and count <= 20 * (state.outages + 1):
         if state.steps_ns is not None:
             return _in_steps(state)
         bursts = state.outages + 1
@@ -1499,8 +1494,8 @@ def _count(n: int, noun: str) -> str:
 def _result(check: str, score: float, issues: list[HealthIssue], **details: Any) -> tuple[HealthResult, float]:
     """A check's result, and its score before it's cut to 0-100."""
     fine = all(i.severity is Severity.INFO for i in issues)
-    passed, score = score >= 100 and fine, score if fine else min(score, 99)  # 100 is a check without a warning
-    return HealthResult(check, passed=passed, score=max(0, int(score)), issues=issues, details=details), score
+    cut = max(0, int(score if fine else min(score, 99)))  # 100 is a check without a warning
+    return HealthResult(check, passed=score >= 100 and fine, score=cut, issues=issues, details=details), score
 
 
 def finalize_state(
@@ -1588,9 +1583,11 @@ def _scored(topic: str, scored: list[tuple[HealthResult, float]], config: Health
     # Messages that are gone can cost more than the check's weight (see _GAP_COST).
     weights = {r.check_name: config.weights.get(r.check_name, 10) for r in results}
     total = sum(weights.values())
-    points = sum((s if r.check_name in ("time_gaps", "topic_completeness") else r.score) * weights[r.check_name]
+    points = sum((s if r.check_name in ("time_gaps", "topic_completeness") else max(0, s)) * weights[r.check_name]
                  for r, s in scored)
     score = max(0, int(points / total + 1e-9)) if total > 0 else 100
+    if any(i.severity is not Severity.INFO for i in issues):  # 100 is a topic without a warning
+        score = min(score, 99)
     return TopicHealth(topic=topic, score=score, results=results, issues=issues)
 
 
@@ -1661,6 +1658,17 @@ def _rate_result(
     idles = _idles(state)
     one_of_several = bool(state.fewer_ns) and state.nodes != 1 and not state.steps_ns and not state.pauses
     issues = _how_it_was_judged(state, topic, expected)
+    swings = idles and state.slow.count >= _SWINGS
+    if swings:
+        slow = 1e9 * sum(n for _, _, _, n in state.slow.listed()) / sum(length for length, *_ in state.slow.listed())
+        issues.append(HealthIssue(
+            check, Severity.WARNING,
+            f"The rate went from ~{rate_text(expected)}Hz to ~{rate_text(slow)}Hz and back {state.slow.count} times, and was "
+            f"the lower one for {_percent(state.slow_ns, span)} of the time: either messages were lost then, or the "
+            "topic has two rates, so the score leaves it out",
+            topic=topic, **_span_of(state.slow.first, state.slow.last),
+            details={"count": state.slow.count, "actual_hz": slow, "expected_hz": expected},
+        ))
     issues += [HealthIssue(
         check_name=check,
         severity=Severity.ERROR if not state.counted and not idles and at_most(
@@ -1671,8 +1679,8 @@ def _rate_result(
         topic=topic,
         **_span_of(start, end),
         details={"actual_hz": n / (length / 1e9), "expected_hz": expected},
-    ) for length, start, end, n in state.slow.listed()]
-    if state.slow.count > len(state.slow):
+    ) for length, start, end, n in ([] if swings else state.slow.listed())]
+    if state.slow.count > len(state.slow) and not swings:
         issues.append(HealthIssue(
             check, Severity.WARNING,
             f"The rate dropped {state.slow.count} times, for {_percent(state.slow_ns, span)} of the time; "
@@ -1693,10 +1701,8 @@ def _rate_result(
             details={"rise_hz": hz, "expected_hz": expected, "count": state.fast.count},
         ))
     changed = _RATE_COST * state.fast_ns / span if span else 0.0
-    if span:
-        changed += _RATE_COST * (state.slow_ns - state.fewer_ns) / span
-    if state.fewer:  # a point per percent of its messages
-        changed += _GAP_COST * state.fewer / (state.dated + state.fewer)
+    if idles and not swings:  # else the messages that a slower stretch lacks are missing ones, and cost what those do
+        changed += _RATE_COST * (state.slow_ns - state.fewer_ns) / span + _GAP_COST * state.fewer / (state.dated + state.fewer)
     score = max(0.0, 100 * (1 - changed))
     return _result(check, score, issues, significant_drops=state.slow.count, slow_sec=state.slow_ns / 1e9,
                    rises=state.fast.count, one_of_several=one_of_several, sending_hz=state.tally.rate_while_sending(),
@@ -1781,11 +1787,11 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
     gone, not the number of messages in a row: 5 of a 1 kHz IMU are 6 ms.
     """
     check = "time_gaps"
-    lost = state.missing / (state.missing + state.dated) if state.missing else 0.0
-    # The slower stretches cost their share of the rate check's score, and count here.
+    # What the slower stretches lack is missing, too.
     n_slow = 0 if _idles(state) else state.slow.count
     missing_in_all = state.missing + (round(state.lacking) if n_slow else 0)
     total = missing_in_all + state.dated
+    lost = missing_in_all / max(1, total)
     too_many = max(1, config.loss_error_threshold * total)
     outage_ns = _outage_ns(state, config)
     # From here on the topic had a pace, its usual one or a slower one.

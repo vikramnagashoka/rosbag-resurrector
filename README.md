@@ -381,7 +381,7 @@ Every bag and every topic gets a quality score (0-100), and every point off has 
 
 - **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
 - **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
-- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster. Below 30 Hz it takes longer to tell: about 5 s at 5 Hz. On a topic that is judged by its count (see below), 8% fewer or more messages than usual
+- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster. Below 30 Hz it takes longer to tell: about 5 s at 5 Hz. On a topic that is judged by its count (see below), 8% fewer or more messages than usual. What a slower stretch lacks counts as missing
 - **Pauses of the whole recording** — a second or more, and a hundred intervals of the fastest topic, without a message on any topic: the recording was paused or stalled, or its clock was set. Told once for the bag and not as a gap of each topic
 - **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
 - **Stuck and missing stamps** — a `header.stamp` that stands still for a second or more while 10 or more messages come, or that isn't set on some of them
@@ -420,6 +420,7 @@ for issue in report.issues:
 | The same number of messages missing in every cycle | a node that sends several in a row and then pauses |
 | Up to 8 messages at a time, 6 on average | a node that doesn't always send the same number |
 | Time for 30% more messages between those that came | one of several nodes that sends many at a time |
+| A rate that falls ten times or more, and is the lower one for most of the recording | a topic that has two rates |
 
 **What the times don't show:**
 
@@ -427,6 +428,7 @@ for issue in report.issues:
 - Random loss all the way through, on a topic of several nodes or one whose intervals vary by 20% or more, is counted only in part or not at all. The report says so.
 - One of several nodes that stops, if it sent less than about 8% of the messages.
 - A silence on a topic that has nothing to send, such as `/cmd_vel`, `/joy`, contacts, or detections with nothing in view, looks like a gap. So does each pause of a second or more of a sensor that is switched on and off. Leave these out: see `--ignore-topic` below.
+- On a topic that sends one message for each object in view, fewer objects look like a slower rate.
 
 A contract knows the rate: `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. The check fails when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`), or when the topic stopped before the end and its average up to there is. `contract init` says so when health has warnings or errors about the good run itself.
 
@@ -441,6 +443,7 @@ What is an **error**, and what a warning:
 | The whole recording pauses | Messages are missing. It takes up to 20 points off the bag's score, and none off a topic's | The messages came late and are all there |
 | Log times | 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, the same for every message, or a step back of 100 ms or more | A smaller step back |
 | A file of a split recording is missing | Always. The score is that of the files that are there | |
+| The file's index has wrong times | | Always. The messages' own times are used, and the score doesn't change |
 
 `resurrector qc --fail-on-error` fails on errors only. Leave out a topic that publishes only on events with `--ignore-topic /cmd_vel` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/cmd_vel"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
 
@@ -1031,7 +1034,7 @@ Then open `trip_mcap`. `--src-typestore` is for a recording from before Iron and
 
 ### Damaged bags
 
-Every read compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. `scan` indexes a bag with a damaged part without a health score, and `list` and the dashboard mark it as damaged. A message that is missing, or whose time isn't the one the bag's index has for it, is an error with or without checksums. Where only the index or a chunk's header has wrong times, the messages' own are used, with a warning. A changed value inside a message can't be seen in a bag recorded without chunk checksums, as `ros2 bag record` does by default (`health` says so).
+Every read compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. `scan` indexes a bag with a damaged part without a health score, and `list` and the dashboard mark it as damaged. A message that is missing, or whose time isn't the one the bag's index has for it, is an error with or without checksums. Where only the index or a chunk's header has wrong times, or none, the messages' own are used; wrong ones are a warning, which `health` lists too. A changed value inside a message can't be seen in a bag recorded without chunk checksums, as `ros2 bag record` does by default (`health` says so).
 
 A recording that was cut off has no index. `mcap recover run.mcap -o fixed.mcap`, from the [`mcap` command-line tool](https://mcap.dev/guides/cli), rebuilds it.
 
@@ -1146,7 +1149,7 @@ npm install && npm run build
 | test_sync | All 3 sync methods |
 | test_health | Health checks, recommendations, caching |
 | test_health_config | Configurable thresholds, edge cases |
-| test_health_loss, test_health_patterns | Lost messages, several nodes on a topic, rate changes, pauses of the whole recording |
+| test_health_loss, test_health_patterns, test_health_count, test_health_mixtures | Lost messages, several nodes on a topic, rate changes, pauses of the whole recording |
 | test_export | All export formats, downsampling |
 | test_topic_groups | Topic classification, custom patterns |
 | test_compressed_image | CompressedImage CDR parsing, decoding, iter_images |

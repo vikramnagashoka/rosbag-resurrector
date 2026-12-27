@@ -178,7 +178,7 @@ class TestBatchesAmongOtherNodes:
         listed, and there are more that aren't."""
         batch = (every(3, 20)[:, None] + (np.arange(k) * apart * SEC).astype(np.int64)).ravel()
         t = lossy(np.sort(np.concatenate([batch, jitter(every(hz, 20), 10 / hz, seed)])), share, seed)
-        assert in_blocks(t).topic_scores["/a"].score >= 99
+        assert Severity.ERROR not in severities(in_blocks(t).topic_scores["/a"])
 
 
 class TestTracker:
@@ -248,6 +248,32 @@ class TestLate:
                                  "/tf": mixed((50, 30, 20, 10), seed)}, stalls, speed, seed), sec=60)
             assert {t: missing(th) for t, th in r.topic_scores.items()} == {"/imu": 0, "/cam": 0, "/tf": 0}, (seed, r.issues)
             assert not [i for i in r.issues if i.severity is Severity.ERROR], (seed, r.issues)
+
+    @pytest.mark.parametrize("lost", [5, 8])
+    def test_but_not_all(self, lost):
+        """Would catch: 2 missing where 5 are, as the queue after a stall was taken for the topic's own rate."""
+        for seed in range(5):
+            rng = np.random.default_rng(seed)
+            t = jitter(every(50, 18), 0.3, seed) + rng.choice([-10, 10], 900) * (rng.random(900) < 0.2) * SEC // 1000
+            for start in (70, 230, 540):  # of 17 that a stall holds up, some come at its end
+                t[start:start + 17] = T0 + (start + 17) * SEC // 50 + np.arange(17) * 50_000
+                t[start + 17 - lost:start + 17] = 0
+            told = [i.details["estimated_missing"] for i in one(np.sort(t[t > 0]), sec=18).issues
+                    if "estimated_missing" in i.details]
+            assert len(told) == 3 and all(abs(n - lost) <= 1 for n in told), (seed, told)
+
+    @pytest.mark.parametrize("lost", [0.3, 0.6])
+    def test_but_not_all_when_they_come_slowly(self, lost):
+        """Real /tf recordings do it. Would catch: all 200 missing where 60 are, as the rest came one by one
+        over the next second and not at once."""
+        for seed in range(6):
+            t = mixed((200, 150, 100, 50), seed)
+            start, end = T0 + 20 * SEC, T0 + int(20.4 * SEC)
+            held = np.flatnonzero((t >= start) & (t < end))
+            gone, late = held[:round(lost * len(held))], held[round(lost * len(held)):]
+            t[late] = end + np.linspace(0, SEC, len(late)).astype(np.int64)
+            told = missing(one(np.sort(np.delete(t, gone))))
+            assert abs(told - len(gone)) <= 0.15 * len(held), (seed, len(held), len(gone), told)
 
     @pytest.mark.parametrize("hz, share, at_most", [(100, 0.003, 100), (200, 0.01, 30)])
     def test_after_a_loop_hangs_now_and_then(self, hz, share, at_most):

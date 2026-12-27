@@ -343,7 +343,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   topics of an uncompressed bag checks its checksums too. A missing message
   or a changed time is found in bags without checksums as well, and a cut or
   damaged `.db3` says so. Where the index or a chunk's header has wrong
-  times, reads go by the messages' own, with a warning.
+  times, or none, reads go by the messages' own; wrong ones are a warning,
+  and `health` lists it.
 - Camera topics in a video codec (H.264, H.265) are refused with the reason.
 - Trimmed MCAP files start with the latest latched messages, so `/tf_static`
   and maps work in the clip.
@@ -359,11 +360,11 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   both, with the share that would be missing. It costs one point.
 - `health` finds a rate that rose during the recording, slower stretches of
   topics with uneven intervals, and header stamps that stand still or are
-  missing. A topic that ends 10 seconds before the recording is an error and
-  costs a point per percent of it. Messages that only came late aren't counted
-  as missing. It names the topics it can't judge, and why, and says when a file
-  has no checksums to find damage with. A file without an index gets the same
-  report as one with it.
+  missing. What a slower stretch lacks counts as missing. A topic that ends 10
+  seconds before the recording is an error and costs a point per percent of it.
+  Messages that only came late aren't counted as missing. It names the topics
+  it can't judge, and why, and says when a file has no checksums to find damage
+  with. A file without an index gets the same report as one with it.
 - `contract check` fails for a topic that stopped before the end of the
   recording, if its average up to there is too low. `contract init` names what
   health found in the good run.
@@ -378,9 +379,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   export's record, a dataset's README and card, a contract. It is an error in
   the health report and a violation in `contract check`, so `qc`, `contract
   check` and `benchmark` fail as gates, `diff` and `report --baseline` don't
-  compare it, no baseline is written from it, and the library and `list` mark it and say which file. For a `.db3`
-  folder the error has the `ros2 bag reindex` command that makes the rest readable.
-  Files copied without their `metadata.yaml` get a warning when a number is skipped.
+  compare it, no baseline is written from it, and the library and `list` mark
+  it and say which file. For a `.db3` folder the error has the `ros2 bag
+  reindex` command that makes the rest readable. Files copied without their
+  `metadata.yaml` get a warning when a number is skipped.
 - `export --json` has the export's `notes`, as the agent tool does.
 - A note about a dataset version's sync names the options of
   `dataset add-version`, where they are set.

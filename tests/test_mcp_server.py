@@ -1377,11 +1377,11 @@ class TestManyTopics:
         assert len(r["health_issues"]) == 30 and r["health_issues_total"] >= 60 and r["health_issues_truncated"]
 
     def test_cut_issues_come_back_when_the_window_narrows(self, tmp_path):
-        """DA-RC-02: one topic with a gap every 4 s. The cut keeps the earliest issues, and
+        """DA-RC-02: one topic with a gap of half a second to 2.5 s every 4 s. The cut keeps the earliest issues, and
         health_check stops at the bag's first 50, before this window; narrowing reaches them."""
         ctx = tools.make_context(tmp_path / "out")
         bag = str(_write_gap_bag(tmp_path / "many_gaps.mcap", ["/one"], keeps_going="/base", secs=300,
-                                 silent=lambda i: i % 80 >= 40))
+                                 silent=lambda i: i % 80 >= 30 + i // 80 * 7 % 40))
         r = tools.call("explain_window", {"bag": bag, "start": 100, "end": 300}, ctx)
 
         def gap_starts(r):  # not the topic's summary, which spans every window

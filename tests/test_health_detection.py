@@ -217,7 +217,7 @@ class TestWhatFailsAGate:
         assert [i.message for i in r.errors] == [
             "Message rate dropped to 0.5Hz (expected ~100.0Hz) for 38000ms",
             "About 3781 of 3801 messages missing (99.5%), in 1 slower stretch. Typical interval: 10.0ms"]
-        assert r.score == 74  # the rate check's 25 points, and the one for a check with an error
+        assert r.score == 0
 
     def test_thresholds(self):
         ms = np.delete(every(1000, 20), slice(5000, 5005))
