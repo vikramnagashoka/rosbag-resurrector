@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import shutil
+import subprocess
+import sys
 
 import pytest
 import yaml
@@ -238,6 +240,19 @@ def test_every_result_names_it(setup, trip, tmp_path):
     assert run("dataset export d 1 -o {out}/ds").exit_code == 0
     again = [made / name for name in (LISTING, "dataset_config.json", "README.md")]
     assert not [p.name for p in again if SAYS in p.read_text()]
+
+
+@pytest.mark.parametrize("json_to", [[], ["--json", "-"], ["--json", "{out}/r.json"]], ids=["table", "json", "json file"])
+def test_an_export_prints_its_warnings_once(trip, tmp_path, json_to):
+    """In a process of its own: pytest listens to the log too. Would catch: no
+    warning on stderr, because the command collects them for ``--json``."""
+    done = subprocess.run(
+        [sys.executable, "-m", "resurrector.cli.main", "export", str(trip / "trip_0.mcap"), "-t", "/imu/data",
+         "--start", "0.5", "-o", str(tmp_path / "e"), "--split", "a=0.5", "--split", "b=0.5",
+         *(a.format(out=tmp_path) for a in json_to)],
+        capture_output=True, text=True, timeout=120, env={**os.environ, "COLUMNS": "400"})
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.count(SAYS) == 1, done.stderr
 
 
 def test_commands_that_read_only_the_index_name_it_too(trip, tmp_path, caplog):

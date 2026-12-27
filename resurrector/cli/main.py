@@ -1338,7 +1338,7 @@ def export(
     from resurrector.core.exceptions import EarlierExportError, ResurrectorError, UndecodableTopicError
     from resurrector.core.output_folder import separate_summary
 
-    warned = ctx.with_resource(_CoreWarnings())  # from the first look at the bag on, for --json
+    warned = ctx.with_resource(_CoreWarnings(show=True))  # from the first look at the bag on, for --json
     bf = _open_bag(path)
     if start is not None or end is not None:
         from resurrector.core.export import check_times

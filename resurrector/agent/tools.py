@@ -706,13 +706,15 @@ class _CoreWarnings(logging.Handler):
 
     They say what the core changed or left out (integers a synced table
     rounds, frames that didn't decode). The MCP server runs calls at the same
-    time, so each keeps only its own thread's.
+    time, so each keeps only its own thread's. With ``show`` they go to stderr
+    too, as they do when nothing listens: Python stops that once something does.
     """
 
     LIMIT = 1000  # kept, so one warning per message can't fill the memory
 
-    def __init__(self) -> None:
+    def __init__(self, show: bool = False) -> None:
         super().__init__(logging.WARNING)
+        self._show = show
         self._records: dict[str, str] = {}  # text -> format string
 
     def __enter__(self) -> _CoreWarnings:
@@ -727,6 +729,9 @@ class _CoreWarnings(logging.Handler):
         SAID.reset(self._said)
 
     def emit(self, record: logging.LogRecord) -> None:
+        if self._show and logging.lastResort and not (
+                logging.getLogger().handlers or logging.getLogger("resurrector").handlers != [self]):
+            logging.lastResort.handle(record)
         if (_warned.get(None) is self and len(self._records) < self.LIMIT
                 and record.name.startswith(("resurrector.core.", "resurrector.ingest."))):
             self._records.setdefault(record.getMessage(), str(record.msg))
