@@ -82,7 +82,7 @@ def test_a_real_ctrl_c(folder, db):
     # hands down an ignored SIGINT, and Python then leaves it ignored.
     code = ("import signal; signal.signal(signal.SIGINT, signal.default_int_handler)\n"
             "import sys, time; from resurrector.ingest import indexer; real = indexer.index_bag\n"
-            "def slow(*a, **kw):\n    r = real(*a, **kw); print('one done', flush=True); time.sleep(60); return r\n"
+            "def slow(*a, **kw):\n    r = real(*a, **kw); print('one done', flush=True)\n    for _ in range(600): time.sleep(0.1)\n    return r\n"
             "indexer.index_bag = slow\nfrom resurrector.cli.main import app\nsys.argv = ['resurrector', *sys.argv[1:]]\napp()")
     p = subprocess.Popen([sys.executable, "-c", code, "scan", str(folder), "--db", str(db)],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
