@@ -692,6 +692,48 @@ print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20}))
 """
 
 
+_SYNC_ROUTE_CHILD = """
+import json, resource, sys
+from fastapi.testclient import TestClient
+from resurrector.core import sync as sync_module
+from resurrector.dashboard.api import app
+from resurrector.dashboard.synced_table import synced_tables
+from resurrector.ingest.indexer import BagIndex, index_bag
+from resurrector.ingest.scanner import scan_path
+
+sync_module.LARGE_TOPIC_THRESHOLD = 0  # the streaming engine, the one big bags get
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+db, client, ids = BagIndex(), TestClient(app), []
+for bag in sys.argv[1:]:
+    ids.append(index_bag(db, scan_path(bag)[0])[0])
+db.close()
+peaks = []
+for i in ids:
+    r = client.get(f"/api/bags/{i}/sync", params={"topics": "/imu/data,/joint_states", "limit": 50, "around_sec": 50})
+    assert r.status_code == 200, r.text
+    peaks.append((r.json()["total"], peak_bytes() / 2**20))
+print(json.dumps(peaks))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_dashboard_sync_bounded(agent_bags, tmp_path):
+    """50 rows of a synced table. Would catch: the whole table in memory
+    before it goes to its file. Measured Dec 26: 11 MB more for 8x the rows,
+    where the whole table takes 471 MB."""
+    env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path), "RESURRECTOR_ALLOWED_ROOTS": str(agent_bags["1x"].parent)}
+    done = subprocess.run([sys.executable, "-c", _SYNC_ROUTE_CHILD, *(str(agent_bags[k]) for k in ("1x", "8x"))],
+                          capture_output=True, text=True, env=env, timeout=600)
+    assert done.returncode == 0, done.stderr[-2000:]
+    (small, before), (large, after) = json.loads(done.stdout.strip().splitlines()[-1])
+    assert (small, large) == (100_000, 800_000)
+    assert after - before < 60, f"8x the rows took {after - before:.0f} MB more"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
 def test_rlds_export_bounded(agent_bags, tmp_path):
     """An episode is one record, which TFDS reads whole, but it is written

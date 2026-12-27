@@ -44,15 +44,94 @@ def test_the_file_holds_the_table(monkeypatch, disk):
         "ranges": [[float(i), None, 0.5] if i % 2 else [] for i in range(n)],
         "never": pl.Series([None] * n, dtype=pl.Null),
     })
-    table = SyncedTable(df, {"notes": ["a note"]})
-    assert (table.total, table.about, table.stored) == (n, {"notes": ["a note"]}, disk == "fits")
+    table = SyncedTable([df])
+    assert (table.total, table.stored) == (n, disk == "fits")
     for first, rows in ((0, 5), (5, 5), (6, 2), (7, 7), (0, 40), (33, 100), (40, 5)):
         got = table.rows(first, rows)
         assert got.schema == df.schema and got.equals(df.slice(first, rows)), (first, rows)
     for ts in [0, *(2**62 + d for d in range(-1, 145)), 2**63 - 1]:
         assert table.row_at(ts) == df["timestamp_ns"].search_sorted(ts), ts
-    empty = SyncedTable(df.clear(), {})
+    empty = SyncedTable([df.clear()])
     assert (empty.total, empty.rows(0, 50).schema, empty.row_at(5)) == (0, df.schema, 0)
+    assert SyncedTable([]).rows(0, 50).schema == {"timestamp_ns": pl.Int64}
+
+
+@pytest.fixture(scope="module")
+def changing(tmp_path_factory):
+    """Fields that start late, and numbers that become another type."""
+    from tests.test_tables_and_rates import DEFINITIONS, write
+
+    def joints(i):
+        return {"header": {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "b"}, "name": ["a"],
+                "position": [float(i)], "velocity": [i * 2.0] if i >= 70 else [], "effort": []}
+
+    def numbers(shift):
+        return [(i / 10 + shift, {"data": 2**63 + i if i >= 90 else i}) for i in range(300)]
+
+    return write(tmp_path_factory.mktemp("changing") / "c.mcap", {
+        "/joints": ("sensor_msgs/msg/JointState", DEFINITIONS["sensor_msgs/msg/JointState"],
+                    [(i / 10 + 0.01, joints(i)) for i in range(290)]),
+        "/counts": ("std_msgs/msg/UInt64", "uint64 data", numbers(0)),
+        "/more": ("std_msgs/msg/UInt64", "uint64 data", numbers(0.02)),
+        "/text": ("std_msgs/msg/String", "string data", [(i / 5, {"data": f"é {i}"}) for i in range(100)]),
+    })
+
+
+@pytest.mark.parametrize("room", [None, 0, 9_000], ids=["fits", "full", "fills up"])
+@pytest.mark.parametrize("anchor", ["/joints", "/counts"])
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("method", core_sync.SYNC_METHODS)
+def test_it_holds_what_sync_returns(changing, monkeypatch, method, engine, anchor, room):
+    """Would catch: a table written chunk by chunk with the columns and types
+    of its first chunk, and null where ``sync`` has NaN before a field starts."""
+    monkeypatch.setattr(core_sync, "_MIN_READ_CHUNK", 1)
+    monkeypatch.setattr(core_sync, "SYNC_CHUNK_SIZE", 16)
+    monkeypatch.setattr(core_sync, "SCHEMA_ROWS", 32)
+    monkeypatch.setattr(synced_table, "ROWS_PER_BATCH", 7)
+    if room is not None:
+        _disk_with_room_for(room, monkeypatch)
+    bf = BagFrame(changing)
+    options = {"method": method, "anchor": anchor, "engine": engine}
+    whole = core_sync.synchronize(core_sync.views_of(bf, bf.topic_names), **options)
+    table = SyncedTable(*core_sync.whole_table_chunks(core_sync.views_of(bf, bf.topic_names), **options))
+    assert (table.total, table.stored) == (whole.height, room is None)
+    assert whole.schema["counts__data"] == (pl.UInt64 if anchor == "/counts" else pl.Float64)
+    for first, rows in ((0, 5), (0, 1000), (60, 20), (85, 10), (whole.height - 3, 10), (whole.height, 5)):
+        got, expected = table.rows(first, rows), whole.slice(first, rows)
+        assert got.schema == expected.schema and got.equals(expected, null_equal=True), (first, rows)
+
+
+def _disk_with_room_for(size: int, monkeypatch) -> None:
+    """Writes half of what doesn't fit, and then says that the disk is full."""
+    make = synced_table.tempfile.TemporaryFile
+
+    class Disk:
+        def __init__(self, **kw):
+            self.file, self.left = make(**kw), size
+
+        def write(self, data):
+            if not self.left:
+                raise OSError(28, "No space left on device")
+            data = data[:self.left]
+            self.left -= len(data)
+            return self.file.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
+
+    monkeypatch.setattr(synced_table.tempfile, "TemporaryFile", Disk)
+
+
+@pytest.mark.asyncio
+async def test_a_full_disk_and_a_table_too_large_for_memory(client, known, monkeypatch):  # noqa: F811
+    """Would catch: the whole table kept in memory instead."""
+    _disk_with_room_for(5_000, monkeypatch)
+    url = f"/api/bags/{known[1]}/sync"
+    assert (await client.get(url, params={"topics": "/ramp,/fall"})).status_code == 200
+    monkeypatch.setattr(synced_table, "MAX_IN_MEMORY", 1000)
+    r = await client.get(url, params={"topics": "/ramp,/fall"})
+    assert r.status_code == 507
+    assert "No space left on device" in r.json()["detail"] and "TMPDIR" in r.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -61,8 +140,8 @@ async def test_moving_the_cursor_does_not_sync_again(client, known, monkeypatch)
     messages eight times, with 1.5 GB of memory."""
     syncs = []
     monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda _: 123)
-    whole, sync = BagFrame.sync, core_sync.synchronize
-    monkeypatch.setattr(core_sync, "synchronize", lambda *a, **kw: syncs.append(kw["method"]) or sync(*a, **kw))
+    whole, sync = BagFrame.sync, core_sync.whole_table_chunks
+    monkeypatch.setattr(core_sync, "whole_table_chunks", lambda *a, **kw: syncs.append(kw["method"]) or sync(*a, **kw))
     url, start = f"/api/bags/{known[1]}/sync", BagFrame(known[2]).metadata.start_time_ns
     for method in ("nearest", "interpolate", "sample_and_hold"):
         df = whole(BagFrame(known[2]), TOPICS, method=method)

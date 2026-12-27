@@ -190,7 +190,7 @@ def test_why_topics_cannot_be_aligned_reaches_the_page(client, runs, tmp_path, m
         Exception.__init__(error, "/signal is why")
         raise error
 
-    monkeypatch.setattr("resurrector.core.sync.synchronize", sync)
+    monkeypatch.setattr("resurrector.core.sync.whole_table_chunks", sync)
     monkeypatch.setattr("resurrector.core.export.Exporter.export", sync)
     for r in (client.get(f"/api/bags/{runs[0]}/sync", params={"topics": "/signal"}),
               client.post(f"/api/bags/{runs[0]}/export", params={"sync": True, "output_dir": str(tmp_path / "out")})):

@@ -1320,7 +1320,7 @@ def get_synced_data(
     """
     bag = _indexed_bag(bag_id)
 
-    from resurrector.core.sync import check_method, effective_tolerance_ms, synchronize, tolerance_used, views_of
+    from resurrector.core.sync import check_method, effective_tolerance_ms, tolerance_used, views_of, whole_table_chunks
 
     topic_list = _topics_asked(bag, topics)
     try:
@@ -1360,8 +1360,8 @@ def get_synced_data(
     used: list[str] = []
     try:
         with _core_notes() as said:
-            df = synchronize(views_of(bf, topic_list), method=method, tolerance_ms=most_ms, anchor=anchor,
-                             on_anchor=used.append)
+            table = SyncedTable(*whole_table_chunks(
+                views_of(bf, topic_list), method=method, tolerance_ms=most_ms, anchor=anchor, on_anchor=used.append))
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers name the topics, or the bag and what's wrong with it
     except KeyError as e:
@@ -1369,16 +1369,14 @@ def get_synced_data(
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    if "timestamp_ns" not in df.columns:  # none of the topics has a message
-        df = pl.DataFrame(schema={"timestamp_ns": pl.Int64})
     left_out = {t: fields for t in dict.fromkeys(topic_list) if (fields := bf[t].left_out_fields())}
-    table = SyncedTable(df, {
+    table.about = {
         "anchor": used[0] if used else anchor,
         "tolerance_ms": tolerance_used(method, most_ms),
         # The core logs what it left out once per process: that's no answer to the second request.
         "notes": said.notes({}),
         "left_out": left_out,
-    })
+    }
     if table.stored and key is not None:
         synced_tables.set(key, table)
     return page(table)

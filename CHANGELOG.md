@@ -226,8 +226,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   notebook's sync cell, whose table follows the cursor, the Explorer's Sync
   tab, the export dialogs and a dataset's new version. The notebook syncs
   camera topics too: with one as the anchor, a row per frame. The Sync tab
-  shows rows of the settings on screen only. The Library search is on the
-  notebook too.
+  shows rows of the settings on screen only. A synced table of any length
+  takes the memory of a few chunks. The Library search is on the notebook too.
 - A page that can't load says why: the file moved, another program has the
   index open, the dashboard stopped. Pages keep answering during a long
   scan, export or explanation.

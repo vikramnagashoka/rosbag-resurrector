@@ -257,6 +257,43 @@ def synchronize(
         AnchorNotSyncedError: ``anchor`` isn't one of the topics (also a
             ``KeyError`` and a ``ValueError``).
     """
+    chunks, completed = whole_table_chunks(
+        topic_views,
+        method=method,
+        tolerance_ms=tolerance_ms,
+        anchor=anchor,
+        engine=engine,
+        out_of_order=out_of_order,
+        boundary=boundary,
+        max_buffer_messages=max_buffer_messages,
+        max_lateness_ms=max_lateness_ms,
+        on_anchor=on_anchor,
+    )
+    chunks = list(chunks)
+    return completed(concat_chunks(chunks).rechunk()) if chunks else pl.DataFrame()
+
+
+def whole_table_chunks(
+    topic_views: dict[str, "TopicView"],
+    method: str = "nearest",
+    tolerance_ms: float | None = None,
+    anchor: str | None = None,
+    *,
+    engine: str = "auto",
+    out_of_order: str = "error",
+    boundary: str = "null",
+    max_buffer_messages: int = 100_000,
+    max_lateness_ms: float = 0.0,
+    on_anchor: Callable[[str], None] | None = None,
+) -> tuple[Iterator[pl.DataFrame], Callable[[pl.DataFrame], pl.DataFrame]]:
+    """The table of :func:`synchronize`, for a caller that can't hold it.
+
+    Returns its chunks and what completes any run of its rows. A field that
+    starts late in a large topic is a column of the later chunks only, and a
+    column's type can change between chunks. So put the rows in the columns
+    :func:`~resurrector.core.streaming.concat_chunks` gives all the chunks,
+    then call that function on them: it fills in the gaps.
+    """
     chunks, streaming_anchor = _start(
         topic_views,
         method=method,
@@ -271,21 +308,19 @@ def synchronize(
         late_columns="add",
         on_anchor=on_anchor,
     )
-    chunks = list(chunks)
-    if not chunks:
-        return pl.DataFrame()
-    # The last chunk's columns differ from the first's when a field starts
-    # late in a large topic.
-    df = concat_chunks(chunks).rechunk()
     if streaming_anchor is None:
-        return df
-    # A late field's gaps are null so far; in every other topic's numbers
-    # than the anchor's a gap is NaN.
+        return chunks, lambda df: df
     names = safe_names(topic_views, quiet=True)
-    return df.with_columns(
-        pl.col(c).fill_null(float("nan")) for c, dtype in df.schema.items()
-        if dtype == pl.Float64 and topic_of_column(c, names) != streaming_anchor
-    )
+
+    def completed(df: pl.DataFrame) -> pl.DataFrame:
+        # A late field's gaps are null so far; in every other topic's numbers
+        # than the anchor's a gap is NaN.
+        return df.with_columns(
+            pl.col(c).fill_null(float("nan")) for c, dtype in df.schema.items()
+            if dtype == pl.Float64 and topic_of_column(c, names) != streaming_anchor
+        )
+
+    return chunks, completed
 
 
 def iter_synchronize(
