@@ -6,6 +6,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import os
 import shutil
 
 import pytest
@@ -19,7 +20,7 @@ from resurrector.cli.main import app
 from resurrector.core import copilot
 from resurrector.core.bag_diff import diff_bags
 from resurrector.core.contract import load_contract
-from resurrector.core.exceptions import ConversionError, NotABagError, UnreadableBagError
+from resurrector.core.exceptions import ConversionError, IncompleteBagError, NotABagError, UnreadableBagError
 from resurrector.core.export_listing import LISTING
 from resurrector.core.publish import build_dataset_card
 from resurrector.core.qc import run_qc
@@ -356,6 +357,65 @@ def test_the_log_says_it_once_a_recording(trip, caplog):
     for name in ("trip_0.mcap", "trip_0.mcap", "trip_2.mcap"):
         BagFrame(trip / name)["/imu/data"].to_polars()
     assert caplog.text.count(SAYS) == 1
+
+
+def test_one_db3_file_of_a_recording_names_what_is_missing(tmp_path, caplog):
+    """Would catch: the MCAP copy that is read isn't in the metadata.yaml, so
+    half a recording is 100/100 and passes ``qc``."""
+    folder = _folder(tmp_path, "trip_0.db3", listed=["trip_0.db3", "trip_1.db3"], storage="sqlite3")
+    copy = generate_bag(folder / "trip_0.db3.mcap", BagConfig(duration_sec=1.0))
+    os.utime(copy, ns=(copy.stat().st_atime_ns, (folder / "trip_0.db3").stat().st_mtime_ns))
+    says = "lists trip_1.db3, which isn't in the folder"
+    for path in (folder / "trip_0.db3", copy):
+        caplog.clear()
+        scanner.SAID.get().clear()
+        assert says in "".join(i.message for i in BagFrame(path).health_report().issues)
+        assert says in caplog.text
+        assert CliRunner().invoke(app, ["qc", str(path), "--fail-on-error"]).exit_code == 1
+        assert not tools.call("run_qc", {"path": str(path)})["passed"]
+        with pytest.raises(IncompleteBagError):
+            diff_bags(path, path)
+    # Both converted, and their .db3 files deleted: nothing is missing.
+    copy.with_name("trip_1.db3.mcap").write_bytes(b"")
+    (folder / "trip_0.db3").unlink()
+    assert scanner.missing_files(copy) == []
+
+
+@pytest.mark.parametrize("files, gone", [
+    ("trip_0.mcap trip_2.mcap", "trip_0.mcap to trip_2.mcap, and trip_1.mcap isn't there"),
+    ("trip_0.db3 trip_1.db3 trip_4.db3", "trip_0.db3 to trip_4.db3, and trip_2.db3, trip_3.db3 aren't there"),
+    ("trip_0.mcap trip_9.mcap", "trip_1.mcap, trip_2.mcap, trip_3.mcap and 5 more aren't there"),  # named as the folder
+    ("trip_0.mcap.zstd trip_2.mcap notes_7.txt", "trip_1.mcap isn't there"),
+    ("rosbag2_2026_12_25-10_00_00_0.mcap rosbag2_2026_12_25-10_00_00_2.mcap", "10_00_00_1.mcap isn't there"),
+    # Whole, or numbered by hand.
+    ("trip_0.mcap", None), ("trip_0.mcap trip_1.mcap", None), ("trip_2.mcap", None),
+    ("trip_1.mcap trip_3.mcap", None), ("trip_00.mcap trip_02.mcap", None), ("trip0.mcap trip2.mcap", None),
+    ("run_2026_12_24.mcap run_2026_12_26.mcap", None), ("trip_0.mcap trip_20261226.mcap", None),
+    ("speed_0.mcap speed_5.mcap speed_10.mcap", None), ("trip_0.mcap trip_2.mcap home.mcap", None),
+    ("trip_0.mcap trip_2.mcap back_0.mcap", None), ("trip_0.mcap trip_1.db3 trip_2.mcap", None),
+    ("trip_0.mcap trip_2.mcap metadata.yaml", None),
+    ("trip_0.db3 trip_0.db3.mcap trip_1.db3", None),  # converted
+])
+def test_a_number_that_a_folder_skips(tmp_path, files, gone):
+    folder = tmp_path / "trip"
+    folder.mkdir()
+    for name in files.split():
+        (folder / name).write_bytes(b"")
+    note = scanner.numbering_note(folder / files.split()[0])
+    assert (gone in note and "may be missing" in note and "no metadata.yaml" in note) if gone else note is None, note
+    assert scanner.missing_note(folder / files.split()[0]) is None  # it's a guess: no gate fails on it
+
+
+@pytest.mark.parametrize("command", ["info {bag}", "health {bag}", "export {bag} -o {out}/e", "diff {bag} {bag}",
+                                     "contract init {bag} -o {out}/c.yaml", "tool bag_summary --bag {bag}"])
+def test_every_command_says_that_a_number_is_skipped(trip, tmp_path, caplog, command):
+    (trip / "metadata.yaml").unlink()
+    result = CliRunner().invoke(app, [a.format(bag=trip / "trip_0.mcap", out=tmp_path) for a in command.split()])
+    assert result.exit_code == 0, result.output
+    assert len([r for r in caplog.records if "trip_1.mcap isn't there" in r.getMessage()]) == 1 or (
+        "trip_1.mcap isn't there" in result.stdout), result.output
+    shutil.copy(trip / "trip_0.mcap", trip / "trip_1.mcap")
+    assert scanner.numbering_note(trip / "trip_0.mcap") is None
 
 
 @pytest.mark.parametrize("ros2", [None, "/opt/ros/humble/bin/ros2"])

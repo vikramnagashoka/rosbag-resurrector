@@ -2295,7 +2295,10 @@ def parse_bag(path: str | Path, auto_convert: bool = True) -> MCAPParser:
             f"{kind} recordings are read by converting them to MCAP first: pass auto_convert=True, "
             f"or convert it with resurrector.ingest.convert.convert_to_mcap(path)."
         )
-    return MCAPParser(converted_mcap(path))
+    parser = MCAPParser(converted_mcap(path))
+    if not path.is_dir():  # a folder is converted whole, or not at all
+        say_missing(path)
+    return parser
 
 
 # Register the built-in decoders now that all helper functions are defined.

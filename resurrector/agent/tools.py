@@ -1429,8 +1429,9 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
     report, missing = _own_health(bf, on_progress), missing_file_issue(bf.path)
     if missing is None:
         return report
-    return {**report, "issues": [{"severity": missing.severity.value, "topic": None, "check": missing.check_name,
-                                  "message": missing.message, "start_sec": None, "end_sec": None}, *report["issues"]],
+    issues = [{"severity": missing.severity.value, "topic": None, "check": missing.check_name,
+               "message": missing.message, "start_sec": None, "end_sec": None}, *report["issues"]]
+    return {**report, "issues": sorted(issues, key=lambda i: _SEVERITY_ORDER.get(i["severity"], 9)),
             "recommendations": [MISSING_FILE_ADVICE, *report["recommendations"]]}
 
 

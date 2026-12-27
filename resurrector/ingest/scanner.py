@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextvars
 import errno
+import functools
 import hashlib
 import itertools
 import logging
@@ -157,13 +158,16 @@ _LISTED = re.compile(r"^(\s*)relative_file_paths:.*\n(?:\1\s*-.*\n?)*", re.MULTI
 
 
 def _bare(name: str) -> str:
-    return name.removesuffix(".zstd")
+    """The name a file was recorded under: without ``.zstd``, and for the MCAP copy of a ``.db3``, the ``.db3``'s."""
+    name = name.removesuffix(".zstd")
+    source = name.removesuffix(".mcap")
+    return source if source.endswith(".db3") else name
 
 
 def _files(path: Path) -> tuple[list[str], set[str]]:
     """The names that the ``metadata.yaml`` of the rosbag2 recording at ``path`` (its folder, or
-    one of its files) lists, in order, and those in its folder, without ``.zstd``: a listed file
-    may have been compressed or decompressed since."""
+    one of its files) lists, in order, and those in its folder, as :func:`_bare` has them: a listed
+    file may have been compressed, decompressed or converted since."""
     import yaml
 
     folder = path if path.is_dir() else path.parent
@@ -210,18 +214,62 @@ def missing_note(path: Path) -> str | None:
             f"{shown}, which {'is' if len(missing) == 1 else 'are'}n't in the folder.")
 
 
+# trip_0.mcap, as rosbag2 numbers the files of a split recording: from 0, without zeros in front.
+_NUMBERED = re.compile(r"(.+)_(0|[1-9]\d{0,4})(\.mcap|\.db3)")
+
+
+def numbering_note(path: Path) -> str | None:
+    """A sentence on the numbers that the files in the folder of ``path`` skip, or None.
+
+    For a split recording that was copied without its ``metadata.yaml``. Unlike
+    :func:`missing_note` it's a guess, because people number their takes too. So
+    every recording in the folder has to be one of the files, there has to be a
+    number 0, and no more may be gone than are there, unless the files are named
+    after the folder, as rosbag2 does.
+    """
+    if not _NUMBERED.fullmatch(_bare(path.name)):
+        return None
+    try:
+        return _numbering_note(path.parent, os.stat(path.parent).st_mtime_ns)
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=256)
+def _numbering_note(folder: Path, _changed_ns: int) -> str | None:
+    """For all the files of ``folder`` at once: each one that is opened asks."""
+    names = os.listdir(folder)
+    if ROS2_BAG_MARKER in names:
+        return None
+    files = {_bare(n) for n in names if not n.startswith(".")}
+    found = [_NUMBERED.fullmatch(n) for n in files if Path(n).suffix.lower() in BAG_EXTENSIONS]
+    if not all(found) or len(kinds := {(m[1], m[3]) for m in found}) != 1:
+        return None
+    [(prefix, ending)] = kinds
+    there = {int(m[2]) for m in found}
+    gone = [n for n in range(max(there)) if n not in there]
+    if not gone or gone[0] == 0 or (len(gone) > len(there) and prefix != folder.resolve().name):
+        return None
+    shown = ", ".join(f"{prefix}_{n}{ending}" for n in gone[:3]) + (f" and {len(gone) - 3} more" if len(gone) > 3 else "")
+    return (f"Part of this recording may be missing: the files in {folder.resolve().name} are numbered as those of a "
+            f"split recording, {prefix}_0{ending} to {prefix}_{max(there)}{ending}, and {shown} "
+            f"{'is' if len(gone) == 1 else 'are'}n't there. There is no {ROS2_BAG_MARKER} to say which files belong to it.")
+
+
 # What say_missing has said: once a process, and once in each agent tool call.
 SAID: contextvars.ContextVar[set[str]] = contextvars.ContextVar("resurrector_said", default=set())
 
 
 def say_missing(path: Path, log: bool = True) -> str | None:
     """:func:`missing_note` of a bag that's being opened, logged the first time.
-    Without ``log`` it counts as said: whoever asks has another place for it."""
+    Without ``log`` it counts as said: whoever asks has another place for it.
+    The guess of :func:`numbering_note` is only logged."""
     note = missing_note(path)
-    if note and note not in SAID.get():
-        SAID.get().add(note)
-        if log:
-            logger.warning(note)
+    said = note or numbering_note(path)
+    if said and said not in SAID.get():
+        SAID.get().add(said)
+        if log or not note:
+            logger.warning(said)
     return note
 
 
