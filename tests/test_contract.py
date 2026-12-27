@@ -581,7 +581,7 @@ def test_a_written_contract_keeps_the_range_of_a_slow_topic(tmp_dir, hz, off, pa
     """Would catch: 0.0133 Hz ±20% written as 0.01 to 0.02, which lets a topic
     at 1.5 times its rate pass, and 0.0002 Hz as 0.0 to 0.01."""
     def topic(rate):
-        meta = SimpleNamespace(topics=[TopicInfo("/x", "a/msg/B", 100, rate)])
+        meta = SimpleNamespace(topics=[TopicInfo("/x", "a/msg/B", 100, rate)], end_time_ns=0)
         return SimpleNamespace(
             get_metadata=lambda: meta, read_through=lambda: None, read_messages=lambda topics: [],
             usual_interval_ns=lambda topic: 1e9 / rate, intervals_ns=lambda topic: np.full(99, 1e9 / rate),
@@ -589,7 +589,7 @@ def test_a_written_contract_keeps_the_range_of_a_slow_topic(tmp_dir, hz, off, pa
 
     with pytest.MonkeyPatch.context() as m:
         m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz))
-        m.setattr("resurrector.core.contract._by_health", lambda p: ({}, {}))
+        m.setattr("resurrector.core.contract._by_health", lambda p: ({}, {}, {}))
         path = save_contract(infer_contract(["good.mcap"]), tmp_dir / "c.json")
         m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz * off))
         assert check_contract("other.mcap", load_contract(path)).passed == passes

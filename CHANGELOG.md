@@ -345,16 +345,22 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   exports and `iter_messages()`. A topic recorded with more than one type
   has each of them in `info`, `diff`, `contract` and `qc`.
 - `scan --full-hash` covers every file of a recording folder.
-- `health` warns of a topic that lost most of its messages or only publishes
-  now and then, with the rate and the share lost that it would be. It finds a
-  rate that rose during the recording, slower stretches of topics with uneven
-  intervals, and header stamps that stand still or are missing. Several nodes
-  on one topic, as on `/tf`, are judged together, and it tells when one of them
-  stops. Every third or fourth message missing is a warning, as two nodes can
-  look like that. Messages that only came late aren't counted as missing. It
-  names the topics it can't judge, and why, and says when a file has no
-  checksums to find damage with. A file without an index gets the same report
-  as one with it.
+- `health` judges a topic of several nodes, such as `/tf`, or of a node that
+  sends many messages at a time, by how many messages come: it tells a silence,
+  and when one of the nodes stops. Where the times look the same for lost
+  messages and for how a topic sends (most messages missing at random, every
+  third one missing, the same ones missing in every cycle), one warning names
+  both, with the share that would be missing. It costs one point.
+- `health` finds a rate that rose during the recording, slower stretches of
+  topics with uneven intervals, and header stamps that stand still or are
+  missing. A topic that ends 10 seconds before the recording is an error and
+  costs a point per percent of it. Messages that only came late aren't counted
+  as missing. It names the topics it can't judge, and why, and says when a file
+  has no checksums to find damage with. A file without an index gets the same
+  report as one with it.
+- `contract check` fails for a topic that stopped before the end of the
+  recording, if its average up to there is too low. `contract init` names what
+  health found in the good run.
 - A bag recorded with the `noRepeatedSchemas` storage option is decoded
   like any other, and `trim` keeps its message definitions. A definition that
   was in a damaged part isn't guessed: the topic says which seconds held it.

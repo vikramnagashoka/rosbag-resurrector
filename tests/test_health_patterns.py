@@ -231,7 +231,8 @@ class TestSeveralNodes:
             rng = np.random.default_rng(seed)
             pattern = rng.uniform(4, 16, 30)
             ms = np.concatenate([pattern * rng.normal(1, 0.25) for _ in range(66)]) + rng.normal(0, 0.5, 1980)
-            th = one(T0 + (np.cumsum(ms.clip(0.1)) * 1e6).astype(np.int64), 20)
+            at = np.cumsum(ms.clip(0.1))
+            th = one(T0 + (at * 1e6).astype(np.int64), at[-1] / 1000)
             assert found(th, "time_gaps") == [] and "come every" not in str(th.issues), (seed, th.issues)
             clean += th.score == 100
         assert clean >= 36
@@ -495,7 +496,7 @@ class TestLateMessages:
             from_, until = T0 + 20 * SEC, T0 + (20 + held_sec) * SEC
             behind = until + ((t - from_) / speed).astype(np.int64)  # the queue's messages, at ``speed`` times the rate
             late = np.where((t > from_) & (behind > t), behind, t)
-            th = one(np.sort(late), 65)
+            th = one(np.sort(late), (late.max() - T0) / SEC)
             assert Severity.ERROR not in severities(th) and th.score >= 98, (seed, th.issues)
             assert th.results[1].details["missing"] == 0, (seed, th.issues)
 

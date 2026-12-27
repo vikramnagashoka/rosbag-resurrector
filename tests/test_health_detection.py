@@ -187,13 +187,13 @@ class TestWhatFailsAGate:
     def test_a_topic_that_stops_for_good(self):
         """Would catch: a camera that died after 2 of 60 s passing ``qc --fail-on-error`` with a warning."""
         a, long_ref = every(30, 60), {"/ref": every(100, 60)}
-        for sec, severity in ((2, Severity.ERROR), (47, Severity.ERROR), (50, Severity.WARNING), (56, Severity.WARNING)):
+        for sec, severity in ((2, Severity.ERROR), (47, Severity.ERROR), (49, Severity.ERROR), (56, Severity.WARNING)):
             (end,) = report({**long_ref, "/a": a[:30 * sec]}).topic_scores["/a"].issues
             assert end.severity is severity and end.message.startswith("Topic ends"), sec
         # Of an hour the last half minute counts, too: 5% of it would be three.
         hour = {"/ref": every(10, 3600)}
         (end,) = report({**hour, "/a": every(10, 3570)}).topic_scores["/a"].issues
-        assert end.message.startswith("Topic ends 30.0s before") and end.severity is Severity.WARNING
+        assert end.message.startswith("Topic ends 30.0s before") and end.severity is Severity.ERROR
         assert report({**hour, "/a": every(10, 3595)}).issues == []
 
     def test_one_gap_over_a_fifth_of_a_short_topic(self):
@@ -663,7 +663,7 @@ class TestTimeSlices:
         r = sliceable.time_slice(a, b).health_report()
         (issue,) = r.topic_scores[topic].issues
         assert (issue.severity, issue.message) == (severity, f"No messages in this time slice: {says}")
-        assert r.topic_scores[topic].score == 85 and r.score < 100
+        assert r.topic_scores[topic].score == (0 if severity is Severity.ERROR else 85) and r.score < 100
 
     def test_a_silence_after_the_slices_first_message_is_an_outage(self, sliceable):
         """Would catch: a topic that runs into the slice taken for one still starting."""

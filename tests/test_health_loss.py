@@ -16,7 +16,7 @@ import pytest
 
 from resurrector.agent import tools
 from resurrector.core.bag_frame import BagFrame
-from resurrector.core.contract import infer_contract
+from resurrector.core.contract import check_contract, infer_contract
 from resurrector.ingest.health_check import (
     HealthChecker, HealthConfig, Severity, TopicHealthState, sent_every, typical_interval, update_state,
 )
@@ -26,6 +26,10 @@ from tests.test_health_detection import FILES, REF, SEC, T0, every, found, repor
 def jitter(times: np.ndarray, ms: float = 0.3, seed: int = 0) -> np.ndarray:
     off = np.random.default_rng(seed).normal(0, ms, len(times)).clip(-3 * ms, 3 * ms)
     return np.sort(times + (off * 1e6).astype(np.int64))
+
+
+def merged(topics: dict[str, np.ndarray]) -> list[tuple]:
+    return sorted(((topic, t, None) for topic, times in topics.items() for t in times.tolist()), key=lambda m: m[1])
 
 
 def lossy(times: np.ndarray, share: float, seed: int = 1) -> np.ndarray:
@@ -149,18 +153,37 @@ class TestLostAtRandom:
         assert note.startswith("/a lost many of its messages in good.mcap, or only publishes now and then")
 
 
-    @pytest.mark.parametrize("n, noted", [(3, True), (4, True), (9, True), (11, False)])
-    def test_a_contract_says_when_its_good_bag_lost_some(self, tmp_path, n, noted):
+    @pytest.mark.parametrize("n", [3, 4, 9])
+    def test_a_contract_says_when_its_good_bag_lost_some(self, tmp_path, n):
         """Would catch: 75 Hz asked of a 100 Hz topic without a word, and a complete bag that then fails with
         "above contract max". From a tenth lost on, or what the tolerance leaves room for."""
         t = np.delete(every(100, 60), slice(n - 1, None, n) if n > 3 else np.random.default_rng(1).permutation(6000)[:2000])
         bag = write_bag(tmp_path / "good.mcap", [("/a", x, None) for x in t.tolist()])
         notes = [x for x in infer_contract([bag]).notes if "/a" in x]
-        assert len(notes) == noted, notes
+        assert len(notes) == 1, notes
         # Every 4th or 9th can be how it is, a third of them lost at random can't.
         instead = ", or it is a sensor read by a slightly faster loop" if n > 3 else ""
-        assert not noted or re.match(rf"/a lost about \d+% of its messages in good\.mcap{instead} \(see the bag's health\)", notes[0]), notes
-        assert infer_contract([bag], rate_tolerance=0).notes  # no room at all: any loss is worth a note
+        assert re.match(rf"/a lost about \d+% of its messages in good\.mcap{instead} \(see the bag's health\)", notes[0]), notes
+
+    def test_a_contract_names_what_else_its_good_bags_lack(self, tmp_path):
+        """Would catch: a contract without a word, from a run that lost 5% of its IMU, 4 s of lidar and the camera."""
+        imu, cam, lidar = (every(hz, 60) for hz in (100, 30, 10))
+        good = write_bag(tmp_path / "good.mcap", merged({"/imu": imu, "/cam": cam, "/lidar": lidar}))
+        assert infer_contract([good]).notes == []
+        poor = write_bag(tmp_path / "poor.mcap", merged({
+            "/imu": lossy(imu, 0.05), "/cam": cam[:1200], "/lidar": np.delete(lidar, slice(300, 340))}))
+        contract = infer_contract([good, poor])
+        (note,) = contract.notes
+        assert note.startswith("The health report of poor.mcap has warnings or errors")
+        assert "/cam: Topic ends 20.0s before bag end" in note and "/lidar: Gap of 4100.0ms" in note and "/imu: About 298 of 6000" in note
+        assert check_contract(good, contract).passed and check_contract(poor, contract).passed
+        # That of the good bag alone knows better.
+        (v,) = check_contract(poor, infer_contract([good])).violations
+        assert v.code == "rate_low" and v.message == (
+            "/cam: stopped 20.0s before the bag's end, so 20.0 Hz on average up to there, below contract min 24.0 Hz")
+        # A node that starts late or stops with the others is no violation, nor one with less than a second to go.
+        late = write_bag(tmp_path / "late.mcap", merged({"/imu": imu[:5950], "/cam": cam[600:], "/lidar": lidar}))
+        assert check_contract(late, infer_contract([good], rate_tolerance=0.05)).passed
 
     def test_a_clean_window_has_no_note(self, tmp_path):
         """Would catch: "lost 0% of its messages, or it only publishes now and then" of ten complete seconds."""

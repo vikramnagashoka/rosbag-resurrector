@@ -360,12 +360,25 @@ class TestEverywhere:
             stats = tools.call("topic_stats", {"bag": str(bag), "topic": topic})
             assert stats["gaps"]["count"] == gaps and "rate_note" not in stats, (topic, stats)
         # Would catch: "/batch has silences in b.mcap: 641.0 Hz over the bag, 1093.9 Hz without them".
-        [note] = infer_contract([bag]).notes
+        note, others = infer_contract([bag]).notes
         assert note.startswith("/holes has silences") and "100.0 Hz without them" in note
+        assert "/batch_silent: Gap of" in others and "/holes" not in others and "/batch:" not in others
 
 
 class TestCounting:
     """The counts themselves, for which it can't matter how the messages come in."""
+
+    def test_messages_that_come_a_little_late_in_the_file(self):
+        """A recorder with several threads. Would catch: a silence of 90 ms on a 100 Hz topic that has none, wherever
+        eight messages were written before the eight that came before them."""
+        t = every(100, 60)
+        mixed_up = t.copy()
+        for at in range(1016, 5900, 1024):
+            mixed_up[at:at + 16] = np.concatenate([t[at + 8:at + 16], t[at:at + 8]])
+        tally = Tally()
+        for at in range(0, len(t), 128):
+            tally.add(np.sort(mixed_up[at:at + 128]), at + 128 >= len(t))
+        assert tally.lengths.sum() == len(t) - 1 and len(tally.silences(11e6)) == 0
 
     def test_in_any_blocks(self):
         """Would catch: a silence at the edge of a block that is counted twice, or by its first half."""

@@ -24,13 +24,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rate_text, rates_apart, short_repr
+from resurrector.core.bag_text import length_text, rate_text, rates_apart, short_repr
 from resurrector.core.exceptions import ContractError, bag_problem
 from resurrector.core.paths import user_path
 from resurrector.core.scene import TF_TOPICS, frame_names, tf_left_out
 from resurrector.core.small_file import write_whole
 from resurrector.core.units import at_most, number
-from resurrector.ingest.health_check import HealthConfig, _is_latched, sent_every
+from resurrector.ingest.health_check import HealthConfig, Severity, _is_latched, sent_every
 from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
 from resurrector.ingest.scanner import missing_note, say_missing
 
@@ -257,14 +257,27 @@ def typical_rate_hz(topic: TopicInfo) -> float | None:
     return topic.frequency_hz or None
 
 
-def _by_health(path: Path) -> tuple[dict[str, float], dict[str, tuple[float, str]]]:
+def _until_the_end(topic: TopicInfo, bag_end_ns: int) -> float | None:
+    """The average rate from the first message up to the end of the bag, None where there is none:
+    lower than ``frequency_hz`` for a topic that stopped before that. Nodes may start late."""
+    if not topic.frequency_hz or topic.first_time_ns is None or bag_end_ns <= topic.last_time_ns:
+        return topic.frequency_hz or None
+    return min(topic.frequency_hz, 1e9 * topic.message_count / (bag_end_ns - topic.first_time_ns))
+
+
+def _by_health(path: Path) -> tuple[dict[str, float], dict[str, tuple[float, str]], dict[str, str]]:
     """By the bag's health: each topic's rate without its silences, which a recording without one has;
-    and what share of its messages each that lost some is missing, and what else that may be. That
-    reads all of the bag, so a damaged one is an error here."""
+    what share of its messages each that lost some is missing, and what else that may be; and the worst
+    that was found of each. That reads all of the bag, so a damaged one is an error here."""
     from resurrector.core.bag_frame import BagFrame
 
-    sending, lost = {}, {}
+    sending, lost, worst = {}, {}, {}
     for t, th in BagFrame(path).health_report().topic_scores.items():
+        found = [i for i in th.issues if i.severity in (Severity.WARNING, Severity.ERROR)
+                 and i.check_name in ("time_gaps", "topic_completeness", "message_rate_stability")]
+        if found:
+            worst[t] = max(found, key=lambda i: (i.severity is Severity.ERROR, "missing" in i.details,
+                                                 i.details.get("gap_duration_ms", 0.0))).message
         found = {name: value for r in th.results for name, value in r.details.items()}
         sending[t] = found.get("sending_hz", 0.0)
         if found.get("may_lack"):
@@ -272,7 +285,7 @@ def _by_health(path: Path) -> tuple[dict[str, float], dict[str, tuple[float, str
             lost[t] = share, f", or {instead}"
         elif found.get("missing"):
             lost[t] = found["missing"] / (found["missing"] + found["messages"]), ""
-    return sending, lost
+    return sending, lost, worst
 
 
 def most_have_a_typical_rate(recordings: list[TopicInfo]) -> bool:
@@ -293,8 +306,8 @@ def infer_contract(
     guarantee, and a channel declared with no messages isn't either). Its
     rate range is the observed [min, max] across bags, widened by
     ``rate_tolerance`` so normal jitter passes. A topic that was silent for a
-    while in a good bag has a low rate there; its range goes up to the rate it
-    sent at, and ``notes`` says so. A topic that has no typical
+    while in a good bag, or stopped, has a low rate there; its range goes up to
+    the rate it sent at, and ``notes`` says so. A topic that has no typical
     rate in one of the bags (:func:`typical_rate_hz`) gets no range. Required
     TF frames are those present in every bag.
 
@@ -315,21 +328,24 @@ def infer_contract(
         raise ValueError("infer_contract needs at least one good bag")
 
     # Per-bag topic→(type, rate); per-bag frame sets.
-    per_bag_topics: list[dict[str, tuple[str, float | None, float]]] = []
+    per_bag_topics: list[dict[str, tuple[str, float | None, float, float]]] = []  # and up to the bag's end
     per_bag_frames: list[set[str]] = []
     left_out: dict[str, None] = {}
     lossy: dict[str, str] = {}
     lost: dict[str, tuple[float, str, str]] = {}  # (share, bag, what else it may be)
     missing_parts: dict[str, None] = {}
+    worst: list[dict[str, str]] = []
     for p in paths:
         if note := say_missing(p, log=False):
             missing_parts[note] = None
         parser = parse_bag(p)
-        sending_hz, lost_here = _by_health(p)
+        sending_hz, lost_here, worst_here = _by_health(p)
+        worst.append(worst_here)
         for t, (share, instead) in lost_here.items():
             lost[t] = max(lost.get(t, (0.0, "", "")), (share, p.name, instead))
         per_bag_topics.append({
-            ti.name: (ti.types, hz := typical_rate_hz(ti), sending_hz.get(ti.name, 0.0) if hz else 0.0)
+            ti.name: (ti.types, hz := typical_rate_hz(ti), sending_hz.get(ti.name, 0.0) if hz else 0.0,
+                      _until_the_end(ti, parser.get_metadata().end_time_ns) if hz else 0.0)
             for ti in parser.get_metadata().topics if ti.message_count > 0
         })
         lossy.update({ti.name: p.name for ti in parser.get_metadata().topics
@@ -346,14 +362,16 @@ def infer_contract(
     notes = [f"{note} The contract is that of the files that are there." for note in missing_parts]
     if left_out:
         notes.append(f"The frames on {', '.join(left_out)} aren't in the contract: only /tf and /tf_static are read for them.")
+    noted: set[str] = set()
     for name in sorted(common):
+        told = len(notes)
         types = {d[name][0] for d in per_bag_topics}
         rates = [d[name][1] for d in per_bag_topics]
         tc = TopicContract(
             message_type=next(iter(types)) if len(types) == 1 else None,
         )
         if all(rates):
-            lo, hi = min(rates), max(rates)
+            lo, hi = min(d[name][3] for d in per_bag_topics), max(rates)
             silent = False
             sending, slow, bag = max((d[name][2], d[name][1], p.name) for d, p in zip(per_bag_topics, paths))
             if sending > hi * (1 + rate_tolerance):
@@ -374,6 +392,12 @@ def infer_contract(
                          f"is that of what was recorded: {'if they were lost, ' if instead else ''}leave the bag out, or "
                          f"raise the range to the rate the topic is sent at.")
         topics[name] = tc
+        if len(notes) > told or not all(rates):
+            noted.add(name)
+    for p, found in zip(paths, worst):
+        if rest := [f"{name}: {found[name]}" for name in sorted(common - noted) if name in found]:
+            notes.append(f"The health report of {p.name} has warnings or errors, and the ranges are those of what was recorded. "
+                         + "; ".join(rest[:3]) + (f"; and {len(rest) - 3} more" if len(rest) > 3 else ""))
 
     return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)), notes=notes,
                     missing_parts=list(missing_parts))
@@ -451,6 +475,13 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
                 result.violations.append(ContractViolation(
                     code="rate_low", topic=name,
                     message=f"{name}: {rate} Hz below contract min {limit} Hz",
+                ))
+            elif lo is not None and not at_most(lo, whole := _until_the_end(ti, meta.end_time_ns)):
+                rate, limit = rates_apart(whole, lo)
+                result.violations.append(ContractViolation(
+                    code="rate_low", topic=name,
+                    message=(f"{name}: stopped {length_text((meta.end_time_ns - ti.last_time_ns) / 1e9)} before the bag's end, "
+                             f"so {rate} Hz on average up to there, below contract min {limit} Hz"),
                 ))
             if hi is not None and not at_most(hz, hi):
                 rate, limit = rates_apart(hz, hi)

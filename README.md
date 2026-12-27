@@ -381,14 +381,13 @@ Every bag and every topic gets a quality score (0-100), and every point off has 
 
 - **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
 - **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
-- **Mostly lost, or only now and then** — intervals that are multiples of a shorter one, such as 10, 30 and 20 ms. A 100 Hz topic that lost most of its messages leaves these, and so does a detector that runs at 100 Hz and publishes when it sees something. The report says it is one of the two, with the rate and the share lost that it would be. A warning that costs one point
-- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster. On a topic of several nodes, 8% fewer or more messages than usual
+- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster. Below 30 Hz it takes longer to tell: about 5 s at 5 Hz. On a topic that is judged by its count (see below), 8% fewer or more messages than usual
 - **Pauses of the whole recording** — a second or more, and a hundred intervals of the fastest topic, without a message on any topic: the recording was paused or stalled, or its clock was set. Told once for the bag and not as a gap of each topic
 - **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
-- **Stuck and missing stamps** — a `header.stamp` that stands still for a second or more while messages keep coming, or that isn't set on some of them
+- **Stuck and missing stamps** — a `header.stamp` that stands still for a second or more while 10 or more messages come, or that isn't set on some of them
 - **Partial topics** — topics that start late, end early or recorded no messages
 - **Missing files** — a file of a split recording that its `metadata.yaml` lists and that isn't in the folder
-- **Message size anomalies** — sudden changes indicating corruption or config changes
+- **Message size anomalies** — sudden changes indicating corruption or config changes. Sizes that change all the time are noted, and cost nothing
 - **No checksums** — a note when the file has none, as `ros2 bag record` writes it by default: a value changed by damage can't be told from a real one there
 
 ```python
@@ -410,27 +409,40 @@ for issue in report.issues:
 
 "Expected" is the topic's own typical interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps. The report names those it can't judge, and why, except the latched ones.
 
-Several nodes on one topic, as on `/tf`, are judged together, by how many messages come. A silence of all of them is told, and so is one that stops, if it sent a tenth of the messages or more. Two nodes with different rates can look like one node of which every third or fourth message is missing: then a warning names both, and costs one point.
+**Topics judged by their count.** On a topic of several nodes, such as `/tf`, no interval between two messages says that one is missing. The same goes for a node that sends many messages at a time, and for very uneven times. Health judges these by how many messages come. It tells a silence of the whole topic, and one of several nodes that stops, if that one sent about a tenth of the messages. In a short recording, or with nodes of 1 or 2 Hz, only a larger one shows, and the report says how large.
 
-Some faults can't be told from a healthy topic by its times alone:
+**Two readings.** Some times look the same whether messages were lost or the topic sends that way. The report then has a warning that names both, with the share that would be missing. It costs one point:
+
+| What the times show | Lost messages, or |
+|---|---|
+| Intervals that are multiples of a shorter one, such as 10, 30 and 20 ms, with most of them missing | a topic that publishes now and then, as a detector does |
+| Every third, fourth or tenth message missing | two nodes with different rates, or a sensor read by a slightly faster loop |
+| The same number of messages missing in every cycle | a node that sends several in a row and then pauses |
+| Up to 8 messages at a time, 6 on average | a node that doesn't always send the same number |
+| Time for 30% more messages between those that came | one of several nodes that sends many at a time |
+
+**What the times don't show:**
 
 - Every second message gone, all the way through, looks like half the rate.
 - Random loss all the way through, on a topic of several nodes or one whose intervals vary by 20% or more, is counted only in part or not at all. The report says so.
-- One of several nodes that stops, if it sent less than 8% of the messages.
+- One of several nodes that stops, if it sent less than about 8% of the messages.
+- A silence on a topic that has nothing to send, such as `/cmd_vel`, `/joy`, contacts, or detections with nothing in view, looks like a gap. So does each pause of a second or more of a sensor that is switched on and off. Leave these out: see `--ignore-topic` below.
 
-A contract knows the rate, and tells when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`): `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. `contract init` says so when the good run itself lost messages.
+A contract knows the rate: `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. The check fails when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`), or when the topic stopped before the end and its average up to there is. `contract init` says so when health has warnings or errors about the good run itself.
 
 What is an **error**, and what a warning:
 
 | Finding | Error | Warning |
 |---|---|---|
-| A topic is silent, or slower | A second or more between messages, and at least five of its intervals | Shorter, or slower than usual for most of the recording |
+| A topic is silent, or slower | A second or more between messages, and at least five of its intervals, or of its longest usual silences where it is judged by its count | Shorter, or slower than usual for most of the recording |
+| A topic ends before the recording does | 10 seconds before, or a fifth of a recording shorter than 50 seconds. It costs a point per percent of the recording | Less, from 5% of the recording on |
+| Message sizes | A tenth of the messages have another size than usual | Fewer |
 | Messages missing | A fifth of the topic | Fewer. Five lost messages of a 1 kHz IMU are 6 ms |
 | The whole recording pauses | Messages are missing. It takes up to 20 points off the bag's score, and none off a topic's | The messages came late and are all there |
 | Log times | 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, the same for every message, or a step back of 100 ms or more | A smaller step back |
 | A file of a split recording is missing | Always. The score is that of the files that are there | |
 
-`resurrector qc --fail-on-error` fails on errors only. A topic that publishes only on events, such as contacts, or detections that come for a second or more and then stop, has silences that look like gaps: leave it out with `--ignore-topic /contact` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/contact"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
+`resurrector qc --fail-on-error` fails on errors only. Leave out a topic that publishes only on events with `--ignore-topic /cmd_vel` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/cmd_vel"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
 
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
@@ -438,7 +450,7 @@ What is an **error**, and what a warning:
 from resurrector.ingest.health_check import HealthConfig
 
 config = HealthConfig(
-    rate_drop_threshold=0.4,      # 40% drop before flagging (default: 25%, 8% for several nodes)
+    rate_drop_threshold=0.4,      # 40% drop before flagging (default: 25%, 8% where it is judged by its count)
     gap_multiplier=3.0,           # 3x typical interval for gap detection (default: 2x)
     completeness_threshold=0.1,   # 10% start/end delay tolerance (default: 5%)
     size_deviation_threshold=0.8, # 80% size deviation tolerance (default: 50%)
