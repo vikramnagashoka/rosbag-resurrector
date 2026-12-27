@@ -42,8 +42,10 @@ from resurrector.core.exceptions import (  # noqa: F401
     EmptyExportError,
     InvalidDatasetVersionError,
     InvalidNameError,
+    UndecodableTopic,
     UndecodableTopicError,
     UnreadableBagError,
+    before_an_export,
     went_without,
 )
 
@@ -438,9 +440,10 @@ class DatasetManager:
         )
         if undecodable:
             anchor = sync_config.anchor if sync_config else None
-            logger.warning("An export of this version will stop at messages that can't be decoded: %s. Load their message "
-                           "definitions before it, or make a version %s.", "; ".join(undecodable.values()),
-                           "with another anchor" if anchor in undecodable else "without them")
+            logger.warning(
+                "An export of this version will stop at messages that can't be decoded: %s. %s a version %s.",
+                "; ".join(f"{t.topic} ({t.message_type}: {t.reason})" for t in undecodable.values()),
+                before_an_export(undecodable.values()), "with another anchor" if anchor in undecodable else "without them")
         if error := dependency_error(export_format):
             logger.warning("An export of this version will stop as things are now: %s", error)
         self._reopen()
@@ -1151,9 +1154,9 @@ def _check_anchor(config: dict[str, Any], ref: dict[str, Any], bf, topics: list[
         )
 
 
-def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, str]]:
+def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, UndecodableTopic]]:
     """How many topics a new version takes from each bag, and which of them
-    can't be decoded, each with the reason. Raises if a bag can't be read,
+    can't be decoded. Raises if a bag can't be read,
     has no such time range, or lacks a topic or the anchor, if the episodes
     would have no observation beside the action, or if the export would have
     no rows or, for NumPy, too many."""
@@ -1180,7 +1183,7 @@ def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, 
             _check_anchor(config, ref, bf, chosen)
             if config["export_format"] == "lerobot":
                 check_video_rate([t for t in chosen if bf[t].is_image_topic], config["downsample_hz"] or 0)
-            undecodable |= {t.topic: f"{t.topic} ({t.message_type}: {t.reason})" for t in bf.undecodable_topics(chosen)}
+            undecodable |= {t.topic: t for t in bf.undecodable_topics(chosen)}
             episodes.append((bf, chosen))
     if not unknown and not any(anchor_in.values()):  # LeRobot has no use for it, but it is a typo
         unknown = [(ref["path"], [anchor], _open_bag(ref).topic_names) for ref in config["bag_refs"][:1]]

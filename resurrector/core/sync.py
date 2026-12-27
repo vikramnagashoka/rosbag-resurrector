@@ -120,7 +120,6 @@ from resurrector.core.exceptions import (
     SyncBufferExceededError,
     SyncOutOfOrderError,
     SyncSchemaDriftError,
-    UndecodableTopic,
     UndecodableTopicError,
 )
 from resurrector.core.streaming import concat_chunks
@@ -442,10 +441,7 @@ def _start(
     if anchor is not None and topic_views and anchor not in topic_views:
         raise AnchorNotSyncedError(anchor, topic_views)
     undecodable = [
-        UndecodableTopic(name, view.message_type, reason)
-        for name, view in topic_views.items()
-        if (reason := getattr(view, "undecodable_reason", None)) is not None
-    ]
+        why for view in topic_views.values() if isinstance(view, TopicView) and (why := view._undecodable())]
     if undecodable:
         its_own = [t for t in undecodable if t.topic == anchor]
         raise UndecodableTopicError(its_own or undecodable, anchor=anchor if its_own else None)

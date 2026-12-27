@@ -172,7 +172,7 @@ UNDECODABLE_CHOICES = ["load_definitions", "health_only", "stop"]
 UNDECODABLE_CAP = 50
 
 
-def _undecodable_follow_up(name: str, args: dict[str, Any], und_names: list[str],
+def _undecodable_follow_up(name: str, args: dict[str, Any], topics: list[UndecodableTopic],
                            selected: list[str] | None = None) -> dict[str, Any]:
     """The exact call behind each choice of an ``undecodable_topics`` error.
 
@@ -180,26 +180,26 @@ def _undecodable_follow_up(name: str, args: dict[str, Any], und_names: list[str]
     sync the other topics (when two remain), or read the health check
     instead. An export that already skipped and still failed had nothing
     decodable left, so it gets the health check, never the same call again,
-    and so does a sync or an export whose anchor is the topic. ``selected`` is
-    the call's topic selection when the caller knows it (export's default
-    is every topic).
+    and so does a sync or an export whose anchor is the topic. A topic whose
+    definition was in a damaged part gets none: the check reads that part too.
+    ``selected`` is the call's topic selection when the caller knows it
+    (export's default is every topic).
     """
     bag = args.get("bag")
     follow: dict[str, Any] = {
         "load_definitions": {"tool": "load_definitions", "args": {"path": "<folder of .msg files>"},
                              "then": f"retry {name} with the same arguments"},
     }
-    und = set(und_names)
+    und = {t.topic for t in topics}
     selected = selected if selected is not None else (args.get("topics") or [])
-    if anchor_of(args) in und:
-        follow["health_only"] = {"tool": "health_check", "args": {"bag": bag, "topics": und_names[:UNDECODABLE_CAP]}}
-    elif name == "export" and not args.get("skip_undecodable") and not (selected and set(selected) <= und):
+    rest = [t for t in selected if t not in und]
+    can_go_on = anchor_of(args) not in und
+    if can_go_on and name == "export" and not args.get("skip_undecodable") and (rest or not selected):
         follow["health_only"] = {"tool": "export", "args": {**args, "skip_undecodable": True}}
-    elif name == "sync_topics" and len([t for t in selected if t not in und]) >= 2:
-        follow["health_only"] = {"tool": "sync_topics",
-                                 "args": {**args, "topics": [t for t in selected if t not in und]}}
-    else:
-        follow["health_only"] = {"tool": "health_check", "args": {"bag": bag, "topics": und_names[:UNDECODABLE_CAP]}}
+    elif can_go_on and name == "sync_topics" and len(rest) >= 2:
+        follow["health_only"] = {"tool": "sync_topics", "args": {**args, "topics": rest}}
+    elif checked := [t.topic for t in topics if not t.damaged]:
+        follow["health_only"] = {"tool": "health_check", "args": {"bag": bag, "topics": checked[:UNDECODABLE_CAP]}}
     return follow
 
 
@@ -211,7 +211,7 @@ def anchor_of(args: dict[str, Any]) -> Any:
 
 def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
                        selected: list[str] | None = None, anchor: str | None = None) -> ToolError:
-    """The ``undecodable_topics`` error: topics, the three choices, and the call behind each.
+    """The ``undecodable_topics`` error: topics, the choices that can help, and the call behind each.
 
     ``call`` is the (tool, arguments) the follow-up calls repeat; it
     defaults to the running call. ``selected`` is the topics the call reads,
@@ -231,13 +231,17 @@ def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
     call = call or _current_call.get(None)
     loadable, damaged = any(u.loadable for u in und), any(u.damaged for u in und)
     if call is not None:
-        data["follow_up"] = _undecodable_follow_up(call[0], call[1], [u.topic for u in und], selected)
+        data["follow_up"] = _undecodable_follow_up(call[0], call[1], und, selected)
+        if "health_only" not in data["follow_up"]:
+            data["choices"].remove("health_only")
     if not loadable:  # their type isn't known, or they aren't ROS messages
         data["choices"].remove("load_definitions")
         data.get("follow_up", {}).pop("load_definitions", None)
     them = "it" if len(topics) == 1 else "them"
     why = (f"{'its' if len(topics) == 1 else 'their'} message definition was in a part of the bag that is damaged"
            if damaged and not loadable else f"the bag has no usable message definition for {them}")
+    go_on = (f"Or go on without {'this topic' if len(topics) == 1 else 'these topics'}: follow_up.health_only is that "
+             f"call{'' if damaged else f' (the health checks still cover {them})'}.")
     return ToolError(
         "undecodable_topics",
         f"Resurrector can't decode {names}: {why}." if anchor is None else anchor_problem(UndecodableTopic(**topics[0])),
@@ -246,9 +250,8 @@ def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
             *(["Find the folder of .msg definitions: look in the workspace (<package>/msg/<Type>.msg, e.g. "
                "under ~/ros2_ws/src), or ask the user. Call load_definitions(path) with it, then retry this "
                "call."] if loadable else ["No definitions can help with that."]),
-            "Or pass another anchor, or none for the topic with the most messages." if anchor is not None else
-            f"Or go on without {'this topic' if len(topics) == 1 else 'these topics'}: follow_up.health_only is that "
-            f"call{'' if damaged else f' (the health checks still cover {them})'}.",
+            *(["Or pass another anchor, or none for the topic with the most messages."] if anchor is not None else
+              [go_on] if "health_only" in data["choices"] else []),
         ]),
         **data,
     )

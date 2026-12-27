@@ -14,6 +14,7 @@ What the MCP path adds on top of ``tools.call``::
            client can't elicit              -> run the tool; it returns undecodable_topics
                                                with the three choices and the call behind each
            selected topics all decodable    -> run the tool
+           none of the choices can help     -> run the tool; it says what is wrong
            otherwise                        -> ask the user: load_definitions / health_only / stop
       -> wrapper (async)
            per-call context: progress hook + cancel flag
@@ -129,7 +130,7 @@ class DecoderChoice(BaseModel):
 
     choice: Literal["load_definitions", "health_only", "stop"] = Field(
         description="load_definitions: read the .msg files in path and go on. health_only: go on "
-                    "without these topics (the health checks still cover them). stop: end the call.",
+                    "without these topics. stop: end the call.",
     )
     path: str | None = Field(
         default=None,
@@ -203,8 +204,9 @@ def _one_line(text: Any) -> str:
     return budget.clip_strings("".join(out))
 
 
-def _question(name: str, bag: Path, und: list) -> str:
-    """The 0.9.0 dashboard wording, for an elicitation form. Same text every round."""
+def _question(name: str, bag: Path, und: list, follow_up: dict[str, Any]) -> str:
+    """The 0.9.0 dashboard wording, for an elicitation form. Same text every round.
+    ``follow_up`` is the error's: the call behind each choice."""
     n = len(und)
     it, its = ("it", "its") if n == 1 else ("them", "their")
     clip = _one_line
@@ -219,17 +221,20 @@ def _question(name: str, bag: Path, und: list) -> str:
         lines.append(
             f"Resurrector has no decoder for {'this message type' if n == 1 else 'these message types'}, so {name} "
             f"can't read {its} fields. Point it at a folder of .msg files (your ROS workspace's src/, e.g. "
-            f"~/ros2_ws/src) to decode {it}, or keep going with health only"
-            f"{'' if damaged else f': the health checks still cover {it}'}."
+            f"~/ros2_ws/src) to decode {it}"
+            f"{'' if damaged else f', or keep going with health only: the health checks still cover {it}'}."
         )
         folders = ", ".join(dict.fromkeys(clip(str(r)) for r in resolve_allowed_roots())) or "none"
         lines.append(f"The folder has to be in one this server may read: {folders}. For another: {tools._allow_hint()}")
     else:
         lines.append(f"{name} can't read {its} fields, and no definitions can help with that.")
-    health_only = {"export": f"export the other topics without {it}",
-                   "sync_topics": f"sync the other topics without {it}"}.get(name, f"skip {name}; get {its} health check")
-    load = "load_definitions: load the folder in path, then go on. " if loadable else ""
-    lines.append(f"{load}health_only: {health_only}. stop: end this call.")
+    choices = ["load_definitions: load the folder in path, then go on."] if loadable else []
+    if instead := follow_up.get("health_only"):
+        checked = "the health check of the others" if damaged else f"{its} health check"
+        choices.append({"export": f"health_only: export the other topics without {it}.",
+                        "sync_topics": f"health_only: sync the other topics without {it}."}.get(
+                            instead["tool"], f"health_only: skip {name}; get {checked}."))
+    lines.append(" ".join([*choices, "stop: end this call."]))
     return "\n".join(lines)
 
 
@@ -253,16 +258,19 @@ def _decoder_resolver(name: str, ctx: tools.AgentContext):
         if not _can_elicit(mcp_context):
             return None
         try:
-            und, bag, _ = _undecodable_for(name, args, ctx)
+            und, bag, selected = _undecodable_for(name, args, ctx)
         except Exception as e:  # noqa: BLE001 - path, bag and topic errors are the tool's to report
             logger.debug("%s: decoder check skipped: %s", name, e)
             return None
         if not und:
             return None
+        about = tools._undecodable_error(und, call=(name, args), selected=selected).data
+        if about["choices"] == ["stop"]:
+            return None
         state = _CALL_STATE.get(None)
         if state is not None:
             state["asked"] = True
-        return Elicit(_question(name, bag, und), DecoderChoice)
+        return Elicit(_question(name, bag, und, about["follow_up"]), DecoderChoice)
 
     params = [inspect.Parameter("mcp_context", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Context)]
     params += [inspect.Parameter(a, inspect.Parameter.KEYWORD_ONLY) for a in arg_names]
@@ -277,10 +285,8 @@ def _decoder_resolver(name: str, ctx: tools.AgentContext):
 # own without showing the question, so the error can't say the user saw it.
 NO_ANSWER_HINT = (
     "Hosts that can't show a question (headless runs such as claude -p or codex exec) answer cancel or "
-    "decline on their own, so this may not be the user's answer. Go on as if no one was asked: find the "
-    ".msg files in the workspace (<package>/msg/<Type>.msg; ask the user if there are none) and call "
-    "follow_up.load_definitions with their folder, then retry; or call follow_up.health_only to go on "
-    "without these topics. If the user did turn the question down, tell them which topics can't be "
+    "decline on their own, so this may not be the user's answer. Go on as if no one was asked. {hint} "
+    "If the user did turn the question down, tell them which topics can't be "
     "decoded instead."
 )
 
@@ -301,7 +307,7 @@ def _refusal(name: str, args: dict, ctx: tools.AgentContext, choice: str | None,
     body = err["error"]
     body["message"] = message
     if hint:
-        body["hint"] = hint
+        body["hint"] = hint.replace("{hint}", body.get("hint", ""))
     if choice is not None:
         body["user_choice"] = choice
     body.update(extra)
@@ -381,7 +387,7 @@ def _health_only(name: str, args: dict, ctx: tools.AgentContext) -> dict[str, An
         und, selected = [], []
     if not und:
         return tools.call(name, args, ctx)
-    names = [u.topic for u in und]
+    names, checked = [u.topic for u in und], [u.topic for u in und if not u.damaged]
     shown = ", ".join(budget.clip_strings(names[:10])) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
     skipped: dict[str, Any] = {}
     budget.put_list(skipped, "skipped_undecodable", budget.clip_strings(names), tools.UNDECODABLE_CAP,
@@ -403,7 +409,7 @@ def _health_only(name: str, args: dict, ctx: tools.AgentContext) -> dict[str, An
             return _refusal(name, args, ctx, "health_only",
                             f"The user chose health only, which leaves {len(rest)} decodable topic(s); "
                             f"sync_topics needs two, so it didn't run.",
-                            health=_health_summary(args["bag"], names, ctx))
+                            health=_health_summary(args["bag"], checked, ctx))
         return _with_note(name, tools.call(name, {**args, "topics": rest}, ctx), **skipped, note=note)
     what = ("nothing it would export can be decoded, so it exported nothing" if name == "export"
             else f"{name} didn't read {'it' if len(names) == 1 else 'them'}")
@@ -411,7 +417,7 @@ def _health_only(name: str, args: dict, ctx: tools.AgentContext) -> dict[str, An
                     f"{shown} can't be decoded and the user chose health only; {what}. The health check is "
                     f"in health.",
                     hint="Report the health check, or ask the user for .msg definitions later.",
-                    health=_health_summary(args["bag"], names, ctx))
+                    health=_health_summary(args["bag"], checked, ctx))
 
 
 def _run_tool(name: str, args: dict, ctx: tools.AgentContext, choice) -> dict[str, Any]:

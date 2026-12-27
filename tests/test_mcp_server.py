@@ -579,7 +579,7 @@ class TestElicitation:
             e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}),
                      "undecodable_topics")
             assert "the user" not in e["message"].lower() and "don't retry" not in e["hint"].lower()
-            for part in ("follow_up.load_definitions", "follow_up.health_only", ".msg", "workspace"):
+            for part in ("load_definitions(path)", "follow_up.health_only", ".msg", "workspace"):
                 assert part in e["hint"], part
             assert e["follow_up"]["load_definitions"]["tool"] == "load_definitions"
             # The hint's way on works: load the workspace's folder, then the call reads the topic.

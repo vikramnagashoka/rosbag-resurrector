@@ -101,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
             fold(stats, chunk, fields)
             columns.update({c: None for c, t in chunk.schema.items() if t.is_numeric() and c not in SKIP})
     except UndecodableTopicError as e:
-        return fail(f"{e}\nLoad the topic's .msg definitions first (resurrector.load_decoders(path)).")
+        return fail(str(e))
     # Only now: a list that fills up late has no column before.
     if count and (missing := [f for f in fields if f not in stats]):
         return fail(f"No numeric field(s) {missing} on {args.topic} from {start:.9g} to {end:.9g} s. "

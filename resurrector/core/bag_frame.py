@@ -239,8 +239,11 @@ class TopicView:
         :class:`UndecodableTopicError`; ``iter_messages`` still yields the
         raw bytes, and the health checks still cover the topic.
         """
+        return why.reason if (why := self._undecodable()) else None
+
+    def _undecodable(self) -> UndecodableTopic | None:
         found = parse_bag(self._bag_path).undecodable_topics([self._topic_name])
-        return found[0].reason if found else None
+        return found[0] if found else None
 
     def left_out_fields(self, *, scan: bool = True) -> dict[str, str]:
         """Message fields that aren't columns in this topic's tables, and what they hold.

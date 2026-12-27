@@ -3,7 +3,7 @@
 Commands that read message fields (``export``, ``dataset export``,
 ``bridge playback``) stop before reading. With a terminal, the user
 chooses: load decoders from a path on their machine, go on without those
-topics (the health checks still cover them), or stop. Without one (CI, a
+topics, or stop. Without one (CI, a
 pipe, the dashboard's bridge subprocess) the command exits with the
 flags that answer the question up front, so it never waits for input
 nobody will type.
@@ -69,11 +69,11 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True, other_anchor
     With ``other_anchor``, how to choose another one, the problem is the
     sync's anchor, which can't be left out.
     """
-    loadable = _loadable(problems)
+    loadable, damaged = _loadable(problems), any(t.damaged for t in problems)
     can_skip = can_skip and not other_anchor
     if not _interactive() or not (loadable or can_skip):
         _print_problems(problems, err_console, other_anchor)
-        if any(t.damaged for t in problems):
+        if damaged:
             err_console.print(COPY_AGAIN)
         if loadable:
             err_console.print(
@@ -85,11 +85,14 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True, other_anchor
         raise typer.Exit(1)
 
     _print_problems(problems, console, other_anchor)
+    if damaged:
+        console.print(COPY_AGAIN)
     options = []
     if loadable:
         options.append((RETRY, "Load decoders from a path (a folder of .msg files, or a Python file)"))
     if can_skip:
-        options.append((SKIP, f"Go on without {_them(problems)}; the health checks still cover {_them(problems)}"))
+        covered = "" if damaged else f"; the health checks still cover {_them(problems)}"
+        options.append((SKIP, f"Go on without {_them(problems)}{covered}"))
     options.append(("stop", "Stop"))
     console.print("\nThe built-in decoders can't read these message types. Choose:")
     for key, (_, text) in enumerate(options, 1):

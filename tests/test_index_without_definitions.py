@@ -195,7 +195,7 @@ def test_what_goes_on_without_a_topic_says_its_definition_is_damaged(tmp_path, c
     refused = cli("export", path, "-t", "/a", "--start", 2.9, "-o", tmp_path / "z")
     assert refused.exit_code == 1 and "Copy the bag again" in refused.output and "--decoders" not in refused.output
     error = tools.call("export", {"bag": str(path), "topics": ["/a"]})["error"]
-    assert error["choices"] == ["health_only", "stop"] and "load_definitions" not in str(error)
+    assert error["choices"] == ["stop"] and "load_definitions" not in str(error)
 
 
 def test_the_helper_leaves_them_out(tmp_path):

@@ -422,6 +422,13 @@ def went_without(topics: Sequence[UndecodableTopic], of: str = "") -> str:
     return f"{said}. The health checks still cover {'it' if len(topics) == 1 else 'them'}."
 
 
+def before_an_export(topics: Sequence[UndecodableTopic]) -> str:
+    """What helps before an export that needs these topics, as the start of a sentence that ends in another way out."""
+    helps = [*([COPY_AGAIN[:-1]] if any(t.damaged for t in topics) else []),
+             *(["Load their message definitions before it"] if any(t.loadable for t in topics) else [])]
+    return f"{'. '.join(helps)}, or make" if helps else "No definitions can help with that: make"
+
+
 def anchor_problem(t: UndecodableTopic) -> str:
     """Why a sync can't take the topic ``t`` as its anchor."""
     return (f"The anchor {t.topic} can't be decoded ({t.message_type}: {t.reason}), so it can't set the rows of "
