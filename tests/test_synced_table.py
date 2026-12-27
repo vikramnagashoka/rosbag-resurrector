@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import math
+import weakref
 
 import polars as pl
 import pytest
@@ -101,13 +103,15 @@ def test_it_holds_what_sync_returns(changing, monkeypatch, method, engine, ancho
         assert got.schema == expected.schema and got.equals(expected, null_equal=True), (first, rows)
 
 
-def _disk_with_room_for(size: int, monkeypatch) -> None:
-    """Writes half of what doesn't fit, and then says that the disk is full."""
-    make = synced_table.tempfile.TemporaryFile
+def _disk_with_room_for(size: int, monkeypatch) -> list[weakref.ref]:
+    """Writes half of what doesn't fit, and then says that the disk is full.
+    Returns the files made on it."""
+    make, files = synced_table.tempfile.TemporaryFile, []
 
     class Disk:
         def __init__(self, **kw):
             self.file, self.left = make(**kw), size
+            files.append(weakref.ref(self))
 
         def write(self, data):
             if not self.left:
@@ -120,6 +124,34 @@ def _disk_with_room_for(size: int, monkeypatch) -> None:
             return getattr(self.file, name)
 
     monkeypatch.setattr(synced_table.tempfile, "TemporaryFile", Disk)
+    return files
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room, in_memory, leaves, status", [
+    (9_000, 2**20, False, 200), (9_000, 1000, False, 507), (2**30, 2**20, True, 499),
+], ids=["the disk fills up", "and memory too", "the page leaves"])
+async def test_the_file_goes_with_the_answer(client, known, monkeypatch, room, in_memory, leaves, status):  # noqa: F811
+    """Would catch: a disk that stays full, with a file that has no name, until
+    Python looks for reference cycles."""
+    files = _disk_with_room_for(room, monkeypatch)
+    monkeypatch.setattr(core_sync, "LARGE_TOPIC_THRESHOLD", 0)  # rows are written while messages are read
+    for size, n in {"_MIN_READ_CHUNK": 1, "SYNC_CHUNK_SIZE": 16, "SCHEMA_ROWS": 32}.items():
+        monkeypatch.setattr(core_sync, size, n)
+    monkeypatch.setattr(synced_table, "MAX_IN_MEMORY", in_memory)
+
+    async def left(request):
+        return leaves and bool(files)
+
+    monkeypatch.setattr("starlette.requests.Request.is_disconnected", left)
+    gc.collect()
+    gc.disable()
+    try:
+        r = await client.get(f"/api/bags/{known[1]}/sync", params={"topics": "/ramp,/fall", "limit": 1})
+        assert (r.status_code, len(files)) == (status, 1), r.text
+        assert files[0]() is None or files[0]().closed
+    finally:
+        gc.enable()
 
 
 @pytest.mark.asyncio

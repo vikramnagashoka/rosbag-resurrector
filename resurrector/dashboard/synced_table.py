@@ -74,16 +74,21 @@ class SyncedTable:
         # One row for each run of chunks alike, with the least of every integer:
         # what concat_chunks looks at to choose the columns' types.
         kinds: list[pl.DataFrame] = []
-        for chunk in chunks:
-            least = pl.concat([chunk.clear(), chunk.select(pl.col(pl.Int64).min())], how="diagonal")
-            if kinds and kinds[-1].schema == least.schema:
-                least = pl.concat([kinds.pop(), least]).with_columns(pl.col(pl.Int64).min()).head(1)
-            kinds.append(least)
-            for part in chunk.iter_slices(ROWS_PER_BATCH):
-                first_rows.append(self.total)
-                starts.append(part["timestamp_ns"][0])
-                self._keep(part)
-                self.total += part.height
+        try:
+            for chunk in chunks:
+                least = pl.concat([chunk.clear(), chunk.select(pl.col(pl.Int64).min())], how="diagonal")
+                if kinds and kinds[-1].schema == least.schema:
+                    least = pl.concat([kinds.pop(), least]).with_columns(pl.col(pl.Int64).min()).head(1)
+                kinds.append(least)
+                for part in chunk.iter_slices(ROWS_PER_BATCH):
+                    first_rows.append(self.total)
+                    starts.append(part["timestamp_ns"][0])
+                    self._keep(part)
+                    self.total += part.height
+        except BaseException:  # the page left, or no room: whoever has the error has this object too
+            if self._file is not None:
+                self._file.close()
+            raise
         self._columns = concat_chunks(kinds or [pl.DataFrame(schema={"timestamp_ns": pl.Int64})]).clear()
         # Each batch's first row, and its time, to find the batch with a row or a time in it.
         self._first_rows, self._starts = np.array(first_rows, np.int64), np.array(starts, np.int64)
@@ -93,7 +98,8 @@ class SyncedTable:
             try:
                 return self._write(rows)
             except OSError as e:
-                self.stored, self._why = False, e
+                # Not the error itself: it keeps this object, and so the file, until a garbage collection.
+                self.stored, self._why = False, str(e)
         self._in_memory += rows.estimated_size()
         if self._in_memory > MAX_IN_MEMORY:
             raise HTTPException(507, (
