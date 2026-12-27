@@ -2,7 +2,7 @@
 
 Open [index.html](index.html) locally for the reasons behind the fixes. [comparison.csv](comparison.csv) records each result. The baseline is [PR #55 at e1ac14c](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e1ac14c180b371659f1156597ef1c16a741fc308).
 
-The same 36 purpose-selected cases passed 10 times on the baseline and 36 times on the follow-up. Multiple tests exercise individual findings, including ten passing controls. The optional writer repeats three scenarios on disk. The checks target specific failure modes and cannot estimate a failure rate for real deployments.
+Of 36 targeted checks, 10 passed on the baseline and 36 passed on the follow-up. Several cases cover the same finding. The optional writer repeats three scenarios on disk. The checks target specific failure modes and cannot estimate a failure rate for real deployments.
 
 ## Run on fresh recordings
 
@@ -19,6 +19,10 @@ python "$checks"/stdio.py
 After changing checkouts, export `PYTHONPATH="$PWD"` again. The tests generate temporary ROS 2 MCAPs using the checkout's definitions and writers. They require no prior bag, hardware, credentials or model provider. The camera cases require a filesystem that exposes change time when modification time is restored. The comparison used macOS, Python 3.14 and Polars 1.42.1.
 
 The stdio test starts a real MCP subprocess. The first reading of a four-sample counter exceeds a threshold by one after squaring. Adding a later large reading to the query must leave the event start at zero. The result should cover four readings in the full recording and three with the end set to 2.9 seconds.
+
+## Browser checks
+
+Run `npm run e2e:behavioural` from `resurrector/dashboard/app` after the dashboard build. The classic and notebook dialogs must preserve the operator's edits when a suggested directory arrives late. The wide-topic test selects 45 fields and checks that the first 40 charts occupy separate rows. A fixed gap previously consumed an entire row at 25 or more panels, making several signals appear on top of one another. The overview ribbon has its own chart and is excluded from this count.
 
 ## Additional checks
 

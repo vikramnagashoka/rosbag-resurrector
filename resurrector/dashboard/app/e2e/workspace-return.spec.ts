@@ -162,7 +162,8 @@ test('cells and scenes open on a topic that has messages', async ({ page, reques
     for (let left = 33; left > 0; left--) await off.first().click()
     await expect(page.getByText('Charts for the first 40 of the 45 names picked above.')).toBeVisible()
     // Each chart needs its own row. Invalid axis domains put all 40 on top of one another.
-    await expect.poll(() => page.locator('.js-plotly-plot .nsewdrag').evaluateAll(
+    const chart = page.locator('.js-plotly-plot:has([data-subplot="xy40"])') // exclude the density ribbon
+    await expect.poll(() => chart.locator('.nsewdrag').evaluateAll(
       rows => new Set(rows.map(row => row.getBoundingClientRect().top)).size)).toBe(40)
   })
 })
