@@ -127,7 +127,7 @@ class TestSeveralNodes:
             each = [jitter(every(hz, 60, rng.random() / hz), min(ms, 100 / hz), 10 * seed + i) for i, hz in enumerate(rates)]
             th = one(np.sort(np.concatenate(each)))
             assert Severity.ERROR not in severities(th), (seed, th.issues)
-            assert all("two nodes with different rates can look like that" in i.message
+            assert all("two nodes with different rates, or" in i.message and "can look like that, too" in i.message
                        for i in th.issues if i.severity is Severity.WARNING), (seed, th.issues)
 
     @pytest.mark.parametrize("dead_hz, others_hz", [(30, (30, 30)), (10, (50, 30)), (20, (100, 50))])
@@ -215,23 +215,26 @@ class TestSeveralNodes:
         assert th.results[1].details["drops"] == pytest.approx(135, abs=2)
         assert th.results[1].details["missing"] == pytest.approx(1635, abs=30)
 
-    @pytest.mark.parametrize("change, says", [(0.5, "dropped to 50.0Hz (expected ~100.0Hz)"), (2, "rose to 200.0Hz (usually ~100.0Hz)")])
+    @pytest.mark.parametrize("change, says", [(0.5, "dropped to"), (2, "rose to")])
     def test_a_rate_is_that_of_all_of_them(self, change, says):
         """Would catch: "expected ~50Hz" of two nodes at 50 Hz each, or the messages of one of them only."""
         each = [np.concatenate([every(50, 40, x), every(50 * change, 10, 40 + x), every(50, 40, 50 + x)]) for x in (0, 0.004)]
         (issue,) = [i for i in one(np.sort(np.concatenate(each)), 90).issues if i.severity is Severity.WARNING]
-        assert says in issue.message
+        rate, usual = map(float, re.search(r"to ([\d.]+)Hz \(\w+ ~([\d.]+)Hz\)", issue.message).groups())
+        assert says in issue.message and (rate, usual) == pytest.approx((100 * change, 100), rel=0.02)
 
-    def test_a_long_pattern_that_half_fits_is_one_node(self):
-        """A controller whose rate wanders. Would catch: "30 messages come every 110.2ms, as when several nodes
-        publish on the topic" and no word of its rate, where the pattern's length varies by a quarter."""
-        several = 0
+    def test_a_long_pattern_that_half_fits_is_no_loss(self):
+        """A controller whose rate wanders. Would catch: "30 messages come every 110.2ms", where the pattern's length
+        varies by a quarter, and "About 60 of 1980 messages missing" of one that lost none."""
+        clean = 0
         for seed in range(40):
             rng = np.random.default_rng(seed)
             pattern = rng.uniform(4, 16, 30)
             ms = np.concatenate([pattern * rng.normal(1, 0.25) for _ in range(66)]) + rng.normal(0, 0.5, 1980)
-            several += "several nodes" in str(one(T0 + (np.cumsum(ms.clip(0.1)) * 1e6).astype(np.int64), 20).issues)
-        assert several <= 10
+            th = one(T0 + (np.cumsum(ms.clip(0.1)) * 1e6).astype(np.int64), 20)
+            assert found(th, "time_gaps") == [] and "come every" not in str(th.issues), (seed, th.issues)
+            clean += th.score == 100
+        assert clean >= 36
 
     def test_every_place_that_asks_whether_messages_are_lost_knows_them(self, tmp_path):
         """Their times are multiples of a short interval now and then. Would catch: "sent at ~149Hz and lost 46%" from
@@ -258,28 +261,27 @@ class TestInTurn:
             th = one(t)
             (issue,) = th.issues
             assert (th.score, issue.severity) == (99, Severity.WARNING), seed
-            assert f"as if every {which} message is missing; two nodes with different rates can look like that" in issue.message
+            assert f"as if every {which} message is missing; two nodes with different rates, or a sensor read by a " \
+                   "slightly faster loop, can look like that, too" in issue.message
         assert any("count the nodes that publish on the topic" in a for a in report({"/a": t}).recommendations)
 
     @pytest.mark.parametrize("n, ms", [(5, 0.3), (10, 0.3), (5, 2), (10, 2)])
-    def test_every_nth_is_counted(self, n, ms):
-        """Would catch: every 5th or 10th message of a sender with uneven intervals gone, score 100."""
+    def test_every_nth_is_told(self, n, ms):
+        """Would catch: every 5th or 10th message of a sender with uneven intervals gone, and not a word; or 20 points
+        off a 100 Hz sensor that a 111 Hz loop reads, which leaves the same times."""
         for seed in SEEDS:
             th = one(np.delete(jitter(every(100, 60), ms, seed), slice(n - 1, None, n)))
-            total = found(th, "time_gaps")[-1]
-            assert total.severity is Severity.WARNING and f"every {n}th message is missing" in total.message, seed
-            if ms < 1:
-                assert 100 - th.score == pytest.approx(100 / n, abs=1), (seed, th.issues)
-            else:  # an uneven sender hides some of them, and the report says so
-                assert 20 / n < 100 - th.score <= 100 / n, (seed, th.issues)
-                assert "more may be missing than were counted" in th.issues[0].message, seed
+            (issue,) = th.issues
+            assert (th.score, issue.severity) == (99, Severity.WARNING), (seed, th.issues)
+            assert f"as if every {n}th message is missing; a sensor read by a slightly faster loop can" in issue.message, seed
 
     def test_two_in_step_lose_what_comes_in_a_silence(self):
         """At 30 and 10 Hz. Would catch: "~602 missing messages" for 400, and 1600 of 3599 in all, as if one sender
         at 60 Hz lost the same 2 of every 6."""
         for seed in SEEDS:
             t = np.sort(np.concatenate([jitter(every(30, 60), 0.3, seed), jitter(every(10, 60, 1 / 60), 0.3, seed + 9)]))
-            assert one(t).score == 99 and "two nodes with different rates can look like that" in one(t).issues[0].message
+            assert one(t).score == 99 and "the same 2 of every 6 messages are missing; two nodes with different" in \
+                one(t).issues[0].message
             th = one(silent(t, 20, 30))
             assert th.results[1].details["missing"] == pytest.approx(400, abs=3), (seed, th.issues)
 
@@ -564,8 +566,10 @@ class TestSendsOfAnyNumber:
         """Would catch: "~18.0 a second" of a topic with 19.7, as the rate that fits the most seconds was taken."""
         for seed in range(20):
             t, each = sends(10, "1-3", seed)
-            for i in one(t).issues:
-                assert float(re.search(r"~([\d.]+) a second", i.message)[1]) == pytest.approx(10 * each, rel=0.05), seed
+            note = one(t).issues[0]
+            assert note.severity is Severity.INFO and note.details["hz"] == pytest.approx(10 * each, rel=0.06), seed
+            says = re.search(r"varies, ([\d.]+) on average and up to 3,", note.message)
+            assert float(says[1]) == pytest.approx(each, rel=0.05), (seed, note.message)
 
     def test_a_length_that_hardly_any_interval_has_is_no_rate(self):
         """Nearly all are 0.2 ms or a random time: 0.1 ms fits, and not because messages were lost."""
@@ -594,7 +598,9 @@ class TestSendsOfAnyNumber:
         t = np.sort(np.concatenate([every(1 / 0.17, 60, i * 0.01) for i in range(8)]))
         for seed in SEEDS:
             th = one(jitter(t, 0.3, seed))
-            assert th.score == 100 and "in 353 bursts of about 8" in th.issues[0].message, (seed, th.issues)
+            (note,) = th.issues
+            assert th.score == 100 and note.severity is Severity.INFO, (seed, th.issues)
+            assert "Messages come about 8 at a time, every 170" in note.message and "~47.1 a second" in note.message, note
 
     @pytest.mark.parametrize("hz", [100, 30])
     def test_a_rate_that_rose_after_a_silence_is_no_queue(self, hz):
@@ -806,7 +812,8 @@ class TestCounting:
             th = one(silent(np.sort(np.concatenate([silent(a, 20, 40), b])), 26, 34))
             (drop,) = [i for i in warned(th) if "dropped to" in i.message]
             assert drop.details["actual_hz"] == pytest.approx(20, rel=0.1), (seed, drop)
-            assert " for 12" in drop.message or " for 11.9" in drop.message or " for 119" in drop.message, (seed, drop.message)
+            sec = float(re.search(r"for ([\d.]+)ms", drop.message)[1]) / 1000
+            assert sec == pytest.approx(12, abs=0.3), (seed, drop.message)
             assert th.results[1].details["missing"] == pytest.approx(320 + 240, abs=5), seed
 
     def test_block_after_block_counts_the_same(self):

@@ -589,7 +589,7 @@ def test_a_written_contract_keeps_the_range_of_a_slow_topic(tmp_dir, hz, off, pa
 
     with pytest.MonkeyPatch.context() as m:
         m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz))
-        m.setattr("resurrector.core.contract._lost_shares", lambda p: {})
+        m.setattr("resurrector.core.contract._by_health", lambda p: ({}, {}))
         path = save_contract(infer_contract(["good.mcap"]), tmp_dir / "c.json")
         m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz * off))
         assert check_contract("other.mcap", load_contract(path)).passed == passes

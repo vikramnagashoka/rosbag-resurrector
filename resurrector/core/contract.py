@@ -29,7 +29,6 @@ from resurrector.core.exceptions import ContractError, bag_problem
 from resurrector.core.paths import user_path
 from resurrector.core.scene import TF_TOPICS, frame_names, tf_left_out
 from resurrector.core.small_file import write_whole
-from resurrector.core.streaming import silence_from
 from resurrector.core.units import at_most, number
 from resurrector.ingest.health_check import HealthConfig, _is_latched, sent_every
 from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
@@ -254,27 +253,22 @@ def typical_rate_hz(topic: TopicInfo) -> float | None:
     return topic.frequency_hz or None
 
 
-def _rate_while_sending(parser: MCAPParser, topic: TopicInfo) -> float:
-    """The topic's rate without its silences: what a recording without one has."""
-    d = parser.intervals_ns(topic.name)
-    d = d[d <= silence_from(parser.usual_interval_ns(topic.name) or 0)]
-    return 1e9 / float(d.mean()) if len(d) and d.mean() > 0 else 0.0
-
-
-def _lost_shares(path: Path) -> dict[str, tuple[float, str]]:
-    """What share of its messages each topic that lost some is missing, by the bag's
-    health, and what else that may be. That reads all of the bag, so a damaged one is an error here."""
+def _by_health(path: Path) -> tuple[dict[str, float], dict[str, tuple[float, str]]]:
+    """By the bag's health: each topic's rate without its silences, which a recording without one has;
+    and what share of its messages each that lost some is missing, and what else that may be. That
+    reads all of the bag, so a damaged one is an error here."""
     from resurrector.core.bag_frame import BagFrame
 
-    lost = {}
+    sending, lost = {}, {}
     for t, th in BagFrame(path).health_report().topic_scores.items():
         found = {name: value for r in th.results for name, value in r.details.items()}
-        if found.get("or_nodes"):
-            missing, of = found["or_nodes"]
-            lost[t] = missing / of, ", or several nodes publish on it"
+        sending[t] = found.get("sending_hz", 0.0)
+        if found.get("may_lack"):
+            share, instead = found["may_lack"]
+            lost[t] = share, f", or {instead}"
         elif found.get("missing"):
             lost[t] = found["missing"] / (found["missing"] + found["messages"]), ""
-    return lost
+    return sending, lost
 
 
 def most_have_a_typical_rate(recordings: list[TopicInfo]) -> bool:
@@ -324,10 +318,11 @@ def infer_contract(
     lost: dict[str, tuple[float, str, str]] = {}  # (share, bag, what else it may be)
     for p in paths:
         parser = parse_bag(p)
-        for t, (share, instead) in _lost_shares(p).items():
+        sending_hz, lost_here = _by_health(p)
+        for t, (share, instead) in lost_here.items():
             lost[t] = max(lost.get(t, (0.0, "", "")), (share, p.name, instead))
         per_bag_topics.append({
-            ti.name: (ti.types, hz := typical_rate_hz(ti), _rate_while_sending(parser, ti) if hz else 0.0)
+            ti.name: (ti.types, hz := typical_rate_hz(ti), sending_hz.get(ti.name, 0.0) if hz else 0.0)
             for ti in parser.get_metadata().topics if ti.message_count > 0
         })
         lossy.update({ti.name: p.name for ti in parser.get_metadata().topics

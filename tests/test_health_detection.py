@@ -39,6 +39,13 @@ def silent(times: np.ndarray, start: float, end: float) -> np.ndarray:
     return times[(t < start) | (t >= end)]
 
 
+def holed(sec: int, missing: int, seed: int = 0) -> np.ndarray:
+    """Log times of a topic at 100 Hz that lost ``missing`` messages in a row in every second,
+    each time from somewhere else on: at the same place, that's how a node with pauses sends."""
+    starts = 100 * np.arange(sec) + np.random.default_rng(seed).integers(1, 100 - missing, sec)
+    return np.delete(every(100, sec), (starts[:, None] + np.arange(missing)).ravel())
+
+
 def report(topics: dict, config: HealthConfig | None = None, sizes: dict | None = None, sec: float | None = None):
     """The report of a bag holding these topics, ``sec`` long (else as long as they are)."""
     full = [t for t in topics.values() if len(t)]
@@ -106,26 +113,21 @@ class TestMissingMessages:
     def test_same_damage_same_score_at_any_length(self):
         """Would catch: 60 s with a hole every second scoring 76 and 600 s of the
         same scoring 96, because only the first 100 gaps counted."""
-        def holed(sec):
-            t = every(100, sec)
-            return t[np.arange(len(t)) % 100 < 70]
-
-        short, long = (report({"/a": holed(sec)}).topic_scores["/a"] for sec in (60, 600))
+        short, long = (report({"/a": holed(sec, 30)}).topic_scores["/a"] for sec in (60, 600))
         assert short.score == long.score == 70
-        assert len([i for i in found(short, "time_gaps") if i.message.startswith("Gap of")]) == 59
+        assert len([i for i in found(short, "time_gaps") if i.message.startswith("Gap of")]) == 60
         *listed, summary = found(long, "time_gaps")
         assert len(listed) == MAX_INLINE_ISSUES
-        assert summary.details["gaps"] == 599
-        assert "in 599 gaps, of which the 100 longest are listed" in summary.message
-        assert report({"/a": holed(600)}).recommendations[0].startswith("Topic /a has time gaps.")
+        assert summary.details["gaps"] == 600
+        assert "in 600 gaps, of which the 100 longest are listed" in summary.message
+        assert report({"/a": holed(600, 30)}).recommendations[0].startswith("Topic /a has time gaps.")
 
     def test_the_longest_gaps_are_the_ones_listed(self):
         """Would catch: a 20 s outage left out because 100 small gaps came first."""
-        t = every(100, 600)
-        t = silent(t[np.arange(len(t)) % 100 < 90], 550, 570)
+        t = silent(holed(600, 10), 550, 570)
         worst = max(found(report({"/a": t}).topic_scores["/a"], "time_gaps")[:-1],
                     key=lambda i: i.details["gap_duration_ms"])
-        assert worst.details["gap_duration_ms"] == pytest.approx(20_100, abs=20)
+        assert worst.details["gap_duration_ms"] == pytest.approx(20_050, abs=60)
         assert worst.severity is Severity.ERROR
 
     def test_a_hole_in_a_topic_that_started_late_is_found(self):
@@ -179,9 +181,8 @@ class TestWhatFailsAGate:
 
     def test_losing_a_fifth_in_short_gaps_is_an_error(self):
         """Would catch: a topic gone for half of every second, only warned about."""
-        t = every(100, 60)
-        (message,) = self.errors(t[np.arange(len(t)) % 100 < 50])
-        assert message.startswith("About 2950 of 5950 messages missing (49.6%), in 59 gaps")
+        (message,) = self.errors(holed(60, 50))
+        assert message.startswith("About 3000 of 6000 messages missing (50.0%), in 60 gaps")
 
     def test_a_topic_that_stops_for_good(self):
         """Would catch: a camera that died after 2 of 60 s passing ``qc --fail-on-error`` with a warning."""
@@ -223,7 +224,7 @@ class TestWhatFailsAGate:
         assert len(self.errors(ms, gap_error_min_sec=0)) == 1
         two_sec = silent(every(100, 60), 10, 12)
         assert len(self.errors(two_sec)) == 1 and self.errors(two_sec, gap_error_min_sec=3) == []
-        half = every(100, 60)[np.arange(6000) % 100 < 50]
+        half = holed(60, 50)
         assert len(self.errors(half)) == 1 and self.errors(half, loss_error_threshold=0.6) == []
 
 
@@ -736,9 +737,8 @@ class TestOneLinePerTopicAndCheck:
             ("error", None, "timestamp_ordering"), ("warning", "/small", "time_gaps")]
 
     def test_counts_past_the_100_listed(self):
-        t = every(100, 600)
-        ((*_, message),) = self.lines({"/a": t[np.arange(len(t)) % 100 < 70]})
-        assert message.startswith("599 gaps, the longest 310ms at ") and "about 17970 of 59970" in message
+        ((*_, message),) = self.lines({"/a": holed(600, 30)})
+        assert message.startswith("600 gaps, the longest 310ms at ") and "about 18000 of 60000" in message
 
     def test_messages_that_came_late(self):
         t = every(100, 30)
@@ -767,14 +767,13 @@ class TestOneLinePerTopicAndCheck:
         assert size.endswith("median: 100 bytes), first at 15.00s")
 
     def test_everything_stays_in_issues(self):
-        r = report({"/a": every(100, 600)[np.arange(60_000) % 100 < 70]})
+        r = report({"/a": holed(600, 30)})
         assert len(r.issues) == MAX_INLINE_ISSUES + 1 and len(r.issues_by_check()) == 1
 
     @pytest.fixture(scope="class")
     def bag(self, tmp_path_factory):
-        """Two topics with 80 gaps of 50 ms each, one of them after a [name] Rich would read as markup."""
-        t = every(100, 80)
-        t = t[np.arange(len(t)) % 100 >= 5]
+        """Two topics with 80 gaps of 60 ms each, one of them after a [name] Rich would read as markup."""
+        t = holed(80, 5)
         return write_bag(tmp_path_factory.mktemp("gaps") / "b.mcap",
                          [(topic, x, None) for x in t.tolist() for topic in ("/a", "/b[red]")])
 
@@ -788,8 +787,8 @@ class TestOneLinePerTopicAndCheck:
     @pytest.mark.parametrize("command", ["health", "qc"])
     def test_terminal(self, bag, command):
         out = self.cli(command, bag).output
-        told = [line for line in out.splitlines() if "79 gaps, the longest 60ms at" in line]
-        assert len(told) == 2 and "/b[red]" in told[1] and "about 395 of" in told[1]
+        told = [line for line in out.splitlines() if "80 gaps, the longest 60ms at" in line]
+        assert len(told) == 2 and "/b[red]" in told[1] and "about 400 of" in told[1]
         assert "Gap of" not in out and "--json lists every issue" in out
         assert len(self.cli(command, bag, columns=80).output.splitlines()) < 50
 
@@ -797,9 +796,9 @@ class TestOneLinePerTopicAndCheck:
         import json
 
         (health,) = json.loads(self.cli("health", bag, "--json", "-").output).values()
-        assert sum(i["message"].startswith("Gap of") for i in health["issues"]) == 158
+        assert sum(i["message"].startswith("Gap of") for i in health["issues"]) == 160
         (qc,) = json.loads(self.cli("qc", bag, "--json", "-").output)["bags"]
-        assert len(qc["issues"]) == 158 and "lines" not in qc
+        assert len(qc["issues"]) == 160 and "lines" not in qc
 
     def test_the_gate(self, bag, tmp_path):
         """Would catch: qc --fail-on-error failing a bag for gaps of 60 ms."""
@@ -814,8 +813,7 @@ class TestShowingAReport:
 
     @pytest.fixture(scope="class")
     def big(self):
-        t = every(100, 300)
-        broken = t[np.arange(len(t)) % 100 < 70]
+        t, broken = every(100, 300), holed(300, 30)
         return report({"/ok": t} | {f"/robot/<b>{i:02d}/" + "x" * 3000: broken for i in range(75)})
 
     def test_repr(self, big):

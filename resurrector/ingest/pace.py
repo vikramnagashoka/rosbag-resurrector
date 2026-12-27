@@ -50,6 +50,8 @@ _MOST, _FEW = 0.8, 0.03
 # How uneven the time that many messages take may be, for their count to be judged:
 # 0 for a clock, 0.3 for one that loses 30% at random, 1 for events at random.
 _STEADY = 0.35
+# Lost messages leave the count at least so uneven, as a share of what chance does on average.
+_BY_CHANCE = 0.4
 
 
 @dataclass(frozen=True)
@@ -69,10 +71,14 @@ class Pace:
     vary: float = 0.0
     # Judged by how many messages come, not by the interval between two.
     counted: bool = False
-    # The same messages of every so many are missing: (missing, of how many). ``counted``: or two nodes look like that.
+    # It looks as if the same messages of every so many are missing: (missing, of how many).
     in_turn: tuple[int, int] | None = None
+    # The number that come at a time varies as if so many were sent and each was lost by chance: (sent, share lost).
+    lost_of: tuple[int, float] | None = None
     # How much the intervals of one sender vary: their spread as a share of the usual one.
     uneven: float = 0.0
+    # Neither the intervals of this sample are steady nor the count: that of the whole recording may be.
+    unsure: bool = False
     # What sent_every() found: most messages are missing, or the topic publishes now and then.
     steps_ns: float | None = None
 
@@ -149,11 +155,7 @@ def pace_of(intervals: np.ndarray | Sequence[np.ndarray], nodes: int = 0) -> Pac
     runs = as_runs(intervals)
     if not runs:
         return Pace()
-    pace = _sent_together(runs)
-    if pace is not None and (pace.whole or _spread_of_counts(runs) > _STEADY):
-        return pace
-    one = _one_by_one(runs, nodes)
-    return one if pace is None or one.counted else pace
+    return _sent_together(runs) or _one_by_one(runs, nodes)
 
 
 def _one_by_one(runs: list[np.ndarray], nodes: int = 0) -> Pace:
@@ -166,27 +168,68 @@ def _one_by_one(runs: list[np.ndarray], nodes: int = 0) -> Pace:
     own = np.concatenate([p / (m or np.inf) for p, m in zip(pieces, middles)])  # 1: like those around it
     near = (np.abs(own - 1) <= 0.25).mean()
     # How many messages came for each that such intervals leave room for.
-    room = float(np.median([len(p) * m / max(p.sum(), 1.0) for p, m in zip(pieces, middles)]))
+    rooms = [len(p) * m / max(p.sum(), 1.0) for p, m in zip(pieces, middles)]
+    room = float(np.median(rooms))
     repeats = 0 if few or near >= 0.9 else _repeats_after(runs)
-    in_turn = _in_turn_of(runs, repeats, typical) if repeats else None
+    in_turn = _in_turn_of(runs, repeats, typical) if repeats else None if few else _empty_places(runs, typical)
     steps = None if repeats and not in_turn else _steps(d, typical)
+    mean = float(np.median([r.mean() for r in runs if len(r) >= 16] or [d.mean()]))
+    if steps and (steps > 1.1 * mean or not _lost_by_chance(runs, steps)):
+        steps = None  # more came than were sent, or as evenly as those of several nodes
     if steps and steps >= 0.75 * typical:
         typical = steps  # with half of the messages lost, the usual interval lies a bit above the shortest
     uneven = min(_unevenness(d / typical), _unevenness(own)) if typical > 0 else 0.0
     one = Pace(typical, uneven=uneven, steps_ns=steps)
     if few or (steps and not in_turn):
         return one
-    mean = float(np.median([r.mean() for r in runs if len(r) >= 16] or [d.mean()]))
-    if in_turn and in_turn[0] == 1 and repeats >= 4:
-        return replace(one, in_turn=in_turn)  # that many of several nodes don't fall into step
-    if not in_turn and near >= _MOST and room < 1 + _FEW:
-        return one  # now and then a message is late
-    if not repeats and ((d < 0.5 * typical).mean() < _FEW or _whole_lengths(d, typical)):
-        return one
+    joined = _joined_by_another(runs, typical, uneven)
+    if not in_turn and not joined:
+        if near >= (0.9 if nodes > 1 or repeats else _MOST) and room < 1 + _FEW:
+            return one  # now and then a message is late
+        if not repeats and (_whole_lengths(d, typical) or (d < 0.5 * typical).mean() < _FEW
+                            and _lost_by_chance(runs, typical)):
+            return one
     if _spread_of_counts(runs) > _STEADY:
-        return one
+        return replace(one, unsure=True)
     longest = float(np.quantile(d, 0.995))
     return Pace(longest, each=longest / mean, counted=True, in_turn=None if nodes > 1 else in_turn)
+
+
+def _joined_by_another(runs: list[np.ndarray], typical: float, uneven: float) -> bool:
+    """Whether another node was there for a part of the recording: more messages come in some of the runs
+    than intervals of the usual length leave room for, and more than their own do: it isn't a faster rate."""
+    of_usual, of_own = [], []
+    for d in runs:
+        if len(d) >= 64:
+            # In every part of the run. Those of a queue come in one.
+            room = float(np.median([len(q) / max(q.sum(), 1.0) for q in np.array_split(d, 4)]))
+            of_usual.append(room * typical)
+            of_own.append(room * float(np.median(d)))
+    more = [own for usual, own in zip(of_usual, of_own) if usual > 1.05 + 0.2 * uneven]
+    return len(more) >= max(2, 0.05 * len(of_own)) and np.mean(more) > 1.03 + 0.3 * uneven / len(more) ** 0.5
+
+
+def _empty_places(runs: list[np.ndarray], typical: float) -> tuple[int, int] | None:
+    """``(1, 4)`` when of every four places for a message the same one is always empty, whatever
+    others are missing: two nodes at 10 and 5 Hz that lose some."""
+    if not typical or not _whole_lengths(np.concatenate(runs), typical):
+        return None
+    found = []
+    for d in runs:
+        at = np.cumsum(np.maximum(1, np.round(d / typical))).astype(np.int64)
+        if len(d) < 32 or d.max() > 12 * typical:
+            continue  # after a silence, nobody knows which place is next
+        for of in range(3, 13):
+            taken = np.bincount(at % of, minlength=of) * of / (at[-1] + 1)
+            empty = taken < 0.1
+            if empty.any():
+                if empty.mean() <= 0.5 and taken[~empty].min() >= 0.4 and at[-1] >= 8 * of:
+                    found.append((int(empty.sum()), of))
+                    break
+        else:
+            found.append(None)
+    most = max(set(found), key=found.count, default=None)
+    return most if found.count(most) >= 0.6 * len(found) else None
 
 
 def _pieces(runs: list[np.ndarray]) -> list[np.ndarray]:
@@ -226,6 +269,23 @@ def _spread_of_counts(runs: list[np.ndarray]) -> float:
             spreads = np.sort(spreads)[:max(1, (3 * len(spreads) + 3) // 4)]
             found.append(float(np.mean(spreads)) * room / max(room - 1, 0.5))
     return min(found, default=0.0)
+
+
+def _lost_by_chance(runs: list[np.ndarray], sent_ns: float) -> bool:
+    """Whether the number of messages is as uneven as chance leaves it when it takes some of those sent
+    every ``sent_ns``: the time of 16 then varies by 16 times the share it takes. That of several nodes is even."""
+    found = []
+    for d in runs:
+        m = len(d) // 16
+        share = 1 - sent_ns / max(d.mean(), sent_ns)
+        if m >= 3 and share >= 0.1:  # one that lost next to nothing says nothing
+            spread = d[:16 * m].reshape(m, 16).sum(axis=1).var(ddof=1) / (16 * d.mean() ** 2)
+            found.append((spread / share, spread * (m - 1), share * (m - 1), m - 1))
+    if sum(f[3] for f in found) < 16:
+        return True  # too few to tell
+    # The most uneven quarter has the silences.
+    kept = sorted(found)[:(3 * len(found) + 3) // 4]
+    return sum(f[1] for f in kept) >= _BY_CHANCE * sum(f[2] for f in kept)
 
 
 def _repeats_after(runs: list[np.ndarray]) -> int:
@@ -333,32 +393,73 @@ def _sent_together(runs: list[np.ndarray]) -> Pace | None:
         return None  # another pace, not messages of one send
     if _take_turns(sizes):
         return None  # of two nodes at 10 and 5 Hz that are in step: two messages, one, two, one
-    between, sizes = [b for b in between if len(b)], np.concatenate(sizes)
+    between, in_runs, sizes = [b for b in between if len(b)], sizes, np.concatenate(sizes)
     if len(sizes) < 10:
         return None
     pace = _one_by_one(between)
     if pace.counted or not _whole_lengths(np.concatenate(between), pace.interval_ns):
         return None
     usual = int(np.bincount(sizes).argmax())
-    whole = usual > 1 and (sizes == usual).mean() >= 0.5 and (sizes > usual).mean() <= 0.02
+    # One message for each object that is tracked: their number changes every now and then.
+    alike = [int(n[0]) for n in in_runs if len(n) >= 8 and (n == n[0]).all()]
+    changes = np.count_nonzero(np.diff(alike))
+    whole = usual > 1 and (sizes == usual).mean() >= 0.5 and (sizes > usual).mean() <= 0.02 and changes < 3
     each = float(usual) if whole else float(sizes.mean())
     most = usual if whole else math.ceil(np.quantile(sizes, 0.99))
     return replace(pace, each=each, together_ns=0.4 * apart, whole=whole, most=most,
-                   vary=0.0 if whole else float(sizes.std()) / each)
+                   vary=0.0 if whole else float(sizes.std()) / each, lost_of=None if whole else _lost_of(in_runs))
+
+
+def _lost_of(sizes: list[np.ndarray]) -> tuple[int, float] | None:
+    """How many messages were sent at a time, and which share of them was lost, if each was by chance:
+    then their number varies by as much as that leaves, and says nothing about the next one."""
+    n = np.concatenate(sizes)
+    if len(n) < 50 or n.var() == 0 or n.max() > 1000:
+        return None
+    most = int(np.quantile(n, 0.995))
+    misfit, of, share = min(_misfit(n, of) for of in range(most, most + 4))
+    if misfit > 1.6 or not 0.02 <= share <= 0.7:
+        return None
+    off = [s - n.mean() for s in sizes if len(s) >= 2]
+    alike = sum(float((o[1:] * o[:-1]).sum()) for o in off) / (len(n) * n.var())
+    return (of, share) if abs(alike) <= 0.05 + 3 * len(n) ** -0.5 else None
+
+
+def _misfit(n: np.ndarray, of: int) -> tuple[float, int, float]:
+    """How badly these numbers of messages fit ``of`` that were sent, of which chance took a share: up to 1
+    in 99 of 100 such samples, and over 1.6 in one of some thousands. And ``of``, and the share."""
+    share = 0.0
+    for _ in range(50):  # sends that lost all of theirs aren't there to be counted
+        share = min(0.99, max(0.0, 1 - float(n.mean()) * (1 - share ** of) / of))
+    if not share or of < 2:
+        return math.inf, of, share
+    k = np.arange(1, of + 1)
+    chance = np.exp([math.lgamma(of + 1) - math.lgamma(i + 1) - math.lgamma(of - i + 1) for i in k])
+    due = chance * (1 - share) ** k * share ** (of - k) / (1 - share ** of) * len(n)
+    came = np.bincount(np.minimum(n, of), minlength=of + 1)[1:]
+    # Numbers that hardly any send has are judged together.
+    rare = due < 5
+    due, came = (np.append(x[~rare], x[rare].sum()) for x in (due, came))
+    off, free = float(((came - due) ** 2 / np.maximum(due, 1)).sum()), max(1, len(due) - 2)
+    return off / (2 + free + 3.3 * free ** 0.5), of, share
 
 
 def _take_turns(sizes: list[np.ndarray]) -> bool:
     """Whether sends with fewer messages come after every so many, not by chance."""
     usual = int(np.bincount(np.concatenate(sizes)).argmax()) if any(map(len, sizes)) else 0
     for k in range(2, _LONGEST_PATTERN + 1):
-        same = n = 0
+        same = n = others = 0
         for s in sizes:
             if len(s) < 2 * k:
                 continue
-            at = np.flatnonzero(s[:-k] != usual)
+            other = s[:-k] != usual
+            # One that stopped leaves the same number short every time, and that's no turn.
+            between = np.convolve(s == usual, np.ones(k), "valid")[:len(other)] > 0.5
+            at = np.flatnonzero(other & between)
             same += int((s[at + k] == s[at]).sum())
             n += len(at)
-        if n >= 10 and same >= 0.9 * n:
+            others += int(other.sum())
+        if n >= max(10, 0.9 * others) and same >= 0.9 * n:
             return True
     return False
 
@@ -463,39 +564,36 @@ def typical_interval(intervals: np.ndarray) -> float:
 
 
 class Counts:
-    """How many messages came, in pieces of time as long as eight of them take or,
-    in a long recording, so long that there are at most MOST: and how much of each
-    piece was a silence, which is told by itself."""
+    """How many messages came, in up to MOST pieces of time of one width."""
 
     MOST = 4096
 
-    def __init__(self, first: int, mean_interval_ns: float) -> None:
-        self.first, self.width = first, max(1, int(8 * mean_interval_ns))
-        self.n = np.zeros(self.MOST, dtype=np.int64)
-        self.silent = np.zeros(self.MOST, dtype=np.float64)
-        self.noise = _noise_by_length(self.n[:0])  # judge() finds it
-
-    def _place(self, times: np.ndarray) -> np.ndarray:
-        at = (times - self.first) // self.width
-        while at[-1] >= self.MOST:
-            for name in ("n", "silent"):
-                have = getattr(self, name)
-                setattr(self, name, np.concatenate([have.reshape(-1, 2).sum(axis=1), np.zeros_like(have[::2])]))
-            self.width *= 2
-            at = (times - self.first) // self.width
-        return at
+    def __init__(self, first: int) -> None:
+        self.first, self.last, self.width = first, first, 1 << 20
+        self.n = np.zeros(self.MOST, dtype=np.int32)
+        self.silent = np.zeros(0)  # how much of each piece was a silence, which is told by itself
+        self.batch = 0.0  # how many messages come between two pauses
+        self._noise = _noise_by_length(np.zeros(0)), self.width  # judge() finds it, for pieces so long
 
     def add(self, times: np.ndarray) -> None:
         """Count messages with these sorted times."""
-        at = self._place(times)
+        self.last = max(self.last, int(times[-1]))
+        while (self.last - self.first) // self.width >= self.MOST:
+            self._widen(2)
+        at = (times - self.first) // self.width
         at = at[at >= 0]
         if len(at):
-            self.n[at[0]:at[-1] + 1] += np.bincount(at - at[0])
+            self.n[at[0]:at[-1] + 1] += np.bincount(at - at[0]).astype(np.int32)
 
-    def leave_out(self, start: int, end: int) -> None:
-        """No message came from ``start`` to ``end``."""
-        a, b = self._place(np.array([start, end], dtype=np.int64)).tolist()
-        a = max(a, 0)
+    def _widen(self, by: int) -> None:
+        """Make one piece of every ``by``."""
+        used = -(-len(self.n) // by)
+        n = np.zeros(max(used, self.MOST), dtype=np.int32)
+        n[:used] = np.add.reduceat(self.n, np.arange(0, len(self.n), by))
+        self.n, self.width = n, self.width * by
+
+    def _leave_out(self, start: int, end: int) -> None:
+        a, b = ((at - self.first) // self.width for at in (start, end))
         if a == b:
             self.silent[a] += end - start
             return
@@ -503,63 +601,142 @@ class Counts:
         self.silent[a + 1:b] += self.width
         self.silent[b] += end - (self.first + b * self.width)
 
-    def late(self, since: int, rate: float, at_most: int) -> int:
-        """How many of the ``at_most`` messages that seem to be missing from a silence
-        that began at ``since`` came right after it: so many more than usual did."""
-        at = max(0, (since - self.first) // self.width)
-        until = at + 2 + int((3 * at_most + 8) / rate / self.width)
+    def noise(self, ns: float) -> float:
+        """How many messages more or fewer than usual come in so much time by chance."""
+        by_length, width = self._noise
+        return by_length(math.ceil(ns / width))
+
+    def late(self, since: int, rate: float, at_most: int, later: Sequence["Silence"] = ()) -> int:
+        """How many of the ``at_most`` messages that seem to be missing from a silence that began
+        at ``since`` came right after it: so many more than usual did, without those that came late
+        from the ``later`` silences."""
+        end = since + (6 * at_most + 8) / rate
+        for s in reversed(later):  # one that began before the queue of this one was empty holds up both
+            if s.start <= end:
+                end += (6 * s.due + 8) / rate
+        at, until = max(0, (since - self.first) // self.width), int((end - self.first) // self.width) + 2
         n, silent = self.n[at:until], self.silent[at:until]
-        more = float(np.cumsum(n - rate * (self.width - silent)).max(initial=0.0))
-        noise = self.noise(len(n))
+        more = np.cumsum(n[:len(silent)] - rate * (self.width - silent))
+        for s in later:
+            if (after := (s.start - self.first) // self.width - at) < len(more):
+                more[after:] -= s.late
+        more = float(more.max(initial=0.0)) - self.batch
+        noise = self.noise(len(silent) * self.width)
         if more < max(3.0, 0.1 * at_most, 3 * noise):
             return 0  # no more than chance adds
         # The count of so many is a guess, too.
         return at_most if at_most - more <= max(0.02 * at_most, min(0.1 * at_most, 2 * noise)) else round(more)
 
-    def judge(self, last: int, least_change: float) -> "Judged":
-        """The usual rate, and the stretches with fewer or more messages than that
-        by ``least_change`` (a share) or more, or as much as this topic's rate always varies."""
-        used = int((last - self.first) // self.width) + 1
-        n = self.n[:used].astype(np.float64)
+    def judge(self, silences: Sequence[tuple[int, int]], least_change: float,
+              pauses: "Pauses | None" = None, usual_ns: float = 0.0) -> "Judged":
+        """The usual rate without these silences, and the stretches with fewer or more messages than
+        that by ``least_change`` (a share) or more, or as much as this topic's rate always varies.
+        ``usual_ns``: the longest silence that is usual."""
+        if pauses:
+            return self._judge_cycles(silences, least_change, pauses)
+        sent = max(1, self.last - self.first - sum(b - a for a, b in silences))
+        # Eight messages in a piece, so that where it begins and ends matters little, and one or more of
+        # any that come many at a time.
+        at_a_time = min(usual_ns, (self.last - self.first) / 64)
+        if (by := math.ceil(max(8 * sent / max(1, int(self.n.sum())), at_a_time) / self.width)) > 1:
+            self._widen(min(by, self.MOST))
+        used = int((self.last - self.first) // self.width) + 1
+        self.silent = np.zeros(used)
+        for a, b in silences:
+            self._leave_out(a, b)
         time = np.full(used, float(self.width))
-        time[-1] = max(1.0, last - self.first - (used - 1) * self.width)
-        time -= self.silent[:used]
+        time[-1] = max(1.0, self.last - self.first - (used - 1) * self.width)
+        return self._judge(self.n[:used].astype(np.float64), time - self.silent, least_change)
+
+    def _judge_cycles(self, silences: Sequence[tuple[int, int]], least_change: float, pauses: "Pauses") -> "Judged":
+        """The same for a topic that pauses: in pieces that begin and end in the middle of a pause."""
+        self.batch = pauses.messages
+        used = int((self.last - self.first) // self.width) + 1
+        self.silent = np.zeros(used)
+        for a, b in silences:
+            self._leave_out(a, b)
+        if pauses.length >= 4 * self.width:
+            empty = np.flatnonzero(np.diff(np.concatenate([[1], self.n[:used] > 0, [1]]).astype(np.int8)))
+            begins, ends = empty[::2], empty[1::2]
+            middles = ((begins + ends) // 2)[ends - begins >= 0.5 * pauses.length / self.width]
+        else:  # so many cycles that one more or less in a piece matters little
+            middles = np.arange(0, used, math.ceil(16 * pauses.every / self.width))[1:]
+        edges = np.unique(np.concatenate([[0], middles, [used]]))
+        time = np.diff(edges) * float(self.width) - np.add.reduceat(self.silent, edges[:-1])
+        # Half a pause before the first message, and one after the last, belong to their cycles.
+        time[-1] += self.last - self.first - used * self.width
+        time[0], time[-1] = time[0] + pauses.length / 2, time[-1] + pauses.length / 2
+        n = np.add.reduceat(self.n[:used].astype(np.float64), edges[:-1])
+        return self._judge(n, np.maximum(time, 1.0), least_change, edges * self.width)
+
+    def judge_sends(self, sends: "Counts", least_change: float) -> "Judged":
+        """The same for how many messages came at a time, which is the rate, then: ``sends`` counted when each began."""
+        while sends.width < self.width:
+            sends._widen(2)
+        while self.width < sends.width:
+            self._widen(2)
+        if (by := math.ceil(8 * (self.last - self.first) / max(1, int(sends.n.sum())) / self.width)) > 1:
+            self._widen(min(by, self.MOST))
+            sends._widen(min(by, self.MOST))
+        used = int((self.last - self.first) // self.width) + 1
+        self.silent = np.zeros(used)
+        # In a time in which each send lasted as long as a piece does on average.
+        each = self.width / max(1.0, float(np.median(sends.n[:used])))
+        judged = self._judge(self.n[:used].astype(np.float64), sends.n[:used] * each, least_change)
+        return replace(judged, rate=judged.rate * each)
+
+    def _judge(self, n: np.ndarray, time: np.ndarray, least_change: float, edges: np.ndarray | None = None) -> "Judged":
+        """``n`` messages came in each piece of time, which is ``time`` long without its silences, and
+        begins and ends at ``edges``, from the first message on."""
+        used = len(n)
+        if edges is None:
+            edges = np.arange(used + 1) * self.width
+        width = np.diff(edges)
         # Of a piece that was mostly silent, the rest says little.
-        n, time = np.where(time >= 0.3 * self.width, n, 0), np.where(time >= 0.3 * self.width, time, 0)
+        n, time = np.where(time >= 0.3 * width, n, 0), np.where(time >= 0.3 * width, time, 0)
         total, all_time = n.sum(), time.sum()
         if not total or not all_time:
             return Judged(0.0, [], [])
-        # The rate of up to 64 groups of pieces, with 32 messages or more in each.
-        by = max(1, used // 64, int(np.ceil(32 * all_time / total / self.width)))
+        # The rate of up to 64 groups of pieces, with 32 messages or more in each, or 8 of few.
+        by = max(1, used // 64, int(np.ceil(min(32.0, max(8.0, total / 20)) * all_time / total / width.mean())))
         whole = used // by * by
         if whole < 4 * by:
             return Judged(total / all_time, [], [])
         in_group, long = n[:whole].reshape(-1, by).sum(axis=1), time[:whole].reshape(-1, by).sum(axis=1)
-        full = long > 0.3 * by * self.width
+        full = long > 0.3 * width[:whole].reshape(-1, by).sum(axis=1)
+        if not in_group[full].any():
+            return Judged(total / all_time, [], [])
         rates = in_group[full] / long[full]
         varies = _varies(rates)
         rate = _most_have(rates, min(0.1, max(0.04, 4 * varies)))
-        rate = float(np.median(rates[np.abs(rates - rate) <= max(0.05, 2.5 * varies) * rate]))  # all that have it
+        have_it = np.abs(rates - rate) <= max(0.05, 2.5 * varies) * rate
+        rate = float(in_group[full][have_it].sum() / long[full][have_it].sum())
         usual = rate * time
-        self.noise = noise = _noise_by_length(n - usual)
+        noise = _noise_by_length((n - usual)[time > 0])
+        self._noise = noise, float(width.mean())
         change = max(least_change, 4 * varies)
-        fewer, more = (self._stretches(sign * (n - usual), usual, change, noise, n, time) for sign in (-1, 1))
-        return Judged(rate, fewer, more)
+        fewer, more = (self._stretches(sign * (n - usual), usual, change, noise, n, time, edges) for sign in (-1, 1))
+        return Judged(rate, fewer, more, varies if len(rates) >= 16 else None,
+                      have_it.mean() < 0.6 and np.count_nonzero(np.diff(have_it)) >= 4)
 
-    def _stretches(self, off, usual, change, noise, n, time) -> list["Stretch"]:
+    def _stretches(self, off, usual, change, noise, n, time, edges) -> list["Stretch"]:
         """Where ``off`` adds up."""
         found = []
         run = None  # [first piece, sum, best sum, last piece of the best]
         gain = off - change / 2 * usual
 
         def end(first: int, last: int) -> None:
+            # A piece in which it began or ended is one of the others, if it is more like them.
+            half = 0.5 * off[first:last + 1].sum() / max(1.0, usual[first:last + 1].sum())
+            while last > first and off[first] < half * usual[first]:
+                first += 1
+            while last > first and off[last] < half * usual[last]:
+                last -= 1
             total = off[first:last + 1].sum()
             least = max(4.0, change * usual[first:last + 1].sum(), 6 * noise(last + 1 - first))
             if total >= least:
-                a = self.first + first * self.width
                 found.append(Stretch(
-                    a, int(min(a + (last + 1 - first) * self.width, self.first + len(n) * self.width
-                               - self.width + time[-1] + self.silent[len(n) - 1])),
+                    self.first + int(edges[first]), min(self.first + int(edges[last + 1]), self.last),
                     int(n[first:last + 1].sum()), float(total), float(least), int(time[first:last + 1].sum())))
 
         for i, g in enumerate(gain.tolist()):
@@ -594,6 +771,8 @@ class Judged:
     rate: float  # messages per ns
     fewer: list[Stretch]
     more: list[Stretch]
+    varies: float | None = None  # how much the rate always does, as a share of it; None with too few messages to tell
+    changes: bool = False  # it keeps changing, and none is the usual one
 
 
 def _varies(rates: np.ndarray) -> float:
@@ -628,9 +807,262 @@ def _noise_by_length(off: np.ndarray):
         sums = off[:len(off) // by * by].reshape(-1, by).sum(axis=1)
         scales[by] = 1.48 * float(np.median(np.abs(np.diff(sums)))) / 2 ** 0.5
         by *= 2
+    # Of chance, the square grows with the length. Few sums give a poor guess of it, so all lengths do together.
+    lengths, squares = np.array(list(scales), dtype=float), np.array(list(scales.values())) ** 2 + 0.05
+    sure = (1 / lengths) ** 0.5 / squares if scales else lengths
+    grows, fixed = np.linalg.lstsq(np.stack([lengths, lengths ** 0], axis=1) * sure[:, None], squares * sure,
+                                   rcond=None)[0] if len(scales) > 2 else (0.0, 0.0)
 
     def noise(length: int) -> float:
         by = max((b for b in scales if b <= length), default=None)
-        return max(0.5, scales[by] * (length / by) ** 0.5) if by else 1.0
+        if not by:
+            return 1.0
+        return max(0.5, scales[by] * (length / by) ** 0.5, max(0.0, grows * length + min(0.0, fixed)) ** 0.5)
 
     return noise
+
+
+# Silences are counted by length, in eighths of an octave.
+_PER_OCTAVE = 8
+_LENGTHS = _PER_OCTAVE * (FAR_NS.bit_length() + 1)
+# A rate that varies by no more than this over the recording is one to judge a topic by. Events have none.
+_STEADY_RATE = 0.1
+# With fewer messages between two pauses, it is several nodes, or a pattern that _in_turn finds.
+_BATCH = 8
+
+
+class Pauses(NamedTuple):
+    """A silence of one length that comes again and again, like a clock."""
+    length: float
+    every: float  # from one to the next
+    messages: float  # in between
+    even: bool  # and those come at one rate, as if the others were missing
+
+
+def at_the_same_time(xs: np.ndarray, ys: np.ndarray, every: float) -> bool:
+    """Whether the silences ``xs``, which come ``every`` so many ns, are times in which there are silences
+    ``ys``, too. Of many, only some are listed, and not the same: those half a cycle away say nothing."""
+    if not len(xs) or not len(ys):
+        return False
+    of_x, of_y = xs.mean(axis=1), ys.mean(axis=1)
+    after = np.searchsorted(of_y, of_x).clip(1, max(1, len(ys) - 1))
+    near = np.where(np.abs(of_y[after - 1] - of_x) <= np.abs(of_y[after % len(ys)] - of_x), after - 1, after % len(ys))
+    same = np.abs(of_y[near] - of_x) < 0.5 * every
+    x, y = xs[same], ys[near[same]]
+    covered = np.minimum(x[:, 1], y[:, 1]) - np.maximum(x[:, 0], y[:, 0]) >= 0.8 * (x[:, 1] - x[:, 0])
+    return len(x) >= max(5, 0.2 * len(xs)) and covered.mean() >= 0.85
+
+
+class Silence(NamedTuple):
+    """A time without a message, longer than this topic usually is silent."""
+    start: int
+    end: int
+    due: float  # how many messages come in as much time
+    late: int  # how many of them came right after it
+
+
+@dataclass(frozen=True)
+class WholeCount:
+    """What :meth:`Tally.judge` found."""
+    usual_ns: float  # the longest silence that is usual
+    rate: float  # messages per ns
+    steady: bool
+    silences: list[Silence]
+    more_silences: tuple[int, int]  # those not listed: how many, and how many messages are missing in them
+    fewer: list[Stretch]
+    more: list[Stretch]
+
+
+class Tally:
+    """What a topic sent in all, whatever a sample of it says: how many messages when
+    (:class:`Counts`), how often a silence had which length, and the longest of them."""
+
+    KEPT = 512  # of the longest silences
+    _AT_ONCE = 1024  # messages wait until there are so many: NumPy is no faster with fewer
+    _ERAS = 4
+
+    def __init__(self) -> None:
+        self.eras: list[Counts] = []  # one for each time that the clock was set to, the last one still counting
+        self.lengths = np.zeros(_LENGTHS, dtype=np.int64)
+        self.time = np.zeros(_LENGTHS)
+        self.after_short = np.zeros(_LENGTHS, dtype=np.int64)  # those that came after a much shorter one
+        self.longest = np.zeros((0, 2), dtype=np.int64)  # [last message before, first after]
+        self._longer_than = 0
+        self._waiting: list[np.ndarray] = []
+        self._last: int | None = None
+
+    def add(self, times: np.ndarray, final: bool = False) -> None:
+        """Count messages with these times, sorted. The newest wait for older ones that come late."""
+        if len(times):
+            self._waiting.append(times)
+        if not self._waiting or not final and sum(map(len, self._waiting)) < self._AT_ONCE:
+            return
+        t = np.sort(np.concatenate(self._waiting))
+        ready = len(t) if final else len(t) - 16
+        t, self._waiting = t[:ready], [t[ready:]] if ready < len(t) else []
+        for part in np.split(t, np.flatnonzero(np.diff(t) > FAR_NS) + 1) if t[-1] - t[0] > FAR_NS else [t]:
+            if self._last is None or part[0] - self._last > FAR_NS:
+                if len(self.eras) >= self._ERAS:
+                    self.eras.remove(min(self.eras, key=lambda c: int(c.n.sum())))
+                self.eras.append(Counts(int(part[0])))
+                self._last = int(part[0])
+                part = part[1:]
+                self.eras[-1].n[0] += 1
+            if len(part):
+                self.eras[-1].add(part)
+                self._measure(np.concatenate([[self._last], part[part >= self._last]]))
+                self._last = max(self._last, int(part[-1]))
+
+    def _measure(self, t: np.ndarray) -> None:
+        d = np.diff(t)
+        if not len(d):
+            return
+        which = (np.log2(np.maximum(d, 1)) * _PER_OCTAVE).astype(np.int64)
+        self.lengths += np.bincount(which, minlength=_LENGTHS)
+        self.time += np.bincount(which, weights=d, minlength=_LENGTHS)
+        self.after_short += np.bincount(which[1:][1.5 * d[:-1] < d[1:]], minlength=_LENGTHS)
+        long = np.flatnonzero(d > self._longer_than)
+        if not len(long):
+            return
+        self.longest = np.concatenate([self.longest, np.stack([t[long], t[long + 1]], axis=1)])
+        if len(self.longest) > 2 * self.KEPT:
+            self._keep_longest()
+
+    def _keep_longest(self) -> None:
+        length = self.longest[:, 1] - self.longest[:, 0]
+        kept = np.argsort(-length, kind="stable")[:self.KEPT]
+        if len(length) > self.KEPT:
+            self._longer_than = int(length[kept[-1]])
+        self.longest = self.longest[np.sort(kept)]
+
+    def _length_at(self, share: float, below: float = np.inf) -> float:
+        """The length that this share of the silences between messages, of those under ``below``, has at most."""
+        n = np.cumsum(np.where(self.time / np.maximum(1, self.lengths) < below, self.lengths, 0))
+        at = int(np.searchsorted(n, share * n[-1]))
+        return float(self.time[at] / max(1, self.lengths[at]))
+
+    def usual_interval(self) -> float:
+        return self._length_at(0.5)
+
+    def rate_while_sending(self) -> float:
+        """Messages per second outside its silences: what a recording without one has, 0 for none. What a
+        silence is, lines on a plot go by, too (:func:`~resurrector.core.streaming.silence_from`)."""
+        from resurrector.core.streaming import silence_from
+        from resurrector.ingest.parser import usual_interval
+
+        n, time = self.lengths, self.time
+        middle = np.divide(time, n, out=np.zeros(_LENGTHS), where=n > 0)
+        sent = n * (middle <= silence_from(usual_interval(middle, n)))
+        return float(1e9 * sent.sum() / (middle * sent).sum()) if sent.any() else 0.0
+
+    def many_at_a_time(self, apart_ns: float) -> bool:
+        """Whether messages come ``apart_ns`` apart and then none for five times as long or more, again and
+        again. Those of one sender that are lost leave gaps of two, three and four intervals, too. And
+        where one long time follows the other, it's a slower rate."""
+        length = self.time / np.maximum(1, self.lengths)
+        is_long = length >= 5 * apart_ns
+        long = int(self.lengths[is_long].sum())
+        between = int(self.lengths[(length > 1.5 * apart_ns) & ~is_long].sum())
+        return (long >= 10 and between < 0.2 * long and self.after_short[is_long].sum() > 0.2 * long
+                and self.time[is_long].sum() > 0.55 * self.time.sum())
+
+    def silences(self, at_least: float, at_most: float = np.inf) -> np.ndarray:
+        """Those of the longest silences that have such a length, in order."""
+        length = self.longest[:, 1] - self.longest[:, 0]
+        found = self.longest[(length >= at_least) & (length <= at_most)]
+        return found[np.argsort(found[:, 0], kind="stable")]
+
+    def usual_silence(self, below: float = np.inf) -> float:
+        """The longest silence that is usual. One in 200 is longer: but where outages (``below`` which
+        nothing is one) are as many, it isn't one of those. For events at random, it is as long as five
+        of them take. And of messages that come many at a time, as long as the time in between."""
+        mean = float(self.time.sum() / max(1, self.lengths.sum()))
+        usual = min(self._length_at(0.995, below), 2 * max(self._length_at(0.95, below), 3 * mean))
+        time = np.where(self.time / np.maximum(1, self.lengths) < below, self.time, 0)
+        longer = np.cumsum(time[::-1])[::-1]  # the time in silences of this length or more
+        half = np.flatnonzero(longer > 0.5 * longer[0])
+        if not len(half) or self.time[half[-1]] <= usual * self.lengths[half[-1]]:
+            return usual
+        most = np.flatnonzero(longer > 0.02 * longer[0])[-1]
+        return float(self.time[most] / self.lengths[most])
+
+    def pauses(self, outage_ns: float) -> Pauses | None:
+        """The pause after each batch of messages, or in each cycle, of a topic that has them. One of
+        ``outage_ns`` or more is a silence like any other, unless the topic is silent nearly all the time."""
+        n = self.lengths
+        total = float(self.time.sum())
+        if not total:
+            return None
+        middle = np.divide(self.time, n, out=np.zeros(_LENGTHS), where=n > 0)
+        long = middle > 1.6 * self._length_at(0.5)
+        near = np.convolve(np.where(long, self.time, 0), np.ones(_PER_OCTAVE + 1), "same")
+        at = int(near.argmax())
+        a, b = max(0, at - _PER_OCTAVE // 2), at + _PER_OCTAVE // 2 + 1
+        many = int(np.where(long, n, 0)[a:b].sum())
+        if many < 10 or near[at] < 0.05 * total or n[long].sum() > 1.15 * many or n.sum() < _BATCH * many:
+            return None
+        if self.after_short[a:b].sum() < 0.8 * many:  # one after the other: a slower rate
+            return None
+        length = near[at] / many
+        every = (total - self.time[b:].sum()) / many  # but the recording may begin or end within one
+        if length >= outage_ns and every - length > 0.1 * every:
+            return None
+        starts = self.silences(0.8 * middle[a:b][n[a:b] > 0].min(), 1.2 * middle[a:b].max())[:, 0]
+        if len(starts) < 10 or starts[-1] - starts[0] < 0.5 * total:
+            return None
+        apart = np.diff(starts)
+        # Of many pauses only some are listed: none of those is too near the next one.
+        alike = np.abs(apart - every) <= 0.2 * every if many <= len(starts) else apart >= 0.8 * every
+        if alike.mean() < 0.85:
+            return None
+        if many <= len(starts):
+            every = float(np.median(apart))
+        short = np.where(long, 0, n)
+        usual = int(np.searchsorted(np.cumsum(short), 0.5 * short.sum()))
+        even = short[max(0, usual - 2):usual + 3].sum() >= 0.7 * short.sum()
+        return Pauses(length, every, float(n.sum() * every / (total - self.time[b:].sum())), bool(even))
+
+    def judge(self, usual_ns: float | None, pauses: Pauses | None, times: float,
+              least_change: float, outage_ns: float, stalls_ns: float = np.inf) -> WholeCount | None:
+        """Judge the topic by how many messages come. A silence longer than ``times`` the longest usual
+        one (``usual_ns``, if a sample told it) is none that it has by itself. ``pauses``: those it has.
+        ``outage_ns``: one so long is never usual. ``stalls_ns``: one so long is the recorder's."""
+        if not self.eras or not self.lengths.sum():
+            return None
+        self._keep_longest()
+        few = self.lengths.sum() < 1000
+        usual = usual_ns if usual_ns and few and stalls_ns == np.inf else self.usual_silence(min(outage_ns, stalls_ns))
+        if pauses:
+            usual = max(usual, pauses.length)
+        least = max(1.0, times) * usual
+        long = [(a, b) for a, b in self.longest.tolist() if b - a > least]
+        silences, fewer, more, main = [], [], [], None
+        for counts in self.eras:
+            own = [(a, b) for a, b in long if counts.first <= a <= counts.last]
+            judged = counts.judge(own, least_change, pauses, usual)
+            if not judged.rate:
+                continue
+            if main is None or counts.n.sum() > main[0].n.sum():
+                main = counts, judged
+            missed: list[Silence] = []
+            for a, b in reversed(own):
+                due = (b - a) * judged.rate
+                # Among events at random, a silence can be this long by chance.
+                if pauses or due >= 6 * counts.noise(b - a):
+                    missed.append(Silence(a, b, due, counts.late(a, judged.rate, max(0, round(due) - 1), missed)))
+            silences += missed[::-1]
+            fewer += judged.fewer
+            # Not faster, but late: what a silence in it, or just before it, held up.
+            more += [s for s in judged.more if s.off - 1.1 * sum(
+                m.late for m in missed if m.start < s.end and m.end >= s.start - 2 * counts.width) >= s.least]
+        if main is None:
+            return None
+        rate, varies = main[1].rate, main[1].varies
+        # Those that aren't listed are shorter: if the shortest listed one is no loss, they aren't, either.
+        listed = len(self.longest) == self.KEPT and silences and min(s.end - s.start for s in silences) <= 1.1 * min(
+            b - a for a, b in long)
+        beyond = self.lengths[self.time > least * self.lengths].sum() - len(long) if listed else 0
+        lacking = round(self.time[self.time > least * self.lengths].sum() * rate) - int(
+            sum((b - a) * rate for a, b in long)) - beyond if beyond > 0 else 0
+        return WholeCount(usual, rate, varies is not None and varies <= _STEADY_RATE, silences,
+                          (max(0, int(beyond)), max(0, int(lacking))), fewer, more)

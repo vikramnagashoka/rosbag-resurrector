@@ -47,8 +47,9 @@ def told(times: np.ndarray, sent: int, hz: float) -> str:
         # Several long intervals in a row are also a slower rate, which costs a little more.
         assert th.score == pytest.approx(100 - lost, abs=6) and total[-1].severity is Severity.ERROR
         return "missing"
-    (issue,) = th.issues
-    assert issue.severity is Severity.WARNING and th.score == 99, issue.message
+    # Where the loss began, the rate changed, too.
+    (issue,) = [i for i in th.issues if not re.match("Message rate (dropped|rose)", i.message)]
+    assert issue.severity is Severity.WARNING and (th.score == 99 or len(th.issues) > 1), issue.message
     says = re.search(r"sent at ~([\d.]+)Hz and lost ([\d.]+)% of its messages, or it only publishes", issue.message)
     assert float(says[1]) == pytest.approx(hz, rel=0.03) and float(says[2]) == pytest.approx(lost, abs=3)
     return "either"
@@ -156,7 +157,8 @@ class TestLostAtRandom:
         bag = write_bag(tmp_path / "good.mcap", [("/a", x, None) for x in t.tolist()])
         notes = [x for x in infer_contract([bag]).notes if "/a" in x]
         assert len(notes) == noted, notes
-        instead = ", or several nodes publish on it" if n == 4 else ""  # 2 of 3 intervals alike: that can be either
+        # Every 4th or 9th can be how it is, a third of them lost at random can't.
+        instead = ", or it is a sensor read by a slightly faster loop" if n > 3 else ""
         assert not noted or re.match(rf"/a lost about \d+% of its messages in good\.mcap{instead} \(see the bag's health\)", notes[0]), notes
         assert infer_contract([bag], rate_tolerance=0).notes  # no room at all: any loss is worth a note
 
@@ -299,13 +301,15 @@ class TestRateThatRose:
         t = np.concatenate([every(1, 60), every(n, 1, 60), every(1, 60, 61)])
         assert any("rose" in i.message for i in report({"/a": t}).issues) is rises
 
-    @pytest.mark.parametrize("extra, rises", [(1, True), (3, False)], ids=["each", "one in three"])
-    def test_a_second_message_close_to_the_first(self, extra, rises):
-        """Would catch: 1,000 messages too many in 10 s, without a word."""
+    @pytest.mark.parametrize("extra, hz", [(1, 200), (3, 133)], ids=["each", "one in three"])
+    def test_a_second_message_close_to_the_first(self, extra, hz):
+        """Would catch: 1,000 or 333 messages too many in 10 s, without a word."""
         t = every(100, 60)
         r = report({"/a": np.sort(np.concatenate([t, t[2000:3000:extra] + 800_000]))})
-        assert [i.message for i in r.warnings] == ["Message rate rose to 200.0Hz (usually ~100.0Hz) for 10.0s at 20.00s"] * rises
-        assert not r.errors
+        (rose,) = r.warnings
+        rate, usual, sec, at = map(float, re.fullmatch(
+            r"Message rate rose to ([\d.]+)Hz \(usually ~([\d.]+)Hz\) for ([\d.]+)s at ([\d.]+)s", rose.message).groups())
+        assert (rate, usual, sec, at) == pytest.approx((hz, 100, 10, 20), rel=0.02) and not r.errors
 
     def test_the_one_line_has_both_the_drop_and_the_rise(self):
         t = np.concatenate([every(50, 30), every(20, 5, 30), every(50, 20, 35), every(100, 5, 55), every(50, 20, 60)])

@@ -1469,29 +1469,32 @@ def _ros1_header_stamp_ns(data: bytes) -> int:
 _TOGETHER_NS = 10_000_000
 
 
-def between_sends(intervals: np.ndarray) -> np.ndarray:
+def between_sends(intervals: np.ndarray, times: np.ndarray | None = None) -> np.ndarray:
     """``intervals`` (ns), or of messages that come a few at once only those
-    from one send to the next: else each pause between two would be a silence."""
+    from one send to the next: else each pause between two would be a silence.
+    ``times``: how often there was each. Then returns how often each is one of them."""
     from resurrector.core.streaming import SHORTEST_GAP_NS
 
-    apart = intervals[intervals >= _TOGETHER_NS]
+    n = np.ones(len(intervals), dtype=np.int64) if times is None else times
+    apart = n * (intervals >= _TOGETHER_NS)
     # Under ten are a fast topic's outages, and what lasts longer isn't one send.
-    if len(apart) >= 10 and (intervals.sum() - apart.sum()) / len(apart) < SHORTEST_GAP_NS:
-        return apart
-    return intervals
+    if (many := apart.sum()) >= 10 and (intervals * (n - apart)).sum() / many < SHORTEST_GAP_NS:
+        n = apart
+    return intervals[n > 0] if times is None else n
 
 
-def usual_interval(intervals: np.ndarray) -> float:
+def usual_interval(intervals: np.ndarray, times: np.ndarray | None = None) -> float:
     """The mean time between sends, without the silences among ``intervals``
     (ns); 0 for none. The plain mean has the outages in it, so after a long
-    one it calls the others normal."""
+    one it calls the others normal. ``times``: how often there was each."""
     from resurrector.core.streaming import GAP_INTERVALS
 
-    d, before = between_sends(intervals), -1
-    while len(d) and len(d) != before:
-        before = len(d)
-        d = d[d <= GAP_INTERVALS * d.mean()]
-    return float(d.mean()) if len(d) else 0.0
+    n = between_sends(intervals, np.ones(len(intervals), dtype=np.int64) if times is None else times)
+    before, mean = -1, 0.0
+    while n.any() and n.sum() != before:
+        before, mean = n.sum(), float((intervals * n).sum() / n.sum())
+        n = n * (intervals <= GAP_INTERVALS * mean)
+    return mean
 
 
 def _row_prefix(channel, schema) -> int | None:
