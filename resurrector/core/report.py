@@ -140,7 +140,7 @@ def build_incident_report(
         # Baseline = A (good), candidate = B (the incident bag).
         try:
             diff_data = diff_bags(baseline_bag, bag_path).to_dict()
-        except UnreadableBagError as e:  # damaged outside the window: the rest of the report stands
+        except UnreadableBagError as e:  # damaged outside the window, or a file is missing: the rest of the report stands
             diff_note = f"Not compared with the baseline {baseline_bag}. {e}"
 
     frame = _camera_frame(bag_path, explain.start_sec, explain.end_sec) if include_thumbnail else None

@@ -240,13 +240,26 @@ test.describe('Explorer', () => {
       await row.click()
       await expect(page.getByText(says)).toBeVisible()
 
+      const opened = page.url()
+      await request.post('/api/datasets', { data: { name: 'of-half' } })
+      expect((await request.post('/api/datasets/of-half/versions', {
+        data: { version: '1', bag_refs: [{ path: half.path }], topics: ['/ramp'] },
+      })).ok()).toBe(true)
+      for (const datasets of ['/n/datasets', '/classic/datasets']) {
+        await page.goto(datasets)
+        await page.getByRole('button', { name: /^of-half/ }).click()
+        await page.getByText('1 bag incomplete').click()
+        await expect(page.getByRole('listitem').filter({ hasText: says })).toBeVisible()
+      }
+
       copyFileSync(half.path, join(folder, 'half_1.mcap'))
-      await page.reload()
+      await page.goto(opened)
       await expect(page.getByRole('heading', { name: 'half_0.mcap' })).toBeVisible()
       await expect(page.getByText(says)).toHaveCount(0)
       await page.goto('/classic')
       await expect(page.getByRole('link', { name: /half_0\.mcap/ })).toContainText(/\d+\/100/)
     } finally {
+      await request.delete('/api/datasets/of-half')
       await removeCopies(request, bag.root, 'half')
     }
   })

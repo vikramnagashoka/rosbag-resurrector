@@ -71,6 +71,7 @@ from resurrector.core.exceptions import (
     DamagedBagError,
     EmptyExportError,
     ImpossibleTimeError,
+    IncompleteBagError,
     LargeTopicError,
     LeRobotFrameShapeError,
     MissingExtraError,
@@ -454,6 +455,8 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         return ToolError("tool_failed", str(e), hint=(
             "Export without that camera topic (topics=[...])." if _current_call.get(("", {}))[0] == "export" else
             "Its undecoded messages are in Python: for m in BagFrame(bag)[topic].iter_messages(): m.raw_data")).to_dict()
+    if isinstance(e, IncompleteBagError):
+        return ToolError("tool_failed", str(e), hint="The tools that read one bag still work, on the file that is there.").to_dict()
     if isinstance(e, UnreadableBagError) and "mcap recover" not in e.why:
         return ToolError("tool_failed", str(e), hint=_NO_PATH_HINT).to_dict()  # empty, or not a bag at all
     if _is_damaged_bag(e):  # before ValueError: the fast reader's _Unreadable is one
@@ -3162,8 +3165,8 @@ def compare_bags(a: str, b: str, offset: int = 0) -> dict[str, Any]:
     Use it for "what changed between the good run and the bad run".
     ``topic_changes`` has rate changes of 10% or more; ``shared_topics`` has
     both rates of every topic. Reads both bags to their end; one with a
-    damaged part is an error that names it. Each list holds up to 100
-    entries; ``offset`` skips that many in every list to reach the rest.
+    damaged part or a missing file is an error that names it. Each list holds
+    up to 100 entries; ``offset`` skips that many in every list to reach the rest.
     """
     from resurrector.core.bag_diff import diff_bags
 

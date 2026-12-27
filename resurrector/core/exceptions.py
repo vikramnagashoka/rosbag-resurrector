@@ -1074,6 +1074,18 @@ class UnreadableBagError(ResurrectorError, ValueError):
         super().__init__(self.message)
 
 
+class IncompleteBagError(UnreadableBagError):
+    """One of a split recording's files isn't in its folder. The others read;
+    this is for what would take one of them for all of the recording, such as a
+    comparison of two bags. ``reason`` is the FileNotFoundError."""
+
+    def __init__(self, path: str, note: str):
+        super().__init__(path, FileNotFoundError(note), (
+            f"{note} Copy it into the folder. To compare this file as it is, copy the file to another folder and compare the copy."))
+        self.message = f"Can't compare {self.path}: {self.why}"
+        self.args = (self.message,)
+
+
 DAMAGED_PARTS_NAMED = 5  # of a bag damaged in many places
 
 

@@ -90,7 +90,7 @@ installed it, and stop: retrying won't help.
    - Gaps and health errors across a folder:
      `resurrector qc recordings/ --fail-on-error --json qc.json`. It also
      fails when the folder holds no bags (an artifact step that fetched
-     nothing), and for a split recording with one of its files missing.
+     nothing).
    - The topic set, types, rates or message counts changed against a
      reference run:
      `resurrector diff reference.mcap candidate.mcap --fail-on-change`.
@@ -124,6 +124,9 @@ installed it, and stop: retrying won't help.
   read is never a pass: the command exits 1 or 2 with or without the flag
   (`benchmark` writes a baseline that isn't there yet, except with
   `--fail-on-regression`).
+- **A split recording with one of its files missing** fails `qc`, `contract
+  check` (`bag_incomplete`) and `benchmark` with their flags, and `diff`
+  doesn't compare it. The other files still read and export, with a note.
 - **Outputs are bounded for the tools, not for the CI commands.** Tool
   results fit about 24 KB (a `truncated` key means more); `--json` from the
   CI commands is the full report, so on a big folder write it to a file and

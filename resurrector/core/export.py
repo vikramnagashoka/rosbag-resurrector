@@ -1619,12 +1619,16 @@ def export_about(format: str, topics: Sequence[str], bags: Iterable) -> dict:
 
 
 def _about(format: str, topics: Sequence[str], parts: list[tuple[str | Path, int | None, int | None]]) -> dict:
-    """:func:`export_about`, of ``(bag path, start_ns, end_ns)`` parts."""
+    """:func:`export_about`, of ``(bag path, start_ns, end_ns)`` parts.
+    ``missing_parts`` is there when a split recording lacks one of its files."""
+    from resurrector.ingest.scanner import missing_note
     from resurrector.core.dataset import bag_stamp
 
     about = {
         "format": format, "topics": list(topics), "bags": [Path(p).name for p, *_ in parts],
         "fingerprints": [bag_stamp(user_path(p))["fingerprint"] for p, *_ in parts],
+        **({"missing_parts": missing} if (missing := list(dict.fromkeys(
+            note for p, *_ in parts if (note := missing_note(user_path(p)))))) else {}),
     }
     if any(window != [None, None] for _, *window in parts):
         about["windows"] = [window for _, *window in parts]

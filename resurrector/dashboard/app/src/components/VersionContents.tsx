@@ -21,8 +21,11 @@ export default function VersionContents({ version, bags }: { version: DatasetVer
   const name = (path: string) => bagLabel(bags.find(b => b.path === path) ?? { path })
   const state = (path: string) => fileNote({ missing: version.missing.includes(path) })
     || (version.changed.includes(path) ? ' (another recording is there now)' : '')
+    || (version.incomplete?.[path] ? `. ${version.incomplete[path]}` : '')
   const lost = [
-    ...([[version.missing, 'missing'], [version.changed, 'changed']] as const).filter(([paths]) => paths.length)
+    ...([
+      [version.missing, 'missing'], [version.changed, 'changed'], [Object.keys(version.incomplete ?? {}), 'incomplete'],
+    ] as const).filter(([paths]) => paths.length)
       .map(([paths, what]) => `${count(paths.length, 'bag')} ${what}`),
     ...(version.problem ? ["can't be exported"] : []),
   ].join(', ')

@@ -132,7 +132,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - **Filters** without a value (`health:`, an empty `--has-topic`) and scores
   over 100 are errors, in `list`, `search()` and the dashboard's search alike.
 - **Contracts, benchmarks and `diff`** read the whole bag, about a second per
-  GB, and fail on one with a damaged part. A contract whose version
+  GB, and fail on one with a damaged part or, as gates, on a split recording
+  with a file missing, which `diff` doesn't compare. A contract whose version
   isn't 1, or with a rate under 0, is an error.
 - **Limits**: a time or value exactly on a limit is within it, in sync,
   trims, health, contracts and benchmarks. NaN matches no comparison, and a
@@ -353,12 +354,17 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   checksums to find damage with. A file without an index gets the same report
   as one with it.
 - A bag recorded with the `noRepeatedSchemas` storage option is decoded
-  like any other, and `trim` keeps its message definitions.
+  like any other, and `trim` keeps its message definitions. A definition that
+  was in a damaged part isn't guessed: the topic says which seconds held it.
 - `diff` shows both rates of each topic, in its table and its JSON.
 - A recording in several files with one of them gone names it, in every
-  command and the agent tools. It is an error in the health report, so
-  `qc --fail-on-error` fails, and the library and `list` mark it. For `.db3` files the error
+  command, the agent tools and what is made from it: `export --json`, an
+  export's record, a dataset's README and card, a contract. It is an error in
+  the health report and a violation in `contract check`, so `qc`, `contract
+  check` and `benchmark` fail as gates, `diff` and `report --baseline` don't
+  compare it, and the library and `list` mark it. For `.db3` files the error
   has the `ros2 bag reindex` command that makes the rest readable.
+- `export --json` has the export's `notes`, as the agent tool does.
 
 ### Bridge
 

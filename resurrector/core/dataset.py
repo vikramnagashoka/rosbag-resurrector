@@ -415,6 +415,7 @@ class DatasetManager:
                     "start_time": br.start_time,
                     "end_time": None if br.end_time == math.inf else br.end_time,
                     **bag_stamp(user_path(br.path)),
+                    **_missing_part(user_path(br.path)),
                 }
                 for br in bag_refs
             ],
@@ -610,6 +611,8 @@ class DatasetManager:
         require_export_dependencies(export_format)
         for ref in config["bag_refs"]:
             _check_unchanged(ref, dataset_name, version)
+            ref.pop("missing_part", None)  # as it is now
+            ref |= _missing_part(Path(ref["path"]))
         episodes = _open_episodes(config, skip_undecodable)
 
         synced = config.get("sync_config") is not None
@@ -967,6 +970,8 @@ def _contents(config: dict[str, Any]) -> dict[str, Any]:
         "bags": [ref["path"] for ref in refs],
         # Those the version can't be exported with: moved or deleted, and another recording in its place.
         **{state: [path for path, s in states.items() if s == state] for state in ("missing", "changed")},
+        # Those that are part of a split recording with a file missing, each with what is.
+        "incomplete": {ref["path"]: here["missing_part"] for ref in refs if (here := _missing_part(Path(ref["path"])))},
         "topics": sorted(set().union(*per_bag)) if all(per_bag) else None,
         "sync": sync and {k: sync.get(k) for k in ("method", "tolerance_ms", "anchor")},
         "downsample_hz": config.get("downsample_hz"),
@@ -998,6 +1003,15 @@ def bag_stamp(path: Path) -> dict[str, Any]:
                 "ctime_ns": max((t for p in parts if (t := recording_ctime_ns(p))), default=None)}
     return {"size": path.stat().st_size, "fingerprint": _fingerprint_fast(path), "mtime_ns": path.stat().st_mtime_ns,
             "ctime_ns": recording_ctime_ns(path)}
+
+
+def _missing_part(path: Path) -> dict[str, str]:
+    """What a version and its export's ``dataset_config.json`` say of a bag
+    that is part of a split recording with a file missing."""
+    from resurrector.ingest.scanner import missing_note
+
+    note = missing_note(path)
+    return {"missing_part": note} if note else {}
 
 
 def changed_since(ref: dict[str, Any], now: dict[str, Any] | None = None) -> str | None:

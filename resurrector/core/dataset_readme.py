@@ -234,6 +234,8 @@ def generate_dataset_readme(
         if ref.get("topics"):
             line += f" — topics: {', '.join(ref['topics'])}"
         lines.append(line)
+        if ref.get("missing_part"):
+            lines.append(f"  - {ref['missing_part']}")
     lines.append("")
 
     # Topics

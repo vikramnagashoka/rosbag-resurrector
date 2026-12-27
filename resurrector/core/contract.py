@@ -32,6 +32,7 @@ from resurrector.core.small_file import write_whole
 from resurrector.core.units import at_most, number
 from resurrector.ingest.health_check import HealthConfig, _is_latched, sent_every
 from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
+from resurrector.ingest.scanner import missing_note, say_missing
 
 # Default rate tolerance when inferring: widen the observed [min,max] by ±20%
 # so normal run-to-run jitter doesn't trip the contract.
@@ -135,6 +136,8 @@ class Contract:
     tf_frames: list[str] = field(default_factory=list)
     # What infer_contract has to say about the ranges; not part of the file.
     notes: list[str] = field(default_factory=list, compare=False)
+    # The files missing from the recordings it was made from: a note in the file.
+    missing_parts: list[str] = field(default_factory=list, compare=False)
 
     __repr__ = short_repr
 
@@ -142,6 +145,7 @@ class Contract:
         """The contract as plain values, as :func:`save_contract` writes them."""
         return {
             "version": self.version,
+            **({"_missing_parts": self.missing_parts} if self.missing_parts else {}),
             "topics": {name: tc.to_dict(name) for name, tc in self.topics.items()},
             "tf_frames": sorted(self.tf_frames),
         }
@@ -316,7 +320,10 @@ def infer_contract(
     left_out: dict[str, None] = {}
     lossy: dict[str, str] = {}
     lost: dict[str, tuple[float, str, str]] = {}  # (share, bag, what else it may be)
+    missing_parts: dict[str, None] = {}
     for p in paths:
+        if note := say_missing(p, log=False):
+            missing_parts[note] = None
         parser = parse_bag(p)
         sending_hz, lost_here = _by_health(p)
         for t, (share, instead) in lost_here.items():
@@ -336,8 +343,9 @@ def infer_contract(
         common &= set(d)
 
     topics: dict[str, TopicContract] = {}
-    notes = [f"The frames on {', '.join(left_out)} aren't in the contract: only /tf and /tf_static are read for them."
-             ] if left_out else []
+    notes = [f"{note} The contract is that of the files that are there." for note in missing_parts]
+    if left_out:
+        notes.append(f"The frames on {', '.join(left_out)} aren't in the contract: only /tf and /tf_static are read for them.")
     for name in sorted(common):
         types = {d[name][0] for d in per_bag_topics}
         rates = [d[name][1] for d in per_bag_topics]
@@ -367,7 +375,8 @@ def infer_contract(
                          f"raise the range to the rate the topic is sent at.")
         topics[name] = tc
 
-    return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)), notes=notes)
+    return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)), notes=notes,
+                    missing_parts=list(missing_parts))
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +386,10 @@ def infer_contract(
 
 def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
     """Validate a bag against a contract. Collects all violations (doesn't
-    stop at the first), so a CI run reports everything wrong at once."""
+    stop at the first), so a CI run reports everything wrong at once.
+
+    A split recording with a file missing is one (``bag_incomplete``): nobody
+    can tell what that file held."""
     bag_path = user_path(bag_path)
     result = ContractResult(bag_path=str(bag_path))
 
@@ -388,6 +400,8 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
         ))
         return result
 
+    if note := missing_note(bag_path):
+        result.violations.append(ContractViolation(code="bag_incomplete", topic=None, message=note))
     try:
         parser = parse_bag(bag_path)
         parser.read_through()
@@ -488,7 +502,7 @@ def save_contract(contract: Contract, path: str | Path) -> Path:
             import yaml
         except ImportError as e:
             raise _no_yaml("Writing") from e
-        text = yaml.safe_dump(data, sort_keys=False)
+        text = yaml.safe_dump(data, sort_keys=False, width=math.inf)
     else:
         text = json.dumps(data, indent=2)
     return write_whole(path, text)

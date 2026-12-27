@@ -326,8 +326,8 @@ Compare two bags: topics added or removed, and count, rate and duration changes.
 Use it for "what changed between the good run and the bad run".
 ``topic_changes`` has rate changes of 10% or more; ``shared_topics`` has
 both rates of every topic. Reads both bags to their end; one with a
-damaged part is an error that names it. Each list holds up to 100
-entries; ``offset`` skips that many in every list to reach the rest.
+damaged part or a missing file is an error that names it. Each list holds
+up to 100 entries; ``offset`` skips that many in every list to reach the rest.
 
 | Argument | Type | Default |
 |---|---|---|

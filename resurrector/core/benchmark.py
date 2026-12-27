@@ -41,6 +41,7 @@ from resurrector.core.exceptions import BenchmarkFileError
 from resurrector.core.export_listing import some
 from resurrector.core.paths import user_path
 from resurrector.core.units import at_most, limit_as_json
+from resurrector.ingest.scanner import missing_note
 
 Direction = Literal["lower_is_better", "higher_is_better", "stable"]
 
@@ -107,9 +108,17 @@ class MetricCheck:
 
 @dataclass
 class BenchmarkReport:
-    """Full benchmark run: every metric check + whether anything regressed."""
+    """Full benchmark run: every metric check + whether anything regressed.
+
+    ``missing_part`` names the file a split recording lacks. The metrics are
+    then those of one part of it, so the run hasn't ``passed``."""
     bag_path: str
     checks: list[MetricCheck] = field(default_factory=list)
+    missing_part: str | None = None
+
+    @property
+    def passed(self) -> bool:
+        return not self.regressed and self.missing_part is None
 
     @property
     def regressed(self) -> bool:
@@ -122,11 +131,13 @@ class BenchmarkReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "bag_path": self.bag_path,
+            **({"missing_part": self.missing_part} if self.missing_part else {}),
             "checks": [c.to_dict() for c in self.checks],
             "summary": {
                 "n_metrics": len(self.checks),
                 "n_regressions": self.n_regressions,
                 "regressed": self.regressed,
+                **({"passed": False} if self.missing_part else {}),  # though nothing regressed
             },
         }
 
@@ -318,7 +329,7 @@ def run_benchmark(
         _evaluate(spec, current[spec.name], baseline.get(spec.name))
         for spec in specs
     ]
-    return BenchmarkReport(bag_path=str(bag_path), checks=checks)
+    return BenchmarkReport(bag_path=str(bag_path), checks=checks, missing_part=missing_note(user_path(bag_path)))
 
 
 def capture_baseline(bag_path: str | Path, specs: list[MetricSpec]) -> dict[str, float]:

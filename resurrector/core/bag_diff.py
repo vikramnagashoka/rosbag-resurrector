@@ -8,7 +8,8 @@ with both rates of every topic the two have.
 
 It reads both bags to their end, about a second per GB, and raises for one with
 a damaged part: its summary still counts the messages that can't be read, so
-"no changes" would say nothing. The intended uses:
+"no changes" would say nothing. The same goes for a split recording with one of its
+files missing. The intended uses:
 
 - "Did my code change alter what the robot records?" (run N vs run N-1)
 - "Why does this bag behave differently from the known-good one?"
@@ -21,16 +22,17 @@ outliers; this is a focused pairwise A-vs-B comparison with a clear baseline
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from resurrector.core.bag_text import rates_apart, short_repr
-from resurrector.core.exceptions import BagNotFoundError, UnreadableBagError
+from resurrector.core.exceptions import BagNotFoundError, IncompleteBagError, UnreadableBagError
 from resurrector.core.paths import user_path
 from resurrector.core.units import at_most
 from resurrector.ingest.parser import MCAPParser, parse_bag
+from resurrector.ingest.scanner import say_missing
 
 # A rate change below this fraction is treated as noise, not a real shift.
 # Recording rates wobble run-to-run; only flag meaningful deltas.
@@ -140,10 +142,11 @@ class BagDiff:
         return json.dumps(self.to_dict(), indent=indent)
 
 
-def _read_whole(parsers: tuple[MCAPParser, ...], progress: Callable[[int], None] | None) -> None:
-    """Raise for a bag that doesn't read to its end; for two, one error that names both."""
-    broken, seen = [], 0
-    for parser in parsers:
+def read_whole(bags: Sequence[Path], progress: Callable[[int], None] | None = None) -> list[MCAPParser]:
+    """Read ``bags`` to their end. Raises for one that isn't all there: a damaged
+    part, or a missing file of a split recording. One error names all that's wrong."""
+    parsers, broken, incomplete, seen = [], [], set(), 0
+    for path in bags:
         before = seen
 
         def count(n: int) -> None:
@@ -152,13 +155,20 @@ def _read_whole(parsers: tuple[MCAPParser, ...], progress: Callable[[int], None]
             if progress is not None:
                 progress(seen)
 
+        folder = path if path.is_dir() else path.parent
+        if (note := say_missing(path, log=False)) and folder not in incomplete:  # two files of one recording: once
+            incomplete.add(folder)
+            broken.append(IncompleteBagError(path, note))
         try:
-            parser.read_through(count)
+            parsers.append(parse_bag(path))
+            parsers[-1].read_through(count)
         except UnreadableBagError as e:
             broken.append(e)
     if broken:
-        broken[0].also = tuple(e for e in broken[1:] if str(e) != str(broken[0]))  # not the same bag twice
-        raise broken[0]
+        first, *others = {str(e): e for e in broken}.values()  # not the same bag twice
+        first.also = tuple(others)
+        raise first
+    return parsers
 
 
 def diff_bags(
@@ -177,7 +187,8 @@ def diff_bags(
         FileNotFoundError if either path is missing (unlike fleet QC, a
         pairwise diff with a missing operand is a hard error — there's no
         partial result worth returning), DamagedBagError for a bag with a
-        damaged part, and ImpossibleTimeError for one with a log time that
+        damaged part, IncompleteBagError for a split recording with a file
+        missing, and ImpossibleTimeError for one with a log time that
         isn't one, as every rate would come from it.
     """
     bag_a, bag_b = user_path(bag_a), user_path(bag_b)
@@ -186,9 +197,7 @@ def diff_bags(
     if not bag_b.exists():
         raise BagNotFoundError(bag_b, "Candidate bag")
 
-    parsers = parse_bag(bag_a), parse_bag(bag_b)
-    _read_whole(parsers, progress)
-    meta_a, meta_b = (parser.get_metadata() for parser in parsers)
+    meta_a, meta_b = (parser.get_metadata() for parser in read_whole((bag_a, bag_b), progress))
 
     topics_a = {ti.name: ti for ti in meta_a.topics}
     topics_b = {ti.name: ti for ti in meta_b.topics}

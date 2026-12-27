@@ -144,6 +144,12 @@ it('a version names its bags that are gone or replaced', () => {
   expect(render(<VersionContents version={{ ...v, missing: [], changed: [] }} bags={bags} />).container.querySelector('summary')!.textContent)
     .toBe('3 bags, all topics')
   cleanup()
+  // Would catch: one file of a recording in three passing for all of it.
+  const note = "Part of this recording is missing: the metadata.yaml in a lists run_1.mcap, which isn't in the folder."
+  const part = render(<VersionContents version={{ ...v, missing: [], changed: [], incomplete: { '/a/run.mcap': note } }} bags={bags} />)
+  expect(part.container.querySelector('summary')!.textContent).toBe('3 bags, all topics · 1 bag incomplete')
+  expect(screen.getAllByRole('listitem', { hidden: true })[0].textContent).toBe(`a/run.mcap. ${note}`)
+  cleanup()
   // Would catch: a version of 0.9.0 with a method that never existed, found out by its export only.
   const problem = render(<VersionContents version={{ ...v, missing: [], changed: [], problem: "its sync method is 'fast', not one of nearest" }} bags={bags} />)
   expect(problem.container.querySelector('summary')!.textContent).toBe("3 bags, all topics · can't be exported")

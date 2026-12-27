@@ -348,6 +348,7 @@ export interface DatasetVersion {
   bags: string[]              // paths
   missing: string[]           // of them, those whose file is gone
   changed: string[]           // and those with another recording in their place
+  incomplete?: Record<string, string>   // path -> which file of its split recording isn't there
   topics: string[] | null     // null: every topic of each bag
   sync: { method: string; tolerance_ms: Tolerance | null; anchor?: string | null } | null   // as the export uses it
   downsample_hz: number | null

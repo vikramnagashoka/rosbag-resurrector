@@ -776,8 +776,8 @@ def diff_bags_api(
     """Semantic diff between two indexed bags (A = baseline, B = candidate).
 
     Backs a future Compare-page "what changed" panel. Reads both bags to
-    their end, about a second per GB; a bag with a damaged part is an error
-    that names it. Returns the same shape as ``BagDiff.to_dict()``.
+    their end, about a second per GB; a bag with a damaged part or a missing
+    file is an error that names it. Returns the same shape as ``BagDiff.to_dict()``.
     """
     index = _get_index()
     try:

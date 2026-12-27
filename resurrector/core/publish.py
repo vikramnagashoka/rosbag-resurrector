@@ -387,7 +387,8 @@ def _all_exports(dataset_dir: Path) -> tuple[dict[str, Any], dict[str, list[str]
     where = {t: ", ".join([*([some([f"`{f}`" for f in files_of[t]], 3)] if t in files_of else []),
                            *([f"columns `{columns[t]}…`"] if t in columns else [])]) for t in topics}
     tables = {f: topic for part in parts for f, topic in part.get("tables", {}).items()}
-    return {**parts[0], "topics": topics, "tables": tables} if parts else {}, formats, where
+    missing = list(dict.fromkeys(note for part in parts for note in part.get("missing_parts", [])))
+    return {**parts[0], "topics": topics, "tables": tables, "missing_parts": missing} if parts else {}, formats, where
 
 
 def _format_of(files: Iterable[str]) -> str | None:
@@ -580,7 +581,8 @@ def build_dataset_card(
     # An export from before 0.10.0 left no record of its bags and topics;
     # what it holds is counted below instead of "0".
     if config or listing or not data_files:
-        overview.append(("Source bags", str(len(bag_refs))))
+        overview.append(("Source bags", " ".join([str(len(bag_refs)), *(
+            f"({cell(note)})" for note in listing.get("missing_parts", []))])))
         if n_unfiltered == 0:
             topics_cell = str(len(topics))
         elif n_unfiltered == n_selections:

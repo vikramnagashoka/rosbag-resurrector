@@ -214,12 +214,15 @@ def missing_note(path: Path) -> str | None:
 SAID: contextvars.ContextVar[set[str]] = contextvars.ContextVar("resurrector_said", default=set())
 
 
-def say_missing(path: Path) -> None:
-    """Log :func:`missing_note` for a bag that's being opened, the first time."""
+def say_missing(path: Path, log: bool = True) -> str | None:
+    """:func:`missing_note` of a bag that's being opened, logged the first time.
+    Without ``log`` it counts as said: whoever asks has another place for it."""
     note = missing_note(path)
     if note and note not in SAID.get():
         SAID.get().add(note)
-        logger.warning(note)
+        if log:
+            logger.warning(note)
+    return note
 
 
 def recording_size(path: Path) -> int:

@@ -9,6 +9,7 @@ import logging
 import shutil
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -16,9 +17,13 @@ from resurrector import BagFrame
 from resurrector.agent import tools
 from resurrector.cli.main import app
 from resurrector.core import copilot
-from resurrector.core.exceptions import ConversionError, NotABagError
+from resurrector.core.bag_diff import diff_bags
+from resurrector.core.contract import load_contract
+from resurrector.core.exceptions import ConversionError, NotABagError, UnreadableBagError
+from resurrector.core.export_listing import LISTING
+from resurrector.core.publish import build_dataset_card
 from resurrector.core.qc import run_qc
-from resurrector.core.report import generate_incident_report
+from resurrector.core.report import build_incident_report, generate_incident_report
 from resurrector.ingest import convert, scanner
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 
@@ -82,8 +87,8 @@ def test_a_bag_that_isnt_of_the_recording_has_nothing_missing(trip):
     "info {bag}", "info {bag} --json -", "health {bag}", "health {bag} --json -", "qc {folder}", "quicklook {bag}",
     "scan {folder} --db {out}/i.db", "report {bag} -o {out}/r.html",
     "export {bag} --output {out}/e", "export-frames {bag} --topic /camera/rgb --output {out}/f",
-    "contract init {bag} -o {out}/c.yaml", "contract check {bag} --contract {contract}", "diff {bag} {other}",
-    "tool bag_summary --bag {bag}", "tool compare_bags --a {bag} --b {other}",
+    "contract init {bag} -o {out}/c.yaml", "contract check {bag} --contract {contract}",
+    "tool bag_summary --bag {bag}",
 ])
 def test_every_command_names_it(trip, tmp_path, caplog, command):
     contract = tmp_path / "contract.yaml"
@@ -93,6 +98,145 @@ def test_every_command_names_it(trip, tmp_path, caplog, command):
     assert result.exit_code == 0, result.output
     shown = [r.getMessage() for r in caplog.records if SAYS in r.getMessage()]
     assert len(shown) == 1 or SAYS in result.stdout, (shown, result.output)
+
+
+@pytest.fixture()
+def setup(trip, tmp_path, monkeypatch):
+    """The recording, a whole bag, and what the gates need; ``run`` is a command in a new process."""
+    whole = tmp_path / "whole.mcap"
+    shutil.copy(trip / "trip_0.mcap", whole)
+    files = {"bag": trip / "trip_0.mcap", "other": trip / "trip_2.mcap", "whole": whole, "out": tmp_path}
+    (tmp_path / "contract.yaml").write_text(
+        "version: 1\ntopics:\n  /imu/data: {type: sensor_msgs/msg/Imu}\ntf_frames: []\n")
+    (tmp_path / "metrics.json").write_text('[{"name": "message_count"}]')
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_path / "agent"))
+
+    def run(command):
+        scanner.SAID.get().clear()
+        return CliRunner().invoke(app, [a.format(**files) for a in command.split()], env={"COLUMNS": "2000"})
+
+    assert run("benchmark {whole} --metrics {out}/metrics.json --baseline {out}/base.json --update-baseline").exit_code == 0
+    return run, files
+
+
+def _client(run):
+    from resurrector.dashboard import api
+
+    assert run("scan {out}").exit_code == 0
+    client = TestClient(api.app, base_url="http://localhost")
+    return client, {b["path"].rsplit("/", 1)[-1]: b["id"] for b in client.get("/api/bags").json()}
+
+
+COMPARES = {
+    "diff": lambda run, a, b: run(f"diff {a} {b}"),
+    "diff --fail-on-change": lambda run, a, b: run(f"diff {a} {b} --fail-on-change --json -"),
+    "report --baseline": lambda run, a, b: run(f"report {b} --baseline {a} -o {{out}}/r.html --overwrite"),
+    "contract check --fail-on-violation": lambda run, a, b: run(
+        "contract check {bag} --contract {out}/contract.yaml --fail-on-violation"),
+    "benchmark --fail-on-regression": lambda run, a, b: run(
+        "benchmark {bag} --metrics {out}/metrics.json --baseline {out}/base.json --fail-on-regression"),
+    "benchmark --fail-on-regression --json": lambda run, a, b: run(
+        "benchmark {bag} --metrics {out}/metrics.json --baseline {out}/base.json --fail-on-regression --json {out}/b.json"),
+    "qc --fail-on-error": lambda run, a, b: run("qc {bag} --fail-on-error"),
+}
+
+
+@pytest.mark.parametrize("a,b", [("{whole}", "{bag}"), ("{bag}", "{whole}"), ("{bag}", "{other}")])
+@pytest.mark.parametrize("door", COMPARES)
+def test_nothing_that_compares_or_checks_it_passes(setup, door, a, b, caplog):
+    """Would catch: "No changes" and exit 0 for one file of three, though qc fails it."""
+    run, files = setup
+    result = COMPARES[door](run, a, b)
+    shown = " ".join(result.output.split())
+    assert result.exit_code == 1 and SAYS in shown, shown
+    if door.startswith("diff"):  # once, and what to do
+        assert result.stdout == "" and shown.count(SAYS) == 1 and "Copy it into the folder." in shown, shown
+        assert SAYS not in caplog.text
+    shutil.copy(files["bag"], files["bag"].with_name("trip_1.mcap"))
+    whole = COMPARES[door](run, a, b)
+    assert whole.exit_code == 0 and SAYS not in whole.output, whole.output
+
+
+@pytest.mark.parametrize("a,b", [("whole", "bag"), ("bag", "whole"), ("bag", "other")])
+def test_comparisons_outside_the_command_line_refuse_it_too(setup, a, b):
+    run, files = setup
+    a, b = files[a], files[b]
+    with pytest.raises(UnreadableBagError, match="Can.t compare") as e:
+        diff_bags(a, b)
+    assert str(e.value).count(SAYS) == 1
+    data = build_incident_report(b, 0, 1, baseline_bag=a)
+    assert data["diff"] is None and SAYS in data["diff_note"]
+    said = tools.call("compare_bags", {"a": str(a), "b": str(b)})["error"]
+    assert said["code"] == "tool_failed" and SAYS in said["message"] and "one bag still work" in said["hint"]
+    client, ids = _client(run)
+    got = client.get("/api/diff", params={"bag_a_id": ids[a.name], "bag_b_id": ids[b.name]})
+    assert got.status_code == 422 and SAYS in got.json()["detail"]
+    shutil.copy(files["bag"], files["bag"].with_name("trip_1.mcap"))
+    assert not diff_bags(a, b).has_changes
+    assert "error" not in tools.call("compare_bags", {"a": str(a), "b": str(b)})
+
+
+def test_a_comparison_names_the_damage_and_the_missing_file(setup, trip):
+    data = bytearray((trip / "trip_0.mcap").read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    (trip / "trip_0.mcap").write_bytes(data)
+    run, files = setup
+    for a, b in (("{bag}", "{whole}"), ("{whole}", "{bag}")):
+        shown = " ".join(run(f"diff {a} {b}").output.split())
+        assert SAYS in shown and "is damaged" in shown, shown
+    files["whole"].write_bytes(b"")  # one that doesn't open at all, and the other
+    shown = " ".join(run("diff {whole} {bag}").output.split())
+    assert SAYS in shown and "is damaged" in shown and "is empty" in shown, shown
+
+
+def test_every_result_names_it(setup, trip, tmp_path):
+    """The file, table or answer that is kept, not only the log of the run that made it."""
+    run, files = setup
+    kept = {}
+    for name, command in {
+        "export": "export {bag} -t /imu/data -o {out}/e --json -",
+        "export, split": "export {bag} -t /imu/data -o {out}/split --split a=0.5 --split b=0.5 --json -",
+        "benchmark": "benchmark {bag} --metrics {out}/metrics.json --baseline {out}/base.json --json -",
+        "baseline": "benchmark {bag} --metrics {out}/metrics.json --baseline {out}/new.json --update-baseline --json -",
+        "contract check": "contract check {bag} --contract {out}/contract.yaml --json -",
+        "contract init": "contract init {bag} -o {out}/c.yaml",
+        "contract init, JSON": "contract init {bag} {whole} -o {out}/c.json",
+        "dataset create": "dataset create d",
+        "dataset add-version": "dataset add-version d 1 --bag {bag} --bag {whole} -t /imu/data",
+        "dataset list": "dataset list --json -",
+        "dataset table": "dataset list",
+        "dataset export": "dataset export d 1 -o {out}/ds",
+    }.items():
+        result = run(command)
+        assert result.exit_code == 0, (name, result.output)
+        kept[name] = result.stdout
+    assert [SAYS in n for n in json.loads(kept["export"])["notes"]] == [True]
+    assert "1 of 2 bags incomplete" in kept.pop("dataset table")
+    for name in ("contract init", "contract init, JSON"):  # said once in the terminal, and kept
+        written = tmp_path / ("c.json" if "JSON" in name else "c.yaml")
+        kept[name] = " ".join(yaml.safe_load(written.read_text())["_missing_parts"])
+        assert load_contract(written).topics
+    kept["export's listing"] = (tmp_path / "e" / LISTING).read_text()
+    kept["card"] = build_dataset_card(tmp_path / "e", "me/e")
+    made = tmp_path / "ds" / "d" / "1"
+    for name in (LISTING, "dataset_config.json", "README.md"):
+        kept[f"dataset's {name}"] = (made / name).read_text()
+    kept["dataset's card"] = build_dataset_card(made, "me/d")
+    client, ids = _client(run)
+    kept["/api/datasets/d"] = client.get("/api/datasets/d").text
+    kept["/api/compare/topics"] = client.post("/api/compare/topics", json={
+        "topic": "/imu/data", "bag_ids": [ids["trip_0.mcap"], ids["whole.mcap"]]}).text
+    for name in ("dataset create", "dataset add-version", "dataset export"):
+        del kept[name]
+    assert [name for name, text in kept.items() if SAYS not in text] == []
+
+    # Back again: nothing says so, though the version was made without it.
+    shutil.copy(files["bag"], trip / "trip_1.mcap")
+    assert run("dataset export d 1 -o {out}/ds").exit_code == 0
+    again = [made / name for name in (LISTING, "dataset_config.json", "README.md")]
+    assert not [p.name for p in again if SAYS in p.read_text()]
 
 
 def test_commands_that_read_only_the_index_name_it_too(trip, tmp_path, caplog):
@@ -108,7 +252,6 @@ def test_commands_that_read_only_the_index_name_it_too(trip, tmp_path, caplog):
 
 def test_it_is_not_the_cause_of_what_happened_in_a_window(trip, tmp_path):
     from resurrector.core.copilot import gather_evidence
-    from resurrector.core.report import build_incident_report
 
     evidence = gather_evidence(trip / "trip_0.mcap", 0.1, 0.4)
     assert SAYS in evidence["bag_note"] and evidence["health_issues"] == []

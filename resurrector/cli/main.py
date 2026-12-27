@@ -1327,10 +1327,12 @@ def export(
         ctx.fail("Missing argument 'PATH'. e.g. resurrector export run.mcap --preset lerobot")
 
     from resurrector.cli import undecodable
-    from resurrector.agent.tools import _count_failures as count_decode_failures
+    from resurrector.agent import budget
+    from resurrector.agent.tools import NOTE_CAP, _CoreWarnings, _count_failures as count_decode_failures
     from resurrector.core.exceptions import EarlierExportError, ResurrectorError, UndecodableTopicError
     from resurrector.core.output_folder import separate_summary
 
+    warned = ctx.with_resource(_CoreWarnings())  # from the first look at the bag on, for --json
     bf = _open_bag(path)
     if start is not None or end is not None:
         from resurrector.core.export import check_times
@@ -1427,8 +1429,9 @@ def export(
     if left_out:
         undecodable.left_out_note(left_out)  # stderr with --json -
     if json_output is not None:
-        emit_json(_export_payload(bf, Path(result_path), preset, split_dict, left_out, failures),
-                  json_output, "Export summary")
+        summary = _export_payload(bf, Path(result_path), preset, split_dict, left_out, failures)
+        budget.put_list(summary, "notes", warned.notes(summary), NOTE_CAP, "The rest are on stderr.")
+        emit_json(summary, json_output, "Export summary")
         return
     _say_exported(Path(result_path))
     if preset:
@@ -1466,7 +1469,7 @@ def _export_payload(bf, result: Path, preset: Optional[str], split: Optional[dic
     format, path, files with the topic each holds, files_total, bytes), plus
     the preset, the split, the topics left out (undecodable, or no messages
     to write), the fields the format can't hold and the messages that failed
-    to decode. ``files`` and ``bytes`` count what this run wrote. It
+    to decode. The command adds ``notes``, the warnings none of these say. ``files`` and ``bytes`` count what this run wrote. It
     ``replaced`` an earlier export there, or left files of one ``beside`` it."""
     from resurrector.agent import budget
     from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP, _note_failures as note_failures
@@ -1695,7 +1698,8 @@ def benchmark(
 
     A spec or baseline that can't be used, or a metric the baseline lacks
     under --fail-on-regression, is a one-line error and exit 2, so the gate
-    never passes without comparing.
+    never passes without comparing. A split recording with a file missing
+    fails it: the metrics are those of the file that is there.
 
     Examples:
       Capture a baseline:
@@ -1710,6 +1714,7 @@ def benchmark(
         UnknownMetricError, as_baseline, capture_baseline, load_baseline, load_specs, run_benchmark,
     )
     from resurrector.core.exceptions import BenchmarkFileError
+    from resurrector.ingest.scanner import missing_note
 
     update = _command("benchmark", "GOOD.mcap", "--metrics", metrics,
                       "--baseline", baseline or "baseline.json", "--update-baseline")
@@ -1767,13 +1772,16 @@ def benchmark(
         console.print(f"[green]Baseline ({len(values)} metrics) written to {rich_escape(str(baseline))}[/green]",
                       highlight=False, soft_wrap=True)
         if json_output:  # no report to write: the values just captured
-            emit_json({"baseline": str(baseline), "metrics": values}, json_output, "Baseline")
+            note = missing_note(bag)
+            emit_json({"baseline": str(baseline), "metrics": values, **({"missing_part": note} if note else {})},
+                      json_output, "Baseline")
         return
 
     if json_output:
         emit_json(report.to_dict(), json_output, "Benchmark report")
         if fail_on_regression:
-            _say_failed([f"{bag.name}: {_regression(c)}" for c in report.checks if c.regressed])
+            _say_failed([f"{bag.name}: {why}" for why in (*filter(None, [report.missing_part]),
+                                                          *(_regression(c) for c in report.checks if c.regressed))])
     else:
         table = Table(title=f"Benchmark: {rich_escape(bag.name)}")
         table.add_column("Metric")
@@ -1801,7 +1809,10 @@ def benchmark(
         console.print(f"\nNothing was compared: {rich_escape(str(baseline))} didn't exist, so it was written "
                       f"from this bag. The next run compares with it.", highlight=False)
 
-    if fail_on_regression and report.regressed:
+    if not json_output and report.missing_part:
+        console.print(f"\n[red]{rich_escape(report.missing_part)} The metrics are those of this file alone.[/red]",
+                      highlight=False)
+    if fail_on_regression and not report.passed:
         raise typer.Exit(code=1)
 
 
@@ -1849,7 +1860,8 @@ def diff(
     checks and for diagnosing setup drift between recordings (a topic
     silently dropped, a frequency change of 10% or more, a duration
     mismatch). It reads both bags to their end, about a second per GB, and
-    fails for one with a damaged part, naming the seconds that are damaged.
+    fails for one with a damaged part, naming the seconds that are damaged,
+    or a split recording with a file missing, naming the file.
 
     With **--json** you get a machine-readable structured diff (the same
     shape the dashboard's /api/diff endpoint returns); with
@@ -1866,12 +1878,15 @@ def diff(
           resurrector diff baseline.mcap candidate.mcap --fail-on-change
     """
     from resurrector.cli.formatters import print_diff
-    from resurrector.core.bag_diff import diff_bags
+    from resurrector.core.bag_diff import diff_bags, read_whole
+    from resurrector.ingest.scanner import say_missing
 
+    for b in (bag1, bag2):
+        say_missing(b, log=False)  # the error names it
     opened = [_try_bag(b) for b in (bag1, bag2)]
     if not all(bf for bf, _ in opened):
-        # Say what's wrong with both, also when one opens and has a damaged part.
-        whys = [why or _try_bag(b, lambda bf: bf._parser.read_through())[1] for b, (_, why) in zip((bag1, bag2), opened)]
+        # Say what's wrong with both, also when one opens and isn't all there.
+        whys = [why or _try_bag(b, lambda bf: read_whole([b]))[1] for b, (_, why) in zip((bag1, bag2), opened)]
         raise _stop("\n".join(dict.fromkeys(filter(None, whys))))
     meta1, meta2 = (bf.metadata for bf, _ in opened)
     result = diff_bags(bag1, bag2)
@@ -2180,7 +2195,7 @@ def contract_check(
 
     Reports every violation (missing topic, a topic with no messages, wrong
     type, rate out of range or too few messages for a rate, missing TF
-    frame). It reads the whole bag, about a second per GB, and one with a
+    frame, a split recording with a file missing). It reads the whole bag, about a second per GB, and one with a
     damaged part fails. With --fail-on-violation it's a CI gate: exit 1 on a violation.
     A contract that can't be used (missing, not valid JSON/YAML, an unknown
     key such as a misspelled rule, a rate that isn't a number) is a one-line
@@ -2959,7 +2974,7 @@ def _utc(value):
 def _version_text(v: dict) -> str:
     """``v1``, or ``v1 (2 of 5 bags missing)`` for one that can't be exported as it is, and why."""
     total = len(set(v["bags"]))
-    lost = [f"{len(v[state])} of {total} bag{'' if total == 1 else 's'} {state}" for state in ("missing", "changed") if v[state]]
+    lost = [f"{len(v[state])} of {total} bag{'' if total == 1 else 's'} {state}" for state in ("missing", "changed", "incomplete") if v[state]]
     if v["problem"]:
         lost.append(f"can't be exported: {rich_escape(v['problem'])}")
     return rich_escape(v["version"]) + (f" [yellow]({', '.join(lost)})[/yellow]" if lost else "")
