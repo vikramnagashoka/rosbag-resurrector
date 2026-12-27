@@ -34,6 +34,7 @@ from resurrector.core.contract import Contract, check_contract
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, UnreadableBagError
 from resurrector.core.invocation import command_line
 from resurrector.core.qc import run_qc
+from resurrector.core.trim import trim_to_mcap
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.scanner import scan_path
@@ -425,6 +426,58 @@ def test_a_record_of_a_damaged_type_is_missed_without_an_index(tmp_path, monkeyp
         with pytest.raises(DamagedBagError, match="its index counts [0-9,]+ messages of /[a-z]+ and leads to"):
             read()
     assert BagFrame(good)["/a"].to_polars().height == 800
+
+
+def chunk_times(path, start=lambda t: t, end=lambda t: t):
+    """Change the times in the header of a middle chunk; the real ones, in seconds from the start."""
+    data, at, found = bytearray(path.read_bytes()), 8, []
+    while at < len(data) - 8:
+        if data[at] == 0x06:
+            found.append(at + 9)
+        at += 9 + struct.unpack_from("<Q", data, at + 1)[0]
+    at = found[len(found) // 2]
+    was = struct.unpack_from("<QQ", data, at)
+    struct.pack_into("<QQ", data, at, start(was[0]), end(was[1]))
+    path.write_bytes(bytes(data))
+    return tuple((t - START) / 1e9 for t in was)
+
+
+HALF, FAR = 5 * 10**8, 2**37
+
+
+@pytest.mark.parametrize("compression", CODECS)
+@pytest.mark.parametrize("wrong", [{"start": lambda t: t + HALF}, {"end": lambda t: t - HALF},
+                                   {"start": lambda t: t + FAR}, {"end": lambda t: t - FAR}],
+                         ids=["starts later", "ends earlier", "starts after its end", "ends before its start"])
+def test_wrong_times_in_a_chunks_header_without_an_index(tmp_path, compression, wrong):
+    """Nothing else says where its messages are. Would catch: a time range that
+    lacks half a second, and rows out of the order of time, without a word."""
+    path = write_bag(tmp_path / "run.mcap", compression=compression, chunk_size=15000, index_types=IndexType.NONE)
+    first, last = chunk_times(path, **wrong)
+    bf = BagFrame(path)
+    part = bf.time_slice(first - 0.1, last + 0.1)
+    for read in (bf["/a"].to_polars, bf["/b"].to_polars, part["/a"].to_polars, lambda: list(part["/b"].iter_messages()),
+                 lambda: part.sync(["/a", "/b"]), bf.health_report, part.health_report,
+                 lambda: bf.export(output=str(tmp_path / "out")), lambda: diff_bags(path, path),
+                 lambda: trim_to_mcap(path, tmp_path / "part.mcap", first - 0.1, last + 0.1)):
+        with pytest.raises(DamagedBagError, match="its header has other times than its messages") as e:
+            read()
+        assert (e.value.start_sec, e.value.end_sec) == pytest.approx((first, last), abs=0.002)
+    said = tools.call("health_check", {"bag": str(path)})
+    assert "other times than its messages" in json.dumps(said)
+    # What the error says to do: read beside it.
+    for a, b, rows in ((0, first, first * 100), (last + 0.002, None, 799 - last * 100)):
+        assert BagFrame(path).time_slice(a, b)["/a"].to_polars().height == round(rows)
+
+
+@pytest.mark.parametrize("wrong", [{"start": lambda t: t - FAR}, {"end": lambda t: t + FAR},
+                                   {"start": lambda t: 0, "end": lambda t: 0}],
+                         ids=["starts earlier", "ends later", "not given"])
+def test_chunk_times_that_leave_out_no_message(tmp_path, wrong):
+    path = write_bag(tmp_path / "run.mcap", chunk_size=15000, index_types=IndexType.NONE)
+    good = BagFrame(path)["/a"].to_polars()
+    chunk_times(path, **wrong)
+    assert BagFrame(path)["/a"].to_polars().equals(good)
 
 
 @pytest.mark.parametrize("compression", CODECS)

@@ -49,7 +49,7 @@ import sys
 import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import repeat
 from operator import itemgetter
 from typing import IO, Callable, Iterable, Iterator, Mapping, NamedTuple
@@ -379,8 +379,7 @@ def _iterate(
     wanted = None if channel_ids is None else frozenset(channel_ids)
     chunks = [
         ci for ci in _chunks(f, summary)
-        if (start_time is None or ci.message_end_time >= start_time)
-        and (end_time is None or ci.message_start_time < end_time)
+        if (_in_range(ci, start_time, end_time) or ci.message_start_time > ci.message_end_time)
         and (wanted is None or not wanted.isdisjoint(ci.message_index_offsets))
     ]
     if file_order:
@@ -402,8 +401,13 @@ def _iterate(
     checked: set[int] = vars(summary).setdefault("checked_chunks", set())  # by file offset
 
     def load(ci) -> list[_Entry]:
-        entries = _read_chunk(fd, ci, wanted, start_time, end_time, prefix, not file_order,
-                              ci.chunk_start_offset in checked)
+        try:
+            entries = _read_chunk(fd, ci, wanted, start_time, end_time, prefix, not file_order,
+                                  ci.chunk_start_offset in checked)
+        except _BadChunk as e:
+            if _in_range(e.ci, start_time, end_time):
+                raise
+            return []
         checked.add(ci.chunk_start_offset)
         return entries
 
@@ -491,7 +495,7 @@ def damaged_parts(
             if n := len(_read_chunk(fd, ci, None, None, None, prefix, sort=False)):
                 readable, run = readable + n, None
         except _BadChunk as e:
-            why, first, last = [str(e)], ci.message_start_time, ci.message_end_time
+            why, first, last = [str(e)], e.ci.message_start_time, e.ci.message_end_time
             if run:  # nothing reads in between
                 why, first, last = list(dict.fromkeys(run[0] + why)), run[1], max(run[2], last)
                 parts.pop()
@@ -782,6 +786,11 @@ def _merge(chunks: list, read) -> Iterator[_Entry]:
             heapq.heappush(heap, (e[0], offset, e[1], entries, k))
 
 
+def _in_range(ci, start_time: int | None, end_time: int | None) -> bool:
+    return ((start_time is None or ci.message_end_time >= start_time)
+            and (end_time is None or ci.message_start_time < end_time))
+
+
 def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=True, checked=False) -> list[_Entry]:
     """One chunk's wanted messages, by (log_time, position), or by position if not ``sort``.
 
@@ -796,16 +805,27 @@ def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=Tru
         why = str(e) if isinstance(e, _Unreadable) else "its bytes don't parse"
         raise _BadChunk(ci, why) from e
 
+    # (log_time, position) is unique within a chunk, so tuple order never reaches
+    # the data. Near-linear: recordings are almost always already in order.
+    if sort:
+        entries.sort()
+    if not entries:
+        return entries
+    last = entries[-1][0] if sort else max(map(_TIME, entries))
+    if not ci.message_index_length and not isinstance(ci, _Span):
+        # No checksum covers the times in a chunk's header, which are what reads go by without an index.
+        first = entries[0][0] if sort else min(map(_TIME, entries))
+        start, end = ci.message_start_time, ci.message_end_time
+        if not start <= first <= last <= end and (start or end):  # both 0: a writer that leaves them out
+            times = [e[0] for e in _chunk_entries(fd, ci, None, checked=True)]  # the other channels' too
+            raise _BadChunk(replace(ci, message_start_time=min(times), message_end_time=max(times)),
+                            "its header has other times than its messages")
     if start_time is not None or end_time is not None:
         entries = [
             e for e in entries
             if (start_time is None or e[0] >= start_time) and (end_time is None or e[0] < end_time)
         ]
-    # (log_time, position) is unique within a chunk, so tuple order never reaches
-    # the data. Near-linear: recordings are almost always already in order.
-    if sort:
-        entries.sort()
-    if entries and (entries[-1] if sort else max(entries))[0] >= TIME_LIMIT:
+    if last >= TIME_LIMIT and any(e[0] >= TIME_LIMIT for e in entries):
         raise _BadTime(entries)
     return entries
 

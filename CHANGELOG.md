@@ -335,7 +335,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - A damaged bag is reported with the seconds it affects. `scan` indexes one
   that reads in part, and `list` and the dashboard mark it. A read of some
   topics of an uncompressed bag checks its checksums too. A missing message
-  or a changed time is found in bags without checksums as well, and a cut or
+  or a changed time is found in bags without checksums as well, wrong times
+  in a chunk's header in files without an index, and a cut or
   damaged `.db3` says so.
 - Camera topics in a video codec (H.264, H.265) are refused with the reason.
 - Trimmed MCAP files start with the latest latched messages, so `/tf_static`
