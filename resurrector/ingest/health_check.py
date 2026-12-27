@@ -55,6 +55,7 @@ from resurrector.core.bag_text import length_text, rate_text, time_text
 from resurrector.core.units import at_most, ms_to_ns, number, sec_to_ns
 from resurrector.ingest.clock import Clock, undo_in
 from resurrector.ingest.pace import FAR_NS as _FAR_NS
+from resurrector.ingest.pace import SHORTEST_PERIOD_NS as _SHORTEST_PERIOD_NS
 from resurrector.ingest.pace import Counts, Pauses, Stretch, Tally, at_the_same_time, pace_of
 from resurrector.ingest.pace import sent_every, typical_interval  # noqa: F401 (for callers from before 0.10)
 
@@ -482,6 +483,9 @@ class TopicHealthState:
     # How many messages came when, whatever the pace: see _judge_by_count.
     tally: Tally = field(default_factory=Tally)
     by_count: bool = False  # whether _judge_by_count is done
+    bursts: bool = False  # and found that they come many at a time, with no steady rate
+    maybe_lost: float = 0.0  # this share of them is missing, unless they come many at a time
+    larger: int = 0  # sends of more messages than ``each``, if every one should have as many
     pauses: Pauses | None = None
     usually: float = 0.0  # how many messages come at a time, usually and not on average
 
@@ -705,7 +709,7 @@ def _sends(state: TopicHealthState, times: np.ndarray, final: bool) -> np.ndarra
     has as many (``whole``), counts what the others lack."""
     t = np.sort(np.concatenate([state.held, times]))
     ready = len(t) if final else max(0, len(t) - max(16, 2 * math.ceil(state.each)))  # the newest may be out of order
-    t, state.held = t[:ready], t[ready:]
+    t, state.held = t[:ready], t[ready:].copy()
     if not ready:
         return t
     begins = np.flatnonzero(np.diff(t, prepend=state.send[1] if state.send else t[0] - _FAR_NS) > state.together_ns)
@@ -736,6 +740,7 @@ def _sends(state: TopicHealthState, times: np.ndarray, final: bool) -> np.ndarra
 
 def _end_send(state: TopicHealthState, first: int, last: int, n: int) -> None:
     state.ends[first] = last
+    state.larger += state.whole and state.each < n < 2 * state.most
     # The recording may begin within one.
     if state.whole and n < state.each and first != state.first_ts:
         state.missing += int(state.each) - n
@@ -779,21 +784,25 @@ def _judge_by_count(state: TopicHealthState, topic: str, config: HealthConfig, s
             state.usually = at_a_time.rate
             _add_changes(state, at_a_time.fewer, at_a_time.more, config)
     in_steps, pauses = False, None if stalls_ns < np.inf else state.tally.pauses(_outage_ns(state, config))
-    if pauses and state.counted and not pauses.even:
-        pauses = None  # those of several nodes
-    many_at_a_time = False
+    if state.together_ns or pauses and state.counted and not pauses.even:
+        pauses = None  # those of several nodes, or of one that sends in batches
+    many_at_a_time, maybe_lost = False, 0.0
     if not state.counted:
         if uneven := _uneven(state, topic, between_silences=True):
             in_steps = uneven == _in_steps(state) if state.steps_ns else False
-        elif state.together_ns:
-            return
-        elif not pauses:
-            many_at_a_time = state.tally.many_at_a_time(state.interval_ns)  # as of several nodes that each do
-            if not many_at_a_time:
+        elif not pauses or state.interval_ns < _SHORTEST_PERIOD_NS:
+            # The sample was wrong, if most of the time more came than it says, or more at a time.
+            if state.fast_ns <= 0.8 * _own_span(state) and state.larger <= max(2, 0.01 * state.dated / state.each):
+                maybe_lost = state.tally.many_at_a_time(state.interval_ns, state.each, _outage_ns(state, config), state.nodes)
+            many_at_a_time = maybe_lost is not None
+            if many_at_a_time:
+                pauses = None
+            elif not pauses:
                 return
     found = state.tally.judge(state.interval_ns if state.counted else None, pauses, config.gap_multiplier, least,
-                              _outage_ns(state, config), stalls_ns)
-    if found is None or not (state.counted or pauses or found.steady):
+                              _outage_ns(state, config), stalls_ns, many_at_a_time)
+    if found is None or not (state.counted or pauses or (found.steady_batches if many_at_a_time else found.steady)):
+        state.bursts = many_at_a_time and not maybe_lost
         return
     # Or it comes in bursts, or all topics were silent then: that isn't known yet.
     if many_at_a_time and sum(s.end - s.start for s in found.silences) > 0.5 * _own_span(state):
@@ -801,7 +810,7 @@ def _judge_by_count(state: TopicHealthState, topic: str, config: HealthConfig, s
     if not state.counted:
         state.counted, state.in_turn, state.lost_of, state.uneven, state.together_ns = True, None, None, 0.0, 0.0
         state.steps_ns, state.unsure, state.usually = state.steps_ns if in_steps else None, False, 0.0
-    state.pauses = pauses
+    state.pauses, state.maybe_lost = pauses, maybe_lost or 0.0
     state.interval_ns, state.each = found.usual_ns, found.rate * found.usual_ns
     state.steady_from = state.first_ts
     state.missing, state.lacking, state.gaps, state.drops = 0, 0.0, _Largest(), _Largest()
@@ -814,8 +823,9 @@ def _judge_by_count(state: TopicHealthState, topic: str, config: HealthConfig, s
         if missing > late or length > window:
             state.gaps.add(length, start, end, missing - late,
                            min(length, (missing - late + 1) / found.rate) if late else length)
-    state.gaps.count += found.more_silences[0]
-    state.missing += found.more_silences[1]
+    if state.gaps.count:  # else what came late made up for each of them, and does for the shorter ones
+        state.gaps.count += found.more_silences[0]
+        state.missing += found.more_silences[1]
     _add_changes(state, found.fewer, found.more, config)
 
 
@@ -1006,7 +1016,7 @@ def _check_intervals(state: TopicHealthState, config: HealthConfig, final: bool)
     if judged[k] > state.longest[0] or not state.longest[1]:
         state.longest = (int(judged[k]), int(t[k]))
     state.earlier = np.concatenate([state.earlier, t[max(0, stop - 2):stop]])[-2:]
-    state.pending = t[stop:]
+    state.pending = t[stop:].copy()  # not a view, which keeps all of ``t``
 
 
 def _count_steady(state: TopicHealthState, judged: np.ndarray, final: bool) -> None:
@@ -1016,7 +1026,7 @@ def _count_steady(state: TopicHealthState, judged: np.ndarray, final: bool) -> N
     Of a few events, half are that much alike by chance: those have to be more so."""
     d = np.concatenate([state.uncounted, judged])
     whole = len(d) // BLOCK_MESSAGES * BLOCK_MESSAGES
-    groups, state.uncounted = [d[:whole].reshape(-1, BLOCK_MESSAGES)], d[whole:]
+    groups, state.uncounted = [d[:whole].reshape(-1, BLOCK_MESSAGES)], d[whole:].copy()
     if final and whole < len(d):
         groups.append(d[whole:].reshape(1, -1))
         state.uncounted = d[:0]
@@ -1382,7 +1392,7 @@ def _uneven(state: TopicHealthState, topic: str, *, between_silences: bool = Fal
     span, count = _own_span(state), state.dated
     if span <= _ONE_BURST_NS:
         return f"All {count} messages came within {_ms(span)}"
-    if state.outages >= 5 and state.outage_ns > 0.5 * span and count <= 20 * (state.outages + 1):
+    if state.bursts or state.outages >= 5 and state.outage_ns > 0.5 * span and count <= 20 * (state.outages + 1):
         if state.steps_ns is not None:
             return _in_steps(state)
         bursts = state.outages + 1
@@ -1690,6 +1700,10 @@ def _two_ways(state: TopicHealthState) -> _TwoWays | None:
         of, share = state.lost_of
         return _TwoWays(f"Up to {of} messages come at a time, {of * (1 - share):.3g} on average: either {share:.0%} of them "
                         "were lost, or the number sent varies", share, "the number it sends varies")
+    if state.maybe_lost:
+        return _TwoWays(f"Between its messages is time for ~{state.maybe_lost / (1 - state.maybe_lost):.0%} more: either they "
+                        "were lost, or several nodes publish on it, one of them many messages at a time", state.maybe_lost,
+                        "one of several nodes sends many at a time")
     if state.counted and state.steps_ns:
         sent = _own_span(state) / state.steps_ns
         return _TwoWays(_in_steps(state), max(0.0, 1 - state.dated / sent), "it only publishes now and then")

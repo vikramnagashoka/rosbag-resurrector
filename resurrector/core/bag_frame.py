@@ -1048,10 +1048,6 @@ class BagFrame:
         if cached is not None:
             return cached
 
-        # The usual interval and size of the bigger topics, from the index;
-        # a smaller one is judged by all its messages.
-        sampled = self._parser.sampled_timing(self._start_ns, self._end_ns, progress, self.metadata.topics) if any(
-            t.message_count > EXACT_MESSAGES for t in self.metadata.topics) else {}
         nodes = self._parser.publishers()
         earlier, later = _in_the_files_around(self._parser.path, self._recorded.topics)
         start, end = self._window_ns
@@ -1068,8 +1064,11 @@ class BagFrame:
                 begins_ns=start if ti.name in earlier or before and first is not None else None,
                 ends_ns=end if ti.name in later or after and last is not None else None,
             )
-            if ti.name in sampled:
-                state.judge_by(*sampled[ti.name])
+        # The usual interval and size of the bigger topics, from the index;
+        # a smaller one is judged by all its messages.
+        if any(t.message_count > EXACT_MESSAGES for t in self.metadata.topics):
+            for topic, sample in self._parser.iter_samples(self._start_ns, self._end_ns, progress, self.metadata.topics):
+                states[topic].judge_by(*sample)
         clock = Clock(ms_to_ns(config.out_of_order_error_min_ms))
 
         def last_of(topic: str) -> int | None:

@@ -341,8 +341,8 @@ class _Windows:
     def __init__(self, windows: list[tuple[int, int]], ranges: list[tuple[int, int]]) -> None:
         self.windows, self.ranges, self.n = windows, ranges, 0
         self.times, self.sizes = array("q"), array("q")
-        self.by_time: list[list] = [[] for _ in windows]
-        self.by_count: list[list] = [[] for _ in ranges]
+        self.by_time = [fast_mcap.Timing(_MOST // len(windows)) for _ in windows]
+        self.by_count = [fast_mcap.Timing(last - first) for first, last in ranges]
 
     def add(self, time: int, size: int) -> None:
         self.times.append(time)
@@ -353,13 +353,13 @@ class _Windows:
     def sort_in(self) -> None:
         t, size = np.array(self.times, np.int64), np.array(self.sizes, np.int64)
         del self.times[:], self.sizes[:]
-        for parts, (lo, hi) in zip(self.by_time, self.windows):
-            if sum(len(p[0]) for p in parts) < _MOST and len(at := np.flatnonzero((t >= lo) & (t <= hi))):
-                parts.append((t[at], size[at]))
-        for parts, (first, last) in zip(self.by_count, self.ranges):
+        for timing, (lo, hi) in zip(self.by_time, self.windows):
+            if timing.n < _MOST and len(at := np.flatnonzero((t >= lo) & (t <= hi))):
+                timing.add(t[at], size[at])
+        for timing, (first, last) in zip(self.by_count, self.ranges):
             if first < self.n + len(t) and last > self.n:
                 part = slice(max(0, first - self.n), last - self.n)
-                parts.append((t[part], size[part]))
+                timing.add(t[part], size[part])
         self.n += len(t)
 
 
@@ -818,19 +818,31 @@ class MCAPParser:
         over its length, from the message index or, if that can't be used, from the messages.
         How the file is cut into chunks makes no difference. ``topics``: what each has in that
         time, if that isn't all of the bag."""
+        return dict(self.iter_samples(start_time_ns, end_time_ns, progress, topics))
+
+    def iter_samples(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+        progress: Callable[[int], None] | None = None, topics: Iterable[TopicInfo] | None = None,
+    ) -> Iterator[tuple[str, tuple[list[np.ndarray], np.ndarray]]]:
+        """:meth:`sampled_timing` one topic after the other, for a bag with 1000 of them."""
         windows, ranges = _windows(self._infos().values() if topics is None else topics)
         if not windows:
-            return {}
+            return
+        found = None
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
             if summary.chunk_indexes and fast_mcap.can_read(summary):
                 with suppress(ValueError, KeyError, struct.error):  # a damaged index: read the messages
-                    found = fast_mcap.timing_in_windows(f, summary, windows, _MOST)
-                    if silent := {t: ranges[t] for t, parts in found.items() if not _enough(parts)}:
-                        found |= fast_mcap.timing_by_count(
+                    by_time = fast_mcap.timing_in_windows(f, summary, windows, _MOST)
+                    if silent := {t: ranges[t] for t, parts in by_time.items()
+                                  if len(ranges[t]) > 1 and not _enough(parts)}:
+                        by_time |= fast_mcap.timing_by_count(
                             f, summary, silent, start_time_ns or 1, end_time_ns or fast_mcap.TIME_LIMIT)
-                    return {t: _runs_of(parts) for t, parts in found.items()}
-        return self._timing_by_reading(windows, ranges, start_time_ns, end_time_ns, progress)
+                    found = by_time
+        if found is None:
+            found = self._timing_by_reading(windows, ranges, start_time_ns, end_time_ns, progress)
+        for topic in list(found):
+            yield topic, _runs_of(found.pop(topic))
 
     def interval_runs(self, topic: str) -> list[np.ndarray]:
         """Intervals between messages of ``topic`` over the whole bag, in runs: all of a small
@@ -876,9 +888,9 @@ class MCAPParser:
     def _timing_by_reading(
         self, windows: dict, ranges: dict, start_time_ns: int | None, end_time_ns: int | None,
         progress: Callable[[int], None] | None = None,
-    ) -> dict[str, tuple[list[np.ndarray], np.ndarray]]:
-        """:meth:`sampled_timing` in one pass over the messages, for a file whose
-        index can't be used. It ends where the bag is damaged."""
+    ) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
+        """The times and sizes for :meth:`iter_samples` in one pass over the messages, for a
+        file whose index can't be used. It ends where the bag is damaged."""
         found = {topic: _Windows(windows[topic], ranges[topic]) for topic in windows}
         try:
             for n, (topic, t, size, _) in enumerate(self.iter_timing(start_time_ns, end_time_ns)):
@@ -891,8 +903,8 @@ class MCAPParser:
         out = {}
         for topic, w in found.items():
             w.sort_in()
-            by_time, by_count = ([fast_mcap.joined(p) for p in parts if p] for parts in (w.by_time, w.by_count))
-            out[topic] = _runs_of(by_time if _enough(by_time) else by_count)
+            by_time, by_count = ([p.arrays() for p in own if p.n] for own in (w.by_time, w.by_count))
+            out[topic] = by_time if _enough(by_time) else by_count
         return out
 
     def publishers(self) -> dict[str, int]:

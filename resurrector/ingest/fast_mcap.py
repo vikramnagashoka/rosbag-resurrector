@@ -580,6 +580,31 @@ def read_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
     return times
 
 
+class Timing:
+    """Log times and payload sizes, in room for about ``room`` of them: with an array for each chunk,
+    or one that grows, the samples of 1000 topics take several times as much memory."""
+
+    __slots__ = ("room", "n", "_kept")
+
+    def __init__(self, room: int) -> None:
+        self.room, self.n, self._kept = room, 0, None
+
+    def add(self, times, sizes) -> None:
+        import numpy as np
+
+        end = self.n + len(times)
+        if self._kept is None or end > self._kept.shape[1]:
+            kept = np.empty((2, max(end, self.room if self._kept is None else 2 * self.n)), dtype=np.int64)
+            if self.n:
+                kept[:, :self.n] = self._kept[:, :self.n]
+            self._kept = kept
+        self._kept[0, self.n:end], self._kept[1, self.n:end] = times, sizes
+        self.n = end
+
+    def arrays(self) -> tuple:
+        return tuple(self._kept[:, :self.n])
+
+
 def timing_in_windows(
     f: IO[bytes], summary, windows: dict[str, list[tuple[int, int]]], limit: int,
 ) -> dict[str, list[tuple]]:
@@ -596,8 +621,7 @@ def timing_in_windows(
     ids: dict[str, set[int]] = {}
     for cid, ch in summary.channels.items():
         ids.setdefault(ch.topic, set()).add(cid)
-    found = {topic: [[] for _ in spans] for topic, spans in windows.items()}
-    counted = {topic: [0] * len(spans) for topic, spans in windows.items()}
+    found = {topic: [Timing(limit // len(spans)) for _ in spans] for topic, spans in windows.items()}
     wanted: dict[int, dict[str, list[int]]] = {}  # which windows a chunk is in: a chunk is read once for all topics
     for topic, spans in windows.items():
         for k, (lo, hi) in enumerate(spans):
@@ -606,7 +630,7 @@ def timing_in_windows(
                     wanted.setdefault(i, {}).setdefault(topic, []).append(k)
     for i, here in sorted(wanted.items()):
         here = {topic: left for topic, ks in here.items()
-                if (left := [k for k in ks if counted[topic][k] < limit])}
+                if (left := [k for k in ks if found[topic][k].n < limit])}
         if not here:
             continue
         index = _chunk_index(f.fileno(), summary, chunks[i], here)
@@ -615,9 +639,8 @@ def timing_in_windows(
             for k in ks:
                 lo, hi = windows[topic][k]
                 inside = np.flatnonzero((t >= lo) & (t <= hi))[:limit]
-                found[topic][k].append((t[inside], size[inside]))
-                counted[topic][k] += len(inside)
-    return {topic: [joined(parts) for parts in runs if parts] for topic, runs in found.items()}
+                found[topic][k].add(t[inside], size[inside])
+    return {topic: [timing.arrays() for timing in own if timing.n] for topic, own in found.items()}
 
 
 def timing_by_count(
@@ -627,7 +650,7 @@ def timing_by_count(
     counted from the topic's first one in ``[start_time, end_time)`` in the order they were
     written, for topics that are silent most of the time. Raises what :func:`timing_in_windows` does."""
     ids = {cid: ch.topic for cid, ch in summary.channels.items() if ch.topic in ranges}
-    found: dict[str, list[list]] = {topic: [[] for _ in numbers] for topic, numbers in ranges.items()}
+    found = {topic: [Timing(last - first) for first, last in numbers] for topic, numbers in ranges.items()}
     counted = dict.fromkeys(ranges, 0)
     for ci in sorted(summary.chunk_indexes, key=lambda ci: ci.chunk_start_offset):
         if ci.message_end_time < start_time or ci.message_start_time >= min(end_time, TIME_LIMIT):
@@ -639,19 +662,12 @@ def timing_by_count(
         for topic, (t, size) in _chunk_index(f.fileno(), summary, ci, here).items():
             inside, n = (t >= start_time) & (t < end_time), counted[topic]
             t, size = t[inside], size[inside]
-            for parts, (first, last) in zip(found[topic], ranges[topic]):
+            for timing, (first, last) in zip(found[topic], ranges[topic]):
                 if first < n + len(t) and last > n:
                     part = slice(max(0, first - n), last - n)
-                    parts.append((t[part], size[part]))
+                    timing.add(t[part], size[part])
             counted[topic] += len(t)
-    return {topic: [joined(parts) for parts in runs if parts] for topic, runs in found.items()}
-
-
-def joined(parts: list[tuple]) -> tuple:
-    """These arrays of times and sizes as one of each."""
-    import numpy as np
-
-    return tuple(np.concatenate(p) for p in zip(*parts))
+    return {topic: [timing.arrays() for timing in own if timing.n] for topic, own in found.items()}
 
 
 def topic_times(

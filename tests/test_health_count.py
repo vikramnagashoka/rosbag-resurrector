@@ -16,7 +16,9 @@ from resurrector.agent import tools
 from resurrector.cli.main import app
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.contract import infer_contract
-from resurrector.ingest.health_check import HealthConfig, Severity
+from resurrector.ingest.fast_mcap import Timing
+from resurrector.ingest.health_check import HealthChecker, HealthConfig, Severity, TopicHealthState, update_state
+from resurrector.ingest.pace import Counts, Tally
 from tests.test_health_detection import FILES, SEC, T0, every, found, report, silent, write_bag
 from tests.test_health_loss import in_blocks, in_one_go, jitter, lossy
 from tests.test_health_patterns import mixed, nodes, one, severities, warned
@@ -117,6 +119,68 @@ class TestBatches:
                 assert abs(of - n) <= 1 and lost / 100 == pytest.approx(share, abs=0.08), (seed, th.issues)
 
 
+def among(parts, seed: int) -> np.ndarray:
+    """Nodes on one topic, each of which sends ``k`` messages ``hz`` times a second, ``apart`` seconds from one to the next."""
+    return np.sort(np.concatenate([batches(hz, k, 100 * seed + i, apart) for i, (hz, k, apart) in enumerate(parts)]))
+
+
+class TestBatchesAmongOtherNodes:
+    """A node that sends many messages at a time, on a topic that others send on, too."""
+
+    MIXES = {
+        "slow batch, fast node": [(1, 64, 5e-6), (50, 1, 0)],
+        "fast batch, slow node": [(20, 30, 1e-5), (1, 1, 0)],
+        "two batches": [(5, 100, 1e-6), (30, 10, 1e-4)],
+        "batch and three nodes": [(2, 100, 9e-6), (10, 1, 0), (20, 1, 0), (5, 1, 0)],
+        "batches of two rates": [(10, 64, 2e-5), (1, 100, 3e-4)],
+    }
+
+    @pytest.mark.parametrize("mix", MIXES)
+    def test_are_fine_until_all_stop(self, mix):
+        """Would catch: "99.8% of the messages are missing" of a healthy topic, as if the time between two messages of
+        a batch were the topic's interval; or score 100 for 3 s of silence, or a topic that is dead after 36 s."""
+        for seed in SEEDS:
+            t = among(self.MIXES[mix], seed)
+            assert not warned(one(t)), (seed, one(t).issues)
+            for harmed in (silent(t, 20, 25), t[t < T0 + 36 * SEC]):
+                assert warned(one(harmed)), (seed, one(harmed).issues)
+
+    @pytest.mark.parametrize("parts, share", [([(1, 100, 5e-3), (5, 1, 0)], 48), ([(5, 30, 4e-3), (20, 1, 0)], 33)])
+    def test_that_take_most_of_the_time_can_be_loss(self, parts, share):
+        """Would catch: "Gap of 201.9ms detected (~39 missing messages)" a hundred times over, ERROR, score 51,
+        of a topic that lacks nothing."""
+        for seed in SEEDS:
+            t = among(parts, seed)
+            th = one(t)
+            assert th.score == 99 and [i.severity for i in warned(th)] == [Severity.WARNING], (seed, th.issues)
+            more = int(re.search(r"time for ~(\d+)% more: either they were lost, or several nodes", warned(th)[0].message)[1])
+            assert 100 * more / (100 + more) == pytest.approx(share, abs=4), (seed, th.issues)
+            assert Severity.ERROR in severities(one(silent(t, 20, 25))), seed
+            one_node = TopicHealthState(nodes=1)  # then it can't be that
+            for x in t.tolist():
+                update_state(one_node, "/a", x, 100, HealthConfig())
+            th = HealthChecker().run_streaming({"/a": one_node}, T0, T0 + 60 * SEC).topic_scores["/a"]
+            assert Severity.ERROR in severities(th), (seed, th.issues)
+
+    @pytest.mark.parametrize("hz, k, apart", [(10, 30, 1e-5), (50, 10, 1e-5), (1, 64, 1e-3), (100, 5, 1e-6)])
+    def test_that_come_exactly_on_time_are_fine_too(self, hz, k, apart):
+        """As in a simulation. Would catch: ERROR, as pauses that are all as long as each other are some
+        multiple of any interval."""
+        t = np.sort(np.concatenate([(every(hz, 60)[:, None] + (np.arange(k) * apart * SEC).astype(np.int64)).ravel(),
+                                    every(7, 60, 0.0123)]))
+        assert not warned(one(t)), one(t).issues
+        assert Severity.ERROR in severities(one(silent(t, 20, 30))), one(silent(t, 20, 30)).issues
+
+    @pytest.mark.parametrize("k, apart, hz, share, seed", [(75, 3e-6, 12.9, 0.5, 11), (75, 1e-5, 12.9, 0.5, 11),
+                                                           (40, 1e-5, 13, 0.4, 8)])
+    def test_with_none_missing_from_the_longest_silences(self, k, apart, hz, share, seed):
+        """Would catch: a TypeError, when messages that came late made up for every silence that is
+        listed, and there are more that aren't."""
+        batch = (every(3, 20)[:, None] + (np.arange(k) * apart * SEC).astype(np.int64)).ravel()
+        t = lossy(np.sort(np.concatenate([batch, jitter(every(hz, 20), 10 / hz, seed)])), share, seed)
+        assert in_blocks(t).topic_scores["/a"].score >= 99
+
+
 class TestTracker:
     @pytest.mark.parametrize("hz, low, high", [(30, 1, 4), (30, 4, 8), (30, 6, 12), (10, 8, 20), (30, 6, 7)])
     def test_whose_objects_come_and_go_is_fine_until_it_stops(self, hz, low, high):
@@ -201,6 +265,13 @@ class TestLate:
 
 
 class TestRegularPauses:
+    @pytest.mark.parametrize("k", [24, 40, 64])
+    def test_of_a_tenth_of_the_time_after_many_messages(self, k):
+        """Would catch: 94 for a node that sends 2400 messages a second, 24 at a time, as if every 25th to 27th were lost."""
+        for seed in SEEDS:
+            th = one(batches(100, k, seed, 0.9 / 100 / k))
+            assert th.score >= 99, (seed, th.issues)
+
     def test_of_one_topic_can_be_how_it_sends(self):
         """The same 20 of every 100 messages gone: one point and both readings. Would catch: an ERROR at 80."""
         for seed in SEEDS:
@@ -291,3 +362,47 @@ class TestEverywhere:
         # Would catch: "/batch has silences in b.mcap: 641.0 Hz over the bag, 1093.9 Hz without them".
         [note] = infer_contract([bag]).notes
         assert note.startswith("/holes has silences") and "100.0 Hz without them" in note
+
+
+class TestCounting:
+    """The counts themselves, for which it can't matter how the messages come in."""
+
+    def test_in_any_blocks(self):
+        """Would catch: a silence at the edge of a block that is counted twice, or by its first half."""
+        for seed in range(20):
+            rng = np.random.default_rng(seed)
+            t = T0 + np.cumsum(10 ** rng.uniform(2, 9, 6000)).astype(np.int64)
+            tallies = []
+            for sizes in (np.full(6000, 128), rng.integers(1, 700, 6000), [6000]):
+                tallies.append(tally := Tally())
+                for part in np.split(t, np.cumsum(sizes)[np.cumsum(sizes) < 6000]):
+                    tally.add(part)
+                tally.add(t[:0], final=True)
+            for other in tallies[1:]:
+                assert np.array_equal(tallies[0].silences(0), other.silences(0)), seed
+                assert np.array_equal(tallies[0].lengths, other.lengths) and np.array_equal(tallies[0].after_short, other.after_short)
+                assert np.array_equal(tallies[0].eras[0].n, other.eras[0].n)
+                assert tallies[0].time == pytest.approx(other.time)
+
+    @pytest.mark.parametrize("many", [1, 255, 256, 65_535, 65_536, 200_000])
+    def test_any_number_in_one_piece(self, many):
+        """Would catch: 256 messages in a piece of time that are none, as in a counter of one byte."""
+        counts = Counts(T0)
+        for part in np.array_split(np.full(many, T0 + 5 * SEC), 7):
+            if len(part):
+                counts.add(part)
+        assert int(counts.n.sum()) == int(counts.n.max()) == many
+        counts.add(np.array([T0 + 86_400 * SEC]))  # pieces are joined
+        assert int(counts.n.sum()) == many + 1
+        for part in np.array_split(np.full(many, T0 + 86_400 * SEC), 7):
+            if len(part):
+                counts.add(part)
+        assert int(counts.n.sum()) == 2 * many + 1
+
+    def test_samples_of_more_messages_than_there_was_room_for(self):
+        rng, kept, expected = np.random.default_rng(0), Timing(100), []
+        for n in (0, 3, 90, 40, 1000, 1, 0):
+            expected.append(rng.integers(0, 2**62, (2, n)))
+            kept.add(*expected[-1])
+        times, sizes = kept.arrays()
+        assert np.array_equal(np.stack([times, sizes]), np.concatenate(expected, axis=1))
