@@ -37,7 +37,7 @@ from resurrector.core.qc import run_qc
 from resurrector.core.trim import trim_to_mcap
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.indexer import BagIndex
-from resurrector.ingest.scanner import scan_path
+from resurrector.ingest.scanner import SAID, scan_path
 from tests.fixtures.cli_logging import restored_logging
 from tests.fixtures.ros2_definitions import DEFINITIONS
 from tests.test_images import raw_msg
@@ -48,9 +48,11 @@ CODECS = [CompressionType.ZSTD, CompressionType.LZ4, CompressionType.NONE]
 
 
 def write_bag(path, *, compression=CompressionType.ZSTD, chunk_size=8000, seconds=8.0, last_time=None,
-              one_after_the_other=False, **writer):
+              one_after_the_other=False, late=0, set_back=0, **writer):
     """/a at 100 Hz (x counts up, y doubles it) and /b at 10 Hz, several seconds a chunk.
-    ``one_after_the_other``: /a for the first half and /b for the second."""
+    ``one_after_the_other``: /a for the first half and /b for the second.
+    ``late``: every 7th message has a time that much earlier than its place, so chunks overlap.
+    ``set_back``: so much is the clock set back halfway."""
     with open(path, "wb") as f:
         w = Writer(f, compression=compression, chunk_size=chunk_size, **writer)
         w.start(profile="ros2", library="test")
@@ -58,7 +60,7 @@ def write_bag(path, *, compression=CompressionType.ZSTD, chunk_size=8000, second
         a, b = (w.register_channel(t, "cdr", schema) for t in ("/a", "/b"))
         n = int(seconds * 100)
         for i in range(n):
-            t = START + i * 10**7
+            t = START + i * 10**7 - (late + 1 if late and i % 7 == 3 and i > 60 else 0) - (set_back if i >= n / 2 else 0)
             if last_time is not None and i == n - 1:
                 t = last_time
             data = b"\0\1\0\0" + struct.pack("<3d", i, 2 * i, 0.5)
@@ -97,6 +99,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("RESURRECTOR_DB_PATH", raising=False)
     monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    SAID.get().clear()
     with restored_logging():
         yield
 
@@ -428,32 +431,121 @@ def test_a_record_of_a_damaged_type_is_missed_without_an_index(tmp_path, monkeyp
     assert BagFrame(good)["/a"].to_polars().height == 800
 
 
-def chunk_times(path, start=lambda t: t, end=lambda t: t):
-    """Change the times in the header of a middle chunk; the real ones, in seconds from the start."""
-    data, at, found = bytearray(path.read_bytes()), 8, []
+HALF, FAR, SEC = 5 * 10**8, 2**37, 10**9
+# What a damaged start or end of a chunk can be: the function gives both from the real ones.
+WRONG_TIMES = {
+    "starts later": lambda s, e: (s + HALF, e), "ends earlier": lambda s, e: (s, e - HALF),
+    "starts after its end": lambda s, e: (s + FAR, e), "ends before its start": lambda s, e: (s, e - FAR),
+    "both later": lambda s, e: (s + SEC, e + SEC), "both earlier": lambda s, e: (s - SEC, e - SEC),
+    "far away": lambda s, e: (s + 2**62, e + 2**62), "not given": lambda s, e: (0, 0),
+}
+HARMLESS = {"starts earlier": lambda s, e: (s - FAR, e), "ends later": lambda s, e: (s, e + FAR)}
+
+
+def records(path, op):
+    """Where the content of each record of a kind starts, outside of chunks."""
+    data, at, found = path.read_bytes(), 8, []
     while at < len(data) - 8:
-        if data[at] == 0x06:
+        if data[at] == op:
             found.append(at + 9)
         at += 9 + struct.unpack_from("<Q", data, at + 1)[0]
-    at = found[len(found) // 2]
+    return found
+
+
+def change_times(path, at, wrong):
+    """Change the two times at ``at``; the real ones, in seconds from the start."""
+    data = bytearray(path.read_bytes())
     was = struct.unpack_from("<QQ", data, at)
-    struct.pack_into("<QQ", data, at, start(was[0]), end(was[1]))
+    struct.pack_into("<QQ", data, at, *wrong(*was))
     path.write_bytes(bytes(data))
     return tuple((t - START) / 1e9 for t in was)
 
 
-HALF, FAR = 5 * 10**8, 2**37
+def middle(places):
+    return places[len(places) // 2]
+
+
+def everything(path, folder, ranges):
+    """What each reader of the bag gives, or the error it ends in, for all of it and for parts."""
+    bf, out = BagFrame(path), {}
+
+    def trimmed(a, b, to):
+        trim_to_mcap(path, to, a or 0.0, 100.0 if b is None else b)
+        return BagFrame(to)["/a"].to_polars().rows()
+
+    def exported(part, to):
+        part.export(output=str(to), format="csv")
+        return [f.read_text() for f in sorted(to.glob("*.csv"))]
+
+    def health(part):
+        report = part.health_report()
+        return report.score, [i.message for i in report.issues]
+    for a, b in [(None, None), *ranges]:
+        part = bf if a is b is None else bf.time_slice(a, b)
+        to = folder / f"{path.parent.name}-{a}-{b}"
+        for name, read in {
+            "rows": lambda: [part[t].to_polars().rows() for t in ("/a", "/b")],
+            "messages": lambda: [(m.timestamp_ns, m.data["x"]) for m in part["/b"].iter_messages()],
+            "chunks": lambda: [r for c in part["/a"].iter_chunks(50) for r in c.rows()],
+            "sync": lambda: repr(part.sync(["/a", "/b"]).rows()),  # as text: it has NaN, which equals nothing
+            "health": lambda: health(part),
+            "export": lambda: exported(part, to),
+            "trim": lambda: trimmed(a, b, to / "cut.mcap"),
+        }.items():
+            try:
+                out[name, a, b] = read()
+            except DamagedBagError as e:
+                out[name, a, b] = e
+    out["times"] = bf.metadata.start_time_ns, bf.metadata.end_time_ns
+    out["counts"] = [(t.name, t.message_count) for t in bf.metadata.topics]
+    return out
+
+
+def two_bags(tmp_path, **options):
+    """The same bag twice, in folders of their own: one to damage."""
+    paths = [tmp_path / d / "run.mcap" for d in ("good", "bad")]
+    for p in paths:
+        p.parent.mkdir()
+        write_bag(p, chunk_size=15000, **options)
+    return paths
+
+
+def warned(caplog):
+    return [r.message for r in caplog.records if "wrong times" in r.message]
+
+
+@pytest.mark.parametrize("late", [0, HALF], ids=["in order", "late messages"])
+@pytest.mark.parametrize("wrong", WRONG_TIMES | HARMLESS)
+def test_wrong_times_in_a_chunks_header_without_an_index(tmp_path, caplog, wrong, late):
+    """The checksum holds, so the messages are right, and theirs are the times
+    to go by. Would catch: a time range that lacks half a second without a
+    word, and a bag with nothing wrong in its messages that can't be read."""
+    good, bad = two_bags(tmp_path, index_types=IndexType.NONE, late=late)
+    first, last = change_times(bad, middle(records(bad, 0x06)), (WRONG_TIMES | HARMLESS)[wrong])
+    ranges = [(first - 0.1, last + 0.1), (first + 0.05, first + 0.2), (last - 0.2, last), (0, first), (last + 0.01, None)]
+    assert everything(bad, tmp_path, ranges) == everything(good, tmp_path, ranges)
+    assert not diff_bags(good, bad).has_changes
+    assert len(warned(caplog)) == (wrong not in HARMLESS)
 
 
 @pytest.mark.parametrize("compression", CODECS)
-@pytest.mark.parametrize("wrong", [{"start": lambda t: t + HALF}, {"end": lambda t: t - HALF},
-                                   {"start": lambda t: t + FAR}, {"end": lambda t: t - FAR}],
-                         ids=["starts later", "ends earlier", "starts after its end", "ends before its start"])
-def test_wrong_times_in_a_chunks_header_without_an_index(tmp_path, compression, wrong):
-    """Nothing else says where its messages are. Would catch: a time range that
-    lacks half a second, and rows out of the order of time, without a word."""
-    path = write_bag(tmp_path / "run.mcap", compression=compression, chunk_size=15000, index_types=IndexType.NONE)
-    first, last = chunk_times(path, **wrong)
+def test_a_writer_that_leaves_out_chunk_times(tmp_path, caplog, compression):
+    """All 0, in a file without an index. Would catch: an empty time range."""
+    good, bad = two_bags(tmp_path, index_types=IndexType.NONE, compression=compression, enable_crcs=False)
+    for at in records(bad, 0x06):
+        change_times(bad, at, WRONG_TIMES["not given"])
+    ranges = [(1.0, 2.0), (1.4, 1.5), (7.0, None)]
+    assert everything(bad, tmp_path, ranges) == everything(good, tmp_path, ranges)
+    assert not warned(caplog)
+
+
+@pytest.mark.parametrize("compression", CODECS)
+@pytest.mark.parametrize("wrong", [w for w in WRONG_TIMES if w != "not given"])
+def test_wrong_times_in_a_chunks_header_and_no_checksum(tmp_path, compression, wrong):
+    """Nothing tells whether the header or the messages are right: it's damaged there, and beside it the bag reads."""
+    path = write_bag(tmp_path / "run.mcap", compression=compression, chunk_size=15000, index_types=IndexType.NONE,
+                     enable_crcs=False)
+    first, last = change_times(path, middle(records(path, 0x06)), WRONG_TIMES[wrong])
     bf = BagFrame(path)
     part = bf.time_slice(first - 0.1, last + 0.1)
     for read in (bf["/a"].to_polars, bf["/b"].to_polars, part["/a"].to_polars, lambda: list(part["/b"].iter_messages()),
@@ -462,26 +554,118 @@ def test_wrong_times_in_a_chunks_header_without_an_index(tmp_path, compression, 
                  lambda: trim_to_mcap(path, tmp_path / "part.mcap", first - 0.1, last + 0.1)):
         with pytest.raises(DamagedBagError, match="its header has other times than its messages") as e:
             read()
-        assert (e.value.start_sec, e.value.end_sec) == pytest.approx((first, last), abs=0.002)
     said = tools.call("health_check", {"bag": str(path)})
     assert "other times than its messages" in json.dumps(said)
+    start, end = e.value.start_sec, e.value.end_sec
+    shift = {"both later": (0, 1), "both earlier": (-1, 0)}.get(wrong, (0, 0))  # either may be where its messages are
+    assert (start, end) == pytest.approx((first + shift[0], last + shift[1]), abs=0.002)
     # A range that lies wholly in the time the header leaves out: from it, the chunk isn't in the range.
     for a in (first + 0.05, last - 0.25):
         with pytest.raises(DamagedBagError, match="its header has other times than its messages"):
             BagFrame(path).time_slice(a, a + 0.2)["/a"].to_polars()
     # What the error says to do: read beside it.
-    for a, b, rows in ((0, first, first * 100), (last + 0.002, None, 799 - last * 100)):
-        assert BagFrame(path).time_slice(a, b)["/a"].to_polars().height == round(rows)
+    for a, b in ((0, start), (end, 8)):
+        assert BagFrame(path).time_slice(a, b)["/a"].to_polars().height == sum(a <= i / 100 < b for i in range(800))
 
 
-@pytest.mark.parametrize("wrong", [{"start": lambda t: t - FAR}, {"end": lambda t: t + FAR},
-                                   {"start": lambda t: 0, "end": lambda t: 0}],
-                         ids=["starts earlier", "ends later", "not given"])
-def test_chunk_times_that_leave_out_no_message(tmp_path, wrong):
-    path = write_bag(tmp_path / "run.mcap", chunk_size=15000, index_types=IndexType.NONE)
-    good = BagFrame(path)["/a"].to_polars()
-    chunk_times(path, **wrong)
-    assert BagFrame(path)["/a"].to_polars().equals(good)
+@pytest.mark.parametrize("indexed", [True, False], ids=["with an index", "without"])
+@pytest.mark.parametrize("change", [lambda t: t ^ 2**63, lambda t: t ^ 2**62, lambda t: t + 2**40, lambda t: t - 2**40],
+                         ids=["bit 63", "bit 62", "18 min later", "18 min earlier"])
+def test_a_changed_time_of_a_message(tmp_path, change, indexed):
+    """The error names the chunk it is in. Would catch: "from 1.400 s to
+    1101.022 s is damaged" in a bag of 8 s, and nothing after it that reads."""
+    path = write_bag(tmp_path / "run.mcap", compression=CompressionType.NONE, chunk_size=15000, enable_crcs=False,
+                     index_types=IndexType.ALL if indexed else IndexType.NONE)
+    chunk = middle(records(path, 0x06))
+    data = bytearray(path.read_bytes())
+    first, last = ((t - START) / 1e9 for t in struct.unpack_from("<QQ", data, chunk))
+    t = START + round((first + last) * 50) * 10**7
+    at = data.index(struct.pack("<Q", t), chunk + 16)
+    struct.pack_into("<Q", data, at, change(t))
+    path.write_bytes(bytes(data))
+    for a, b in ((None, None), (first, last), ((t - START) / 1e9 - 0.01, (t - START) / 1e9 + 0.01)):
+        with pytest.raises(DamagedBagError, match="time") as e:
+            BagFrame(path).time_slice(a or 0, b)["/a"].to_polars()
+        assert (e.value.start_sec, e.value.end_sec) == pytest.approx((first, last), abs=0.002)
+    start, end = e.value.start_sec, e.value.end_sec
+    assert BagFrame(path).time_slice(0, start)["/a"].to_polars().height == round(first * 100)
+    assert BagFrame(path).time_slice(end, None)["/a"].to_polars().height == round(799 - last * 100)
+
+
+@pytest.mark.parametrize("late", [0, HALF], ids=["in order", "late messages"])
+@pytest.mark.parametrize("wrong", WRONG_TIMES | HARMLESS)
+@pytest.mark.parametrize("where", ["a chunk's entry", "the first chunk's entry", "the statistics"])
+@pytest.mark.parametrize("pread", [True, False], ids=["", "as on Windows"])
+def test_wrong_times_in_an_index_without_a_checksum(tmp_path, caplog, monkeypatch, pread, where, wrong, late):
+    """As rosbag2 writes them by default. Each chunk's own list of its messages
+    says better. Would catch: 150 of 300 rows for a time range, without a
+    word, and a bag that starts at another time."""
+    good, bad = two_bags(tmp_path, enable_crcs=False, late=late, compression=CompressionType.NONE)
+    entries = records(bad, 0x08)
+    at = {"a chunk's entry": middle(entries), "the first chunk's entry": entries[0],
+          "the statistics": records(bad, 0x0B)[0] + 26}[where]
+    first, last = change_times(bad, at, (WRONG_TIMES | HARMLESS)[wrong])
+    ranges = [(1.0, last + 0.1), (1.05, 1.3), (max(first, 1) + 0.1, max(first, 1) + 0.3), (last - 0.3, last)]
+    if not pread:
+        monkeypatch.delattr(os, "pread")
+    got, right = everything(bad, tmp_path, ranges), everything(good, tmp_path, ranges)
+    errors = {k for k, v in got.items() if isinstance(v, DamagedBagError)}
+    assert {k: v for k, v in got.items() if k not in errors} == {k: v for k, v in right.items() if k not in errors}
+    # Where chunks overlap, an entry whose times could be right is only found out while its messages are read.
+    assert not errors or late and pread and where == "a chunk's entry" and wrong in ("starts later", "both later")
+    assert len(warned(caplog)) == 1 or errors
+
+
+@pytest.mark.parametrize("chunked", [True, False], ids=["chunks", "no chunks"])
+@pytest.mark.parametrize("order", [{}, {"late": HALF}, {"set_back": 3 * SEC}], ids=["in order", "late", "set back"])
+def test_a_part_that_cant_be_found_has_messages_as_late_as_the_rest(tmp_path, caplog, order, chunked):
+    """Past a record whose length is damaged, nothing can be found without an
+    index. Would catch: a range before the damage without the late messages
+    that came after it, or without the seconds that a clock went through twice.
+    What is read beside that part comes with a warning: a clock set back only
+    after the damage (it is at 0.5) doesn't show."""
+    good, bad = two_bags(tmp_path, index_types=IndexType.NONE, use_chunking=chunked, **order)
+    rows = BagFrame(good)["/a"].to_polars()
+    places, data, read = records(good, 0x06 if chunked else 0x05), good.read_bytes(), 0
+    for part in (0.6, 0.75, 0.9) if "set_back" in order else (0.45, 0.6, 0.75, 0.9):
+        damaged = bytearray(data)
+        damaged[places[int(len(places) * part)] - 6] ^= 4  # the third byte of the record's length
+        bad.write_bytes(damaged)
+        SAID.get().clear()
+        for a in range(0, 80, 2):
+            lo, hi = START + a * SEC // 10, START + (a + 3) * SEC // 10
+            try:
+                got = BagFrame(bad).time_slice(a / 10, (a + 3) / 10)["/a"].to_polars()
+            except DamagedBagError as e:
+                assert e.start_sec * SEC + START < hi
+                continue
+            assert got.rows() == rows.filter((rows["timestamp_ns"] >= lo) & (rows["timestamp_ns"] < hi)).rows(), (part, a)
+            read += 1
+        said = [r.message for r in caplog.records if "nothing after about" in r.message]
+        assert len(said) == 1 and re.search(r"run.mcap is damaged, and nothing after about \d\.\d\d\d s of it", said[0])
+        caplog.clear()
+    assert read > (80 if not order else 60 if "late" in order else 3)
+
+
+def test_times_found_by_reading_outlast_the_summary(tmp_path, caplog):
+    """Only the last few summaries are kept, the times found by reading for
+    many more files. Would catch: the header's times again, once two other
+    bags were open; and a file read twice to find them."""
+    good, bad = two_bags(tmp_path, index_types=IndexType.NONE)
+    change_times(bad, middle(records(bad, 0x06)), WRONG_TIMES["both later"])
+    others = [write_bag(tmp_path / f"{i}.mcap", seconds=1, index_types=IndexType.NONE) for i in range(3)]
+
+    def rows(path):
+        return [BagFrame(path).time_slice(a / 10, a / 10 + 0.1)["/a"].to_polars().rows() for a in range(80)]
+    assert rows(bad) == rows(good)
+    assert BagFrame(bad).metadata.duration_sec == BagFrame(good).metadata.duration_sec
+    for other in others:
+        BagFrame(other)["/a"].to_polars()
+    assert rows(bad) == rows(good)
+    assert len(warned(caplog)) == 1
+    # Each answer that is read on its own says it, though the times were found before.
+    for _ in range(2):
+        assert "wrong times" in str(tools.call("read_series", {"bag": str(bad), "topic": "/a", "fields": ["x"]})["notes"])
 
 
 @pytest.mark.parametrize("compression", CODECS)

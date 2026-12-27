@@ -19,6 +19,7 @@ from array import array
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
@@ -128,10 +129,10 @@ class Message:
 _METADATA_DECODERS: set = set()  # filled with the built-in metadata-only decoders
 _BUILTIN_DECODERS: set = set()   # and with every built-in one
 _SUMMARIES: "OrderedDict[tuple, Any]" = OrderedDict()
-_CHANNEL_STATS: "OrderedDict[tuple, dict]" = OrderedDict()
+_KEPT: "OrderedDict[tuple, fast_mcap.Kept]" = OrderedDict()
 _SUMMARIES_LOCK = threading.Lock()
 _SUMMARIES_MAX = 2
-_CHANNEL_STATS_MAX = 256  # a few numbers each, and reading a file without an index again takes seconds
+_KEPT_MAX = 256  # a few numbers each, and reading a file without an index again takes seconds
 
 
 @dataclass
@@ -155,15 +156,20 @@ def _summary(f, reader):
         hit = _SUMMARIES.get(key)
         if hit is not None:
             _SUMMARIES.move_to_end(key)
+            fast_mcap.say_wrong(f, hit)
             return hit
+        kept = _KEPT.setdefault(key, fast_mcap.Kept())
+        while len(_KEPT) > _KEPT_MAX:
+            _KEPT.popitem(last=False)
     with _unreadable(f):
         summary = reader.get_summary()
         if summary is not None:
+            summary.kept = kept
             intact = _summary_intact(f)
             if intact is False:
                 raise ValueError("the index doesn't match its checksum")
             summary.unchecked = intact is None
-            if summary.unchecked and not fast_mcap.index_holds_up(summary, os.fstat(f.fileno()).st_size):
+            if summary.unchecked and not fast_mcap.index_holds_up(f, summary):
                 raise ValueError("the index lists data the file doesn't have")
     if summary is None:
         raise UnreadableBagError(f.name, ValueError("it has no index"))
@@ -177,11 +183,21 @@ def _summary(f, reader):
                                   for cid, n in summary.statistics.channel_message_counts.items()):
         raise UnreadableBagError(f.name, ValueError("its index counts messages of a topic it doesn't list"))
     add_schemas(f, summary)
+    summary.own = dict(summary.channels), dict(summary.schemas)
     _ros1_to_ros2(summary)
+    fast_mcap.use_kept(summary)
+    fast_mcap.say_wrong(f, summary)
     with _SUMMARIES_LOCK:
         _SUMMARIES[key] = summary
         while len(_SUMMARIES) > _SUMMARIES_MAX:
             _SUMMARIES.popitem(last=False)
+    return summary
+
+
+def own_summary(f, reader):
+    """:func:`_summary` with the channels and schemas as they are in the file, for a copy of it."""
+    summary = copy(_summary(f, reader))
+    summary.channels, summary.schemas = summary.own
     return summary
 
 
@@ -337,6 +353,9 @@ def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_t
     try:
         if (own := reader.get_summary()) is not None:
             own.schemas = _Definitions({**summary.schemas, **own.schemas})  # with what add_schemas found
+            if summary.unchecked:  # this reader sorts chunks by the times in the index
+                fast_mcap.check_times(f, summary, range(len(summary.chunk_indexes)))
+            own.chunk_indexes = summary.chunk_indexes
         for schema, channel, msg in reader.iter_messages(
             topics=topics, start_time=start_time_ns, end_time=end_time_ns, log_time_order=log_time_order,
         ):
@@ -584,24 +603,22 @@ class MCAPParser:
         and times from its message indexes, a few small reads; a file
         without one of the two (they're optional) is read through once. Times
         are None for a channel whose messages are all in a damaged part."""
-        key = _file_key(f)
-        with _SUMMARIES_LOCK:
-            hit = _CHANNEL_STATS.get(key)
-        if hit is not None:
-            return hit
+        kept = fast_mcap.kept(summary)
+        if kept.stats is not None:
+            return kept.stats
         out: dict[int, tuple[int, int | None, int | None]] = {}
         if summary.statistics:
             counts = {cid: n for cid, n in summary.statistics.channel_message_counts.items() if n}
             times = fast_mcap.channel_times(f, summary)
             if not counts.keys() <= times.keys():
-                times = self._read_times(f, summary)
+                times = {cid: span for cid, (_, *span) in self._times_by_reading(f, summary)[0].items()}
             out = {cid: (n, *times.get(cid, (None, None))) for cid, n in counts.items()}
         else:
-            self._count_into(out)
-        with _SUMMARIES_LOCK:
-            _CHANNEL_STATS[key] = out
-            while len(_CHANNEL_STATS) > _CHANNEL_STATS_MAX:
-                _CHANNEL_STATS.popitem(last=False)
+            out, whole = self._times_by_reading(f, summary)
+            if not whole:  # and nothing counts what's there: this says why
+                out = {}
+                self._count_into(out)
+        kept.stats = out
         return out
 
     def _count_into(self, out: dict[int, tuple[int, int, int]]) -> None:
@@ -610,13 +627,14 @@ class MCAPParser:
             n, first, last = out.get(channel.id, (0, t, t))
             out[channel.id] = (n + 1, min(first, t), max(last, t))
 
-    def _read_times(self, f, summary) -> dict[int, tuple[int, int]]:
+    def _times_by_reading(self, f, summary) -> tuple[dict[int, tuple[int, int, int]], bool]:
         if hasattr(os, "pread"):
-            return fast_mcap.read_times(f, summary)
+            return fast_mcap.times_by_reading(f, summary)
         seen: dict[int, tuple[int, int, int]] = {}
         with suppress(UnreadableBagError):  # Windows: the messages before the damage
             self._count_into(seen)
-        return {cid: span for cid, (_, *span) in seen.items()}
+            return seen, True
+        return seen, False
 
     def _raw(
         self,

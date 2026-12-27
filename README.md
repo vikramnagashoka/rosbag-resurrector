@@ -1031,7 +1031,7 @@ Then open `trip_mcap`. `--src-typestore` is for a recording from before Iron and
 
 ### Damaged bags
 
-Every read compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. `scan` indexes a bag with a damaged part without a health score, and `list` and the dashboard mark it as damaged. A message that is missing, or whose time isn't the one the bag's index has for it, is an error with or without checksums. A changed value inside a message can't be seen in a bag recorded without chunk checksums, as `ros2 bag record` does by default (`health` says so).
+Every read compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. `scan` indexes a bag with a damaged part without a health score, and `list` and the dashboard mark it as damaged. A message that is missing, or whose time isn't the one the bag's index has for it, is an error with or without checksums. Where only the index or a chunk's header has wrong times, the messages' own are used, with a warning. A changed value inside a message can't be seen in a bag recorded without chunk checksums, as `ros2 bag record` does by default (`health` says so).
 
 A recording that was cut off has no index. `mcap recover run.mcap -o fixed.mcap`, from the [`mcap` command-line tool](https://mcap.dev/guides/cli), rebuilds it.
 

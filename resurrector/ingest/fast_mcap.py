@@ -38,11 +38,16 @@ are compared with its message index, which holds each one's time, place and chan
 time (:func:`_agree`): none goes missing or changes its time without a word, and only a changed
 value inside a message can't be seen. A chunk that fails its CRC, doesn't parse or lost a
 message raises :class:`~resurrector.core.exceptions.DamagedBagError`.
+
+Times: which chunks a time range needs is told by the index, or without one by the chunks'
+headers, and no CRC covers a header. Those times are compared with the messages' own
+(:func:`index_holds_up`, :func:`times_by_reading`), which are used where they differ.
 """
 
 from __future__ import annotations
 
 import heapq
+import logging
 import os
 import struct
 import sys
@@ -50,13 +55,17 @@ import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from itertools import repeat
-from operator import itemgetter
+from itertools import accumulate, repeat
+from operator import itemgetter, sub
 from typing import IO, Callable, Iterable, Iterator, Mapping, NamedTuple
 
-from mcap.records import ChunkIndex
+from mcap.data_stream import ReadDataStream
+from mcap.records import Chunk, ChunkIndex
 
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError
+from resurrector.ingest.scanner import SAID
+
+logger = logging.getLogger("resurrector.ingest.fast_mcap")
 
 _OP_FOOTER = 0x02
 _OP_MESSAGE = 0x05
@@ -68,6 +77,7 @@ _RECORD = struct.Struct("<BQ")              # opcode, content length
 _MESSAGE = struct.Struct("<HIQQ")           # channel_id, sequence, log_time, publish_time
 _MESSAGE_HEAD = _RECORD.size + _MESSAGE.size  # 31 bytes before a message's data
 _CHUNK = struct.Struct("<QQQII")            # start, end, uncompressed size, crc, compression len
+_CHUNK_TIMES = struct.Struct("<BQQQ")       # opcode, content length, start, end
 _CHUNK_CRC = struct.Struct("<I")
 _CHUNK_CRC_AT = _RECORD.size + 24           # where a chunk record holds its CRC (0: none)
 _INDEX_HEAD = struct.Struct("<HI")          # channel_id, entries byte length
@@ -177,6 +187,13 @@ class _Span:
     compression = ""
 
 
+@dataclass
+class _FoundChunk(ChunkIndex):
+    """A chunk of a file without an index. The times are its header's until
+    :func:`times_by_reading` has seen its messages."""
+    has_crc: bool = False
+
+
 def can_read(summary) -> bool:
     """Whether :func:`iter_raw` can read this file (else use the mcap reader)."""
     if not hasattr(os, "pread"):
@@ -191,13 +208,21 @@ def can_read(summary) -> bool:
     )
 
 
-def index_holds_up(summary, file_size: int) -> bool:
+def index_holds_up(f: IO[bytes], summary) -> bool:
     """Whether there is an index entry for every chunk, and each points inside
     the file, at an index of a channel it has. For a file whose summary has no
-    CRC to tell."""
-    if summary.chunk_indexes and summary.statistics and len(summary.chunk_indexes) < summary.statistics.chunk_count:
+    CRC to tell.
+
+    Reads go by the times in the entries, so :func:`check_times` looks at the
+    entries whose times don't follow those of the chunks around them. That
+    leaves a wrong one only between its neighbours' times, where
+    :func:`_check_beside` finds it: a few reads, where a look at every chunk
+    takes minutes for a big file on a slow disk."""
+    entries = summary.chunk_indexes
+    if entries and summary.statistics and len(entries) < summary.statistics.chunk_count:
         return False
-    for ci in summary.chunk_indexes:
+    file_size = os.fstat(f.fileno()).st_size
+    for ci in entries:
         end = ci.chunk_start_offset + ci.chunk_length
         until = end + ci.message_index_length
         if (ci.chunk_start_offset < _MAGIC_SIZE or until > file_size
@@ -206,17 +231,145 @@ def index_holds_up(summary, file_size: int) -> bool:
         for cid, at in ci.message_index_offsets.items():
             if cid not in summary.channels or not end <= at < until:
                 return False
+    in_file = sorted(range(len(entries)), key=lambda i: entries[i].chunk_start_offset)
+    odd = {i for i, ci in enumerate(entries) if ci.message_start_time > ci.message_end_time}
+    for i, j in zip(in_file, in_file[1:]):
+        if (entries[j].message_start_time < entries[i].message_start_time
+                or entries[j].message_end_time < entries[i].message_end_time):
+            odd |= {i, j}
+    check_times(f, summary, odd)
+    while entries and (stats := summary.statistics):
+        first = min(range(len(entries)), key=lambda i: entries[i].message_start_time)
+        last = max(range(len(entries)), key=lambda i: entries[i].message_end_time)
+        ends = entries[first].message_start_time, entries[last].message_end_time
+        if ends == (stats.message_start_time, stats.message_end_time):
+            break
+        if not check_times(f, summary, {first, last}):
+            if _set_ends(summary, *ends):
+                _found_wrong_times(f, summary, "its index", 0, True)
+            break
     return True
 
 
-def _chunks(f: IO[bytes], summary) -> list:
+def check_times(f: IO[bytes], summary, which: Iterable[int]) -> bool:
+    """Compare the times in these entries of an index without a CRC with those
+    in the chunks' headers, once. Where they differ, the entry gets the times
+    of the chunk's messages; whether there was such a one."""
+    right: set[int] = vars(summary).setdefault("right_times", set())  # by file offset
+    wrong = 0
+    for i in which:
+        ci = summary.chunk_indexes[i]
+        if ci.chunk_start_offset in right:
+            continue
+        right.add(ci.chunk_start_offset)
+        try:
+            f.seek(ci.chunk_start_offset)
+            head = f.read(_CHUNK_TIMES.size)
+            if head[:1] != bytes([_OP_CHUNK]) or _CHUNK_TIMES.unpack(head)[2:] == (
+                    ci.message_start_time, ci.message_end_time):
+                continue
+            f.seek(ci.chunk_start_offset + _RECORD.size)
+            chunk = Chunk.read(ReadDataStream(f))
+            records = checked_records(chunk.compression, chunk.data, chunk.uncompressed_size, chunk.uncompressed_crc,
+                                      ci.uncompressed_size)
+            times = [e[0] for e in _scan(memoryview(records), None, 0)]
+        except (OSError, MemoryError):
+            raise
+        except Exception:  # reading it will say what's wrong
+            continue
+        if times and (min(times), max(times)) != (ci.message_start_time, ci.message_end_time):
+            summary.chunk_indexes[i] = replace(ci, message_start_time=min(times), message_end_time=max(times))
+            wrong += 1
+    if wrong:
+        _found_wrong_times(f, summary, "its index", wrong, False)
+    return wrong > 0
+
+
+def _check_beside(f: IO[bytes], summary, start_time: int | None, end_time: int | None) -> None:
+    """:func:`check_times` for the chunks right before a time range and right after it."""
+    entries = summary.chunk_indexes
+    if not entries or not getattr(summary, "unchecked", False):
+        return
+    beside = {0}
+    while beside:
+        before = [i for i, ci in enumerate(entries) if start_time is not None and ci.message_end_time < start_time]
+        after = [i for i, ci in enumerate(entries) if end_time is not None and ci.message_start_time >= end_time]
+        beside = {*([max(before, key=lambda i: entries[i].message_end_time)] if before else []),
+                  *([min(after, key=lambda i: entries[i].message_start_time)] if after else [])}
+        if not check_times(f, summary, beside):
+            return
+
+
+def _set_ends(summary, first: int, last: int) -> bool:
+    """Give the statistics the recording's first and last time, where no CRC
+    covers those they have; whether they had others."""
+    stats = summary.statistics
+    if not stats or not getattr(summary, "unchecked", False):
+        return False
+    had = stats.message_start_time, stats.message_end_time
+    stats.message_start_time, stats.message_end_time = first, last
+    return had != (first, last)
+
+
+@dataclass
+class Kept:
+    """What to know of a file for longer than its summary is kept: what only
+    :func:`times_by_reading` tells, and what is wrong with it. For most
+    files, little."""
+    chunks: dict[int, _FoundChunk | _Span] | None = None  # whose header has other times than their messages, by offset
+    seen: dict[int, tuple[int, int, int]] | None = None  # per channel: messages, first log time, last. None: not read
+    whole: bool = False
+    wrong: str = ""  # its wrong times, in a sentence
+    stats: dict | None = None  # the parser's, per channel
+
+
+def kept(summary) -> Kept:
+    return vars(summary).setdefault("kept", Kept())
+
+
+def _say(f: IO[bytes], what: str) -> None:
+    """Log it once a process, and once in each agent call or page."""
+    text = f"{f.name} {what}"
+    if text not in SAID.get():
+        SAID.get().add(text)
+        logger.warning("%s", text)
+
+
+def say_wrong(f: IO[bytes], summary) -> None:
+    """Log what is known to be wrong with the file's times, if anything is."""
+    if kept(summary).wrong:
+        _say(f, kept(summary).wrong)
+
+
+def _found_wrong_times(f: IO[bytes], summary, where: str, chunks: int, ends: bool) -> None:
+    of = ["1 chunk" if chunks == 1 else f"{chunks:,} chunks"] if chunks else []
+    kept(summary).wrong = kept(summary).wrong or (
+        f"has wrong times in {where} for {' and '.join(of + ['the start or end of the recording'] * ends)}. The "
+        "messages' own are used here, so none is left out. Another program may leave some out of a time range.")
+    say_wrong(f, summary)
+
+
+def _listed(f: IO[bytes], summary) -> list:
     """The file's chunk index, or what :func:`_find_chunks` makes up for it (once)."""
-    if summary.chunk_indexes:
-        return summary.chunk_indexes
-    found = getattr(summary, "found_chunks", None)
-    if found is None:
-        found = summary.found_chunks = _find_chunks(f, summary)
-    return found
+    if not summary.chunk_indexes and not hasattr(summary, "found_chunks"):
+        summary.found_chunks = _find_chunks(f, summary)
+        use_kept(summary)
+    return _known_chunks(summary)
+
+
+def _known_chunks(summary) -> list:
+    """The chunk index, or what was found for it, if anything was yet."""
+    return summary.chunk_indexes or getattr(summary, "found_chunks", [])
+
+
+def _chunks(f: IO[bytes], summary) -> list:
+    """:func:`_listed`, each chunk with the times of its messages: no checksum
+    covers the ones in a chunk's header, which are all there is without an
+    index, and a wrong one leaves messages out of a time range or puts them
+    in the wrong place."""
+    if any(type(ci) is _FoundChunk for ci in _listed(f, summary)) and kept(summary).seen is None:
+        times_by_reading(f, summary)
+    return _known_chunks(summary)
 
 
 def _find_chunks(f: IO[bytes], summary) -> list:
@@ -230,15 +383,17 @@ def _find_chunks(f: IO[bytes], summary) -> list:
     out: list = []
     counts: Counter[int] = Counter()  # messages per channel
     n_chunks = 0
-    start, first, last, channels = -1, 0, 0, set()  # the open span; start -1: none
+    order = _Order()
+    start, first, last, channels, times = -1, 0, 0, set(), []  # the open span; start -1: none
     damage = ""
     pos = _MAGIC_SIZE
 
     def close(end: int) -> None:
-        nonlocal start, channels
+        nonlocal start, channels, times
         if start >= 0:
             out.append(_Span(start, end - start, first, last, frozenset(channels)))
-            start, channels = -1, set()
+            order.add(times)
+            start, channels, times = -1, set(), []
 
     try:
         for op, at, length, buf, i in _headers(fd, pos, os.fstat(fd).st_size - _MAGIC_SIZE):
@@ -258,19 +413,21 @@ def _find_chunks(f: IO[bytes], summary) -> list:
                 elif t > last:
                     last = t
                 channels.add(cid)
+                times.append(t)
                 if pos - start >= _SPAN_BYTES:
                     close(pos)
             elif op == _OP_CHUNK:
                 close(at)
                 n_chunks += 1
                 out.append(_chunk_at(fd, at, length, summary))
+                order.add([out[-1].message_start_time, out[-1].message_end_time])
             elif op in (_OP_DATA_END, _OP_FOOTER):
                 break
     except _Unreadable as e:
         damage = str(e)
     close(pos)
-    since = max((c.message_end_time for c in out if not getattr(c, "damage", "")), default=0)
     stats = summary.statistics
+    since = order.rest_from(stats)
     affected = frozenset(summary.channels)
     anywhere = not damage
     if not damage and stats and n_chunks < stats.chunk_count:  # readers pass over a record of a type they don't know
@@ -296,6 +453,34 @@ def _find_chunks(f: IO[bytes], summary) -> list:
     return out
 
 
+def _is_lost(ci) -> bool:
+    """Whether it stands for all that comes after a damaged record header."""
+    return isinstance(ci, _Span) and bool(ci.damage) and not ci.chunk_length and not ci.anywhere
+
+
+class _Order:
+    """How far messages lie behind later ones written before them (they came
+    late, or the clock was set back), to tell from when on a part of the file
+    that can't be found may have some."""
+
+    def __init__(self) -> None:
+        self.first, self.latest, self.behind = TIME_LIMIT, 0, 0
+
+    def add(self, times: list[int]) -> None:
+        """The next ``times``, in the order they were written."""
+        if not times:
+            return
+        self.first = min(self.first, min(times))
+        self.behind = max(self.behind, max(map(sub, accumulate(times, max, initial=self.latest), times)))
+        self.latest = max(self.latest, max(times))
+
+    def rest_from(self, stats) -> int:
+        """The earliest time to expect in what follows."""
+        if stats and stats.message_start_time < self.first:
+            return stats.message_start_time  # none of these was the recording's first
+        return self.latest - self.behind
+
+
 def _headers(fd: int, pos: int, end: int) -> Iterator[tuple[int, int, int, bytes, int]]:
     """``(opcode, file offset, content length, buffer, offset in it)`` of every
     record in ``[pos, end)``. The buffer holds the start of the record, enough
@@ -315,13 +500,13 @@ def _headers(fd: int, pos: int, end: int) -> Iterator[tuple[int, int, int, bytes
         pos = after
 
 
-def _chunk_at(fd: int, pos: int, length: int, summary) -> ChunkIndex:
+def _chunk_at(fd: int, pos: int, length: int, summary) -> _FoundChunk:
     """The index entry for the chunk record at ``pos``. Its message indexes
     aren't looked for: they're marked missing, so all of it is read."""
     size = _RECORD.size + length
     head = os.pread(fd, min(size, _WINDOW), pos)
     try:
-        start, end, uncompressed, _, n = _CHUNK.unpack_from(head, _RECORD.size)
+        start, end, uncompressed, crc, n = _CHUNK.unpack_from(head, _RECORD.size)
         at = _RECORD.size + _CHUNK.size
         compression = head[at:at + n].decode()
         (compressed,) = struct.unpack_from("<Q", head, at + n)
@@ -329,11 +514,11 @@ def _chunk_at(fd: int, pos: int, length: int, summary) -> ChunkIndex:
         raise _Unreadable("its bytes don't parse") from None
     if compression not in SUPPORTED_COMPRESSION:
         raise _Unreadable(f"it is compressed with {compression!r}, which isn't supported")
-    return ChunkIndex(
+    return _FoundChunk(
         chunk_length=size, chunk_start_offset=pos, compressed_size=compressed, compression=compression,
         message_end_time=end, message_index_length=0,
         message_index_offsets=dict.fromkeys(summary.channels, pos + size),
-        message_start_time=start, uncompressed_size=uncompressed)
+        message_start_time=start, uncompressed_size=uncompressed, has_crc=crc != 0)
 
 
 def iter_raw(
@@ -377,13 +562,17 @@ def _iterate(
     if not can_read(summary):
         raise ValueError("file has no usable message index; use the mcap reader")
     wanted = None if channel_ids is None else frozenset(channel_ids)
+    _check_beside(f, summary, start_time, end_time)
+    every = _chunks(f, summary)
     chunks = [
-        ci for ci in _chunks(f, summary)
+        ci for ci in every
         if (_in_range(ci, start_time, end_time) or ci.message_start_time > ci.message_end_time)
         and (wanted is None or not wanted.isdisjoint(ci.message_index_offsets))
     ]
-    if not summary.chunk_indexes:
-        chunks += _beside(summary, start_time, end_time, wanted)
+    if every and _is_lost(rest := every[-1]) and rest not in chunks[-1:]:
+        _say(f, f"is damaged, and nothing after about {(rest.message_start_time - _bag_start(summary)) / 1e9:.3f} s "
+                "of it can be found. Messages there that came later than any before them would be missing from this "
+                "time range.")
     if file_order:
         chunks.sort(key=lambda ci: ci.chunk_start_offset)
     else:
@@ -401,17 +590,10 @@ def _iterate(
         getattr(summary, "unchecked", False) or not summary.chunk_indexes)
     n_read: Counter[int] = Counter()  # per channel
     checked: set[int] = vars(summary).setdefault("checked_chunks", set())  # by file offset
-    times_hold: set[tuple] = vars(summary).setdefault("times_hold", set())  # by file offset and channels
 
     def load(ci) -> list[_Entry]:
-        try:
-            entries = _read_chunk(fd, ci, wanted, start_time, end_time, prefix, not file_order,
-                                  ci.chunk_start_offset in checked)
-        except _BadChunk as e:
-            if _in_range(e.ci, start_time, end_time):
-                raise
-            return []
-        times_hold.add((ci.chunk_start_offset, wanted))
+        entries = _read_chunk(fd, ci, wanted, start_time, end_time, prefix, not file_order,
+                              ci.chunk_start_offset in checked)
         checked.add(ci.chunk_start_offset)
         return entries
 
@@ -470,7 +652,7 @@ def check_count(path: str, summary, n_read: Mapping[int, int], wanted) -> None:
 def _bag_start(summary) -> int:
     if summary.statistics:
         return summary.statistics.message_start_time
-    return min((ci.message_start_time for ci in summary.chunk_indexes), default=0)
+    return min((ci.message_start_time for ci in _known_chunks(summary)), default=0)
 
 
 def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: int,
@@ -480,7 +662,7 @@ def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: i
     start or begins at its end stays clear of them."""
     start = _bag_start(summary)
     end = (summary.statistics.message_end_time if summary.statistics else
-           max((ci.message_end_time for ci in summary.chunk_indexes), default=last_ns))
+           max((ci.message_end_time for ci in _known_chunks(summary)), default=last_ns))
     return DamagedBagError(path, reason, (first_ns - start) // 1_000_000 / 1e3,
                            ((last_ns - start) // 1_000_000 + 1) / 1e3, (end - start) / 1e9, anywhere)
 
@@ -517,8 +699,7 @@ def impossible_time(path: str, summary, channel_id: int, log_time: int,
                     last_good: int | None = None) -> ImpossibleTimeError:
     """The error for a message past :data:`TIME_LIMIT`. ``last_good`` is the
     latest usable time known in its chunk."""
-    chunks = summary.chunk_indexes or getattr(summary, "found_chunks", ())
-    ends = [ci.message_end_time for ci in chunks if ci.message_end_time < TIME_LIMIT]
+    ends = [ci.message_end_time for ci in _known_chunks(summary) if ci.message_end_time < TIME_LIMIT]
     last = max(ends + ([] if last_good is None else [last_good]), default=None)
     channel = summary.channels.get(channel_id)
     return ImpossibleTimeError(
@@ -529,7 +710,7 @@ def impossible_time(path: str, summary, channel_id: int, log_time: int,
 def has_checksums(f: IO[bytes], summary) -> bool:
     """Whether the chunks store CRCs. The first one tells: it's a setting of
     the writer, for the whole file. A file without chunks has none."""
-    first = next((ci for ci in _chunks(f, summary) if not isinstance(ci, _Span)), None) if can_read(summary) else None
+    first = next((ci for ci in _listed(f, summary) if not isinstance(ci, _Span)), None) if can_read(summary) else None
     if first is None:
         return False
     f.seek(first.chunk_start_offset + _CHUNK_CRC_AT)
@@ -571,21 +752,85 @@ def channel_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
     return {cid: (t, last[cid]) for cid, t in first.items()}
 
 
-def read_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
-    """What :func:`channel_times` gives, for a file without message indexes or
-    with a damaged one: from the header of every message, half a second to three
-    seconds per million. A part that doesn't read is passed over."""
+def times_by_reading(f: IO[bytes], summary) -> tuple[dict[int, tuple[int, int, int]], bool]:
+    """``{channel_id: (messages, first log time, last)}``, for a file without
+    message indexes or with a damaged one, and whether all of it reads: from
+    the header of every message, half a second to three seconds per million.
+
+    In a file without an index, each chunk gets the times of its messages.
+    Read once: :class:`Kept` has it from then on."""
+    if (known := kept(summary)).seen is not None:
+        return known.seen, known.whole
+    chunks = _listed(f, summary)
     fd, prefix = f.fileno(), dict.fromkeys(summary.channels, 0)
-    times: dict[int, tuple[int, int]] = {}
-    for ci in _chunks(f, summary):
+    seen: dict[int, tuple[int, int, int]] = {}
+    changed: dict[int, _FoundChunk | _Span] = {}
+    order = _Order() if chunks and _is_lost(chunks[-1]) else None
+    stats = summary.statistics
+    recording = (stats.message_start_time, stats.message_end_time) if stats else (
+        min((ci.message_start_time for ci in chunks), default=0), max((ci.message_end_time for ci in chunks), default=0))
+    whole, wrong, given = True, 0, any(
+        ci.message_end_time for ci in chunks if type(ci) is _FoundChunk)  # some writers leave the times out: all 0
+    for ci in chunks:
         try:
-            entries = _read_chunk(fd, ci, None, None, None, prefix if isinstance(ci, _Span) else None, sort=False)
-        except (_BadChunk, _BadTime):
+            entries = _chunk_entries(fd, ci, None, prefix if isinstance(ci, _Span) else None)
+        except (OSError, MemoryError):
+            raise
+        except Exception:  # reading it will say what's wrong
+            whole = False
             continue
+        if order:
+            order.add([e[0] for e in sorted(entries, key=itemgetter(1)) if e[0] < TIME_LIMIT])
+        if type(ci) is _FoundChunk and entries:
+            real = _with_real_times(ci, [e[0] for e in entries], recording)
+            if real != ci:
+                changed[ci.chunk_start_offset] = real
+            if isinstance(real, _Span):
+                whole = False
+                continue
+            wrong += given and not (
+                ci.message_start_time <= real.message_start_time and real.message_end_time <= ci.message_end_time)
         for t, _, cid, *_ in entries:
-            first, last = times.get(cid, (t, t))
-            times[cid] = (t if t < first else first, t if t > last else last)
-    return times
+            if t >= TIME_LIMIT:
+                whole = False
+                continue
+            n, first, last = seen.get(cid, (0, t, t))
+            seen[cid] = (n + 1, t if t < first else first, t if t > last else last)
+    if order:
+        rest = chunks[-1]
+        changed[rest.chunk_start_offset] = replace(rest, message_start_time=min(
+            max(order.rest_from(stats), recording[0]), rest.message_end_time))
+    known.chunks, known.whole, known.seen = changed, whole, seen  # last what says that it was read, for other threads
+    ends = use_kept(summary)
+    if wrong or ends:
+        _found_wrong_times(f, summary, "its chunks' headers" if wrong else "its index", wrong, ends)
+    return seen, whole
+
+
+def use_kept(summary) -> bool:
+    """Put what :func:`times_by_reading` found, now or for an earlier summary
+    of the same file, into ``summary``; whether its statistics had a wrong
+    start or end."""
+    known = kept(summary)
+    if known.seen is None:
+        return False
+    if hasattr(summary, "found_chunks"):
+        summary.found_chunks = [known.chunks.get(ci.chunk_start_offset, ci) for ci in summary.found_chunks]
+    return known.whole and bool(known.seen) and _set_ends(
+        summary, min(s[1] for s in known.seen.values()), max(s[2] for s in known.seen.values()))
+
+
+def _with_real_times(ci: _FoundChunk, times: list[int], recording: tuple[int, int]) -> _FoundChunk | _Span:
+    """``ci`` with the first and last of its messages' ``times``. Where its
+    header has others and there's no checksum to say that the messages are
+    right, it's damaged: from the first to the last of all these times that
+    lie in the ``recording``, as any of them may be the right ones."""
+    start, end, first, last = ci.message_start_time, ci.message_end_time, min(times), max(times)
+    if ci.has_crc or not (start or end) or start <= first <= last <= end:
+        return replace(ci, message_start_time=first, message_end_time=last)
+    may_be = [t for t in (start, end, *times) if recording[0] <= t <= recording[1]] or [start, end, first, last]
+    return _Span(ci.chunk_start_offset, ci.chunk_length, min(may_be), max(may_be),
+                 frozenset(ci.message_index_offsets), "its header has other times than its messages")
 
 
 class Timing:
@@ -752,7 +997,7 @@ def _merge(chunks: list, read) -> Iterator[_Entry]:
     # Heap entries: (log_time, chunk_offset, position, entries, next_index).
     # Keys never tie across chunks (offsets differ), so the list is never compared.
     heap: list = []
-    i = 0
+    i = given = 0
     n_chunks = len(chunks)
     while True:
         # Open every chunk that sorts before the smallest pending message.
@@ -766,6 +1011,8 @@ def _merge(chunks: list, read) -> Iterator[_Entry]:
             i += 1
             if entries:
                 first = entries[0]
+                if first[0] < given:
+                    raise _BadChunk(ci, "its index has other times than its messages")
                 heapq.heappush(heap, (first[0], ci.chunk_start_offset, first[1], entries, 0))
         if not heap:
             return
@@ -785,23 +1032,10 @@ def _merge(chunks: list, read) -> Iterator[_Entry]:
                 break
             yield e
             k += 1
+        given = entries[k - 1][0] if k else given
         if k < n:
             e = entries[k]
             heapq.heappush(heap, (e[0], offset, e[1], entries, k))
-
-
-def _beside(summary, start_time: int | None, end_time: int | None, wanted) -> list:
-    """The chunks right before a time range and right after it, by the times in
-    their headers. No checksum covers those: a wrong one can put a chunk
-    outside a range that its messages are in. One that was read isn't read again."""
-    chunks = [ci for ci in summary.found_chunks if not isinstance(ci, _Span)]
-    before = [ci for ci in chunks if start_time is not None and ci.message_end_time < start_time]
-    after = [ci for ci in chunks if end_time is not None and ci.message_start_time >= end_time]
-    beside = [*([max(before, key=lambda ci: ci.message_end_time)] if before else []),
-              *([min(after, key=lambda ci: ci.message_start_time)] if after else [])]
-    known = getattr(summary, "times_hold", ())
-    return [ci for ci in beside
-            if ci.message_start_time <= ci.message_end_time and (ci.chunk_start_offset, wanted) not in known]
 
 
 def _in_range(ci, start_time: int | None, end_time: int | None) -> bool:
@@ -830,14 +1064,6 @@ def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=Tru
     if not entries:
         return entries
     last = entries[-1][0] if sort else max(map(_TIME, entries))
-    if not ci.message_index_length and not isinstance(ci, _Span):
-        # No checksum covers the times in a chunk's header, which are what reads go by without an index.
-        first = entries[0][0] if sort else min(map(_TIME, entries))
-        start, end = ci.message_start_time, ci.message_end_time
-        if not start <= first <= last <= end and (start or end):  # both 0: a writer that leaves them out
-            times = [e[0] for e in _chunk_entries(fd, ci, None, checked=True)]  # the other channels' too
-            raise _BadChunk(replace(ci, message_start_time=min(times), message_end_time=max(times)),
-                            "its header has other times than its messages")
     if start_time is not None or end_time is not None:
         entries = [
             e for e in entries
