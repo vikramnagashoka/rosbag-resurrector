@@ -110,8 +110,9 @@ def split_export(
                 ...
             test/
                 ...
-            split_manifest.json   (records the split ratios + strategy + boundaries,
-                                   for "random" the rows of each table)
+            split_manifest.json   (records the split ratios + strategy + boundaries
+                                   in seconds from the recording's start, for
+                                   "random" the rows of each table)
 
     Both strategies stream: memory is bounded by the chunk size, not the
     topic size. A split with no rows gets no subdirectory. The splits
@@ -170,7 +171,7 @@ def split_export(
     split = validate_split_ratios(split)
     check_strategy(strategy, format)
     windows = _time_windows(bag_frame, split) if strategy == "time" else []
-    topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for *_, part in windows],
+    topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for _, part in windows],
                           sync=sync, anchor=sync_anchor, action_topics=action_topics)
     aligned = {"sync": sync, "sync_method": sync_method, "sync_tolerance_ms": sync_tolerance_ms,
                "sync_anchor": sync_anchor}
@@ -179,7 +180,7 @@ def split_export(
         raise error
     used = SyncUsed(sync_method, sync_tolerance_ms)
     if synced and sync_anchor is None and windows:
-        aligned["sync_anchor"] = shared_anchor([(part, topics) for *_, part in windows], "split")
+        aligned["sync_anchor"] = shared_anchor([(part, topics) for _, part in windows], "split")
     output = user_path(output)
     names = export_names(topics, format, sync)
     writes = [f"{name}/{n}" for name in split for n in names] + [SPLIT_MANIFEST]
@@ -232,7 +233,7 @@ def _split_export_time(
     topics: list[str],
     output: Path,
     split: dict[str, float],
-    windows: list[tuple[str, float, float, "BagFrame"]],
+    windows: list[tuple[str, "BagFrame"]],
     *,
     format: str,
     name: str,
@@ -252,7 +253,8 @@ def _split_export_time(
     skipped = []
     written = 0
     unfinished: dict = {}
-    for split_name, start_sec, end_sec, sliced in windows:
+    for split_name, sliced in windows:
+        start_sec, end_sec = sliced._window_sec  # noqa: SLF001
         folder = output / split_name
         folder.mkdir()
         try:
@@ -265,11 +267,9 @@ def _split_export_time(
             empty = why_empty(e, sliced, topics)
             # A short window can hold no messages; that split is just empty.
             shutil.rmtree(folder, ignore_errors=True)
-            # Counted from the recording's start, also when a slice of it is split.
-            begin = (bag_frame._window_ns[0] - bag_frame._recorded.start_time_ns) / 1e9  # noqa: SLF001
             logger.warning(
                 "Split '%s' (%.3fs to %.3fs) has no messages%s; nothing written for it",
-                split_name, begin + start_sec, begin + end_sec, f" on the anchor {e.anchor}" if e.anchor else "",
+                split_name, start_sec, end_sec, f" on the anchor {e.anchor}" if e.anchor else "",
             )
         skipped += skipped_topics(empty, split=split_name)
         manifest["splits"][split_name] = {
@@ -396,8 +396,8 @@ def _split_export_random(
 
 def _time_windows(
     bag_frame: "BagFrame", split: dict[str, float],
-) -> list[tuple[str, float, float, "BagFrame"]]:
-    """``(split, start_sec, end_sec, its slice of the bag)`` in order."""
+) -> list[tuple[str, "BagFrame"]]:
+    """``(split, its slice of the bag)`` in order."""
     from resurrector.core.bag_frame import TimeslicedBagFrame
 
     boundaries = _cumulative_time_boundaries(split, bag_frame.duration_sec)
@@ -408,7 +408,7 @@ def _time_windows(
         # can be zero). Keep it strictly exclusive until the final split.
         last = i == len(boundaries) - 1
         part = TimeslicedBagFrame(bag_frame, start_sec, None if last else end_sec)
-        windows.append((name, start_sec, end_sec, part))
+        windows.append((name, part))
         start_sec = end_sec
     return windows
 

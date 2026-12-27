@@ -279,6 +279,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - LeRobot lists text fields and topics without numbers as left out, and
   refuses a rate over 240 with a camera before it reads the bag. What it says
   about a split or a slice names the split, in seconds from the bag's start.
+- `split_manifest.json` gives each time split's range in seconds from the
+  bag's start, also when a slice was split (`--start`, `bf.time_slice`), so
+  `bf.time_slice(start_sec, end_sec)` cuts the same rows out again.
 - A dataset version without bags, with an anchor its bags don't have, with
   nothing to export or with metadata of the wrong type is refused when it's
   made, and what will stop its export as things are is said. RLDS datasets carry

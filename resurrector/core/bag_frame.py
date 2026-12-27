@@ -821,6 +821,14 @@ class BagFrame:
         return start, end
 
     @property
+    def _window_sec(self) -> tuple[float, float]:
+        """Start and end in seconds from the start of the recording, also for a
+        slice of a slice: the numbers to say, and to write in a file."""
+        zero = self._recorded.start_time_ns
+        start, end = self._window_ns
+        return (start - zero) / 1e9, (end - zero) / 1e9
+
+    @property
     def message_count(self) -> int:
         """Total number of messages across all topics."""
         return self.metadata.message_count

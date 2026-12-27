@@ -442,6 +442,46 @@ class TestTimeSplitEmptyWindow:
 # Stratified — should raise NotImplementedError
 # ---------------------------------------------------------------------------
 
+class TestSplitTimes:
+    """A split's times are the recording's, also when a slice of it is split,
+    so what the manifest and the log say cuts the same rows out again."""
+
+    WITH_A_GAP = "/gap"  # nothing from 6 to 10 s: the second split of the slices is empty
+
+    @pytest.fixture
+    def bag(self, tmp_dir):
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        zero = 123_456_789
+        return write_typed_bag(tmp_dir / "gap.mcap", {self.WITH_A_GAP: ("pkg/msg/X", "float64 x")}, [
+            (zero + i * 50_000_000, self.WITH_A_GAP, {"x": float(i)}) for i in range(400) if not 120 <= i < 200])
+
+    @pytest.mark.parametrize("cut", ["whole", "slice", "slice of a slice", "terminal"])
+    def test_cut_the_same_rows_again(self, bag, tmp_dir, caplog, cut):
+        import polars as pl
+        from resurrector.core.bag_frame import BagFrame
+
+        bf, out = BagFrame(bag), tmp_dir / "out"
+        split = dict.fromkeys("abcd", 0.25)
+        if cut == "terminal":
+            args = ["export", str(bag), "-t", self.WITH_A_GAP, "--start", "2", "--end", "18", "-o", str(out)]
+            result = CliRunner().invoke(app, args + [a for n, r in split.items() for a in ("--split", f"{n}={r}")])
+            assert result.exit_code == 0, result.output
+        else:
+            part = {"whole": bf, "slice": bf.time_slice(2, 18), "slice of a slice": bf.time_slice(1, 19).time_slice(1, 17)}[cut]
+            part.export([self.WITH_A_GAP], format="parquet", output=str(out), split=split)
+        splits = json.loads((out / "split_manifest.json").read_text())["splits"]
+        ends = [splits[n]["end_sec"] for n in split]
+        assert [splits[n]["start_sec"] for n in split][1:] == ends[:-1]
+        assert (splits["a"]["start_sec"], ends[-1]) == ((0.0, bf.duration_sec) if cut == "whole" else (2.0, 18.0))
+        for name, at in splits.items():
+            rows = bf.time_slice(at["start_sec"], at["end_sec"])[self.WITH_A_GAP].to_polars()
+            file = out / name / "gap.parquet"
+            assert rows["timestamp_ns"].to_list() == (pl.read_parquet(file)["timestamp_ns"].to_list() if file.exists() else []), name
+        if cut != "whole":
+            assert "Split 'b' (6.000s to 10.000s) has no messages" in caplog.text
+
+
 class TestSplitExportStratified:
     def test_stratified_raises(self, synth_bag, tmp_dir):
         from resurrector.core.bag_frame import BagFrame
