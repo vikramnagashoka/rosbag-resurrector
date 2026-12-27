@@ -12,7 +12,7 @@ import pytest
 
 from resurrector.core.bag_frame import BagFrame
 from tests.fixtures.rlds import fake_tensorflow
-from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+from tests.fixtures.typed_bag import FLOAT, T0, write_typed_bag
 
 MS = 1_000_000
 TOPICS = ["/fast", "/stops", "/one", "/none", "/tick", "/count"]
@@ -29,11 +29,11 @@ def _bag(path: Path, stops: int) -> Path:
         *((i * 50 * MS, "/fast", {"data": float(i)}) for i in range(200)),
         *((i * 50 * MS, "/stops", {"data": float(i)}) for i in range(stops)),
         *((i * 100 * MS, "/count", {"data": 2**60 + i}) for i in range(100)),
-        (4_000 * MS, "/one", {"data": 1.0}), (1_000 * MS, "/tick", {}), (9_000 * MS, "/tick", {}),
+        (4_000 * MS, "/one", {"data": 1.0}),
     ]
     whole = write_typed_bag(path.with_suffix(".whole"), {
         **dict.fromkeys(["/fast", "/stops", "/one", "/none"], FLOAT),
-        "/tick": ("std_msgs/msg/Empty", ""), "/count": ("std_msgs/msg/Int64", "int64 data\n")}, messages)
+        "/count": ("std_msgs/msg/Int64", "int64 data\n")}, messages)
     with open(whole, "rb") as src, open(path, "wb") as dst:
         reader, writer, n = make_reader(src), Writer(dst), 0
         writer.start()
@@ -46,6 +46,11 @@ def _bag(path: Path, stops: int) -> Path:
             n += channel.topic == "/fast"
             cut = channel.topic == "/fast" and n % 40 == 0
             writer.add_message(ids[channel.id], m.log_time, m.data[:6] if cut else m.data, m.publish_time)
+        # The oldest mcap-ros2-support can't write a type without fields.
+        empty = writer.register_schema(name="std_msgs/msg/Empty", encoding="ros2msg", data=b"")
+        tick = writer.register_channel("/tick", "cdr", empty)
+        for at in (1, 9):
+            writer.add_message(tick, T0 + at * 1000 * MS, b"\0\1\0\0\0", T0 + at * 1000 * MS)
         writer.finish()
     whole.unlink()
     return path
