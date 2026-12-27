@@ -11,7 +11,6 @@ import contextlib
 import copy
 import html
 import itertools
-import logging
 import math
 import re
 import threading
@@ -29,6 +28,7 @@ from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError,
     UnreadableBagError, went_without,
 )
+from resurrector.core.part import naming, part_logger
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import comma_note, topic_list
@@ -43,7 +43,7 @@ from resurrector.ingest.health_check import (
 )
 from resurrector.ingest.scanner import files_around, recording_size
 
-logger = logging.getLogger("resurrector.core.bag_frame")
+logger = part_logger("resurrector.core.bag_frame")
 
 # (bag, topic, field) already warned about; (bag, topic) for a topic whose
 # warning comes from elsewhere (an export has its own).
@@ -319,12 +319,13 @@ class TopicView:
                  and (bag, self._topic_name, n) not in _WARNED_LEFT_OUT}
         if named:
             _WARNED_LEFT_OUT.update((bag, self._topic_name, n) for n in named)
-            logger.warning(
-                "%s: %s not in the table: %s. Read %s with iter_messages().",
-                self._topic_name, "1 field is" if len(named) == 1 else f"{len(named)} fields are",
-                "; ".join(f"{n} ({what})" for n, what in named.items()),
-                "it" if len(named) == 1 else "them",
-            )
+            with naming():  # no bag: it's the topic's type, see share_warnings()
+                logger.warning(
+                    "%s: %s not in the table: %s. Read %s with iter_messages().",
+                    self._topic_name, "1 field is" if len(named) == 1 else f"{len(named)} fields are",
+                    "; ".join(f"{n} ({what})" for n, what in named.items()),
+                    "it" if len(named) == 1 else "them",
+                )
 
     def iter_messages(self) -> Iterator[Message]:
         """Yield raw decoded messages one at a time. Memory bounded by message size.

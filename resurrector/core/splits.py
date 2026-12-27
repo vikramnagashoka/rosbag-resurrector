@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from resurrector.core.part import naming
 from resurrector.core.paths import check_name, user_path
 from resurrector.core.streaming import quietly
 from resurrector.core.topic_names import each_clash_once, safe_names
@@ -258,10 +259,11 @@ def _split_export_time(
         folder = output / split_name
         folder.mkdir()
         try:
-            empty = Exporter()._write(
-                sliced, topics, format, folder, name=f"{name}_{split_name}", split=split_name, part=split_name,
-                unfinished=unfinished, **settings,
-            )
+            with naming(split=split_name):
+                empty = Exporter()._write(
+                    sliced, topics, format, folder, name=f"{name}_{split_name}", split=split_name, part=split_name,
+                    unfinished=unfinished, **settings,
+                )
             written += 1
         except EmptyExportError as e:
             empty = why_empty(e, sliced, topics)

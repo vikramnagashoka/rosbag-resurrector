@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import re
 import shutil
 import struct
@@ -49,12 +48,13 @@ import polars as pl
 
 from resurrector.core.exceptions import EpisodeTooLargeError
 from resurrector.core.export_listing import some
+from resurrector.core.part import naming, part_logger
 from resurrector.core.topic_names import safe_names, topic_of_column
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
 
-logger = logging.getLogger("resurrector.core.rlds_export")
+logger = part_logger("resurrector.core.rlds_export")
 
 DATASET_NAME = "rosbag"
 DATASET_VERSION = "1.0.0"
@@ -126,7 +126,7 @@ class RldsWriter:
 
     def __init__(
         self, folder: Path, split: str = "train", *, task: str | None = None,
-        is_action: Callable[[str], bool] = lambda column: False,
+        is_action: Callable[[str], bool] = lambda column: False, called: str = "",
     ) -> None:
         try:
             import tensorflow as tf
@@ -141,6 +141,7 @@ class RldsWriter:
         self._split = split
         self._task = task
         self._is_action = is_action
+        self._called = f" of {called}" if called else ""  # which of the datasets of several topics it is
         self._work = folder / ".columns"
         self._columns: dict[str, _Column] = {}
         self._episodes: list[tuple[str, int]] = []  # (bag, steps)
@@ -273,8 +274,9 @@ class RldsWriter:
             dtypes[column.name] = dtype
             if dtype == "float64" and max(-column.low, column.high) > 2**53:
                 logger.warning(
-                    "Column %r has integers beyond +/-2**53 and no value in some steps, so it is written as "
-                    "float64 with those integers rounded. Export to Parquet to keep them exact.", column.name,
+                    "Column %r%s has integers beyond +/-2**53 and no value in some steps, so it is written as "
+                    "float64 with those integers rounded. Export to Parquet to keep them exact.",
+                    column.name, self._called,
                 )
         numbytes = 0
         for i, (bag, steps) in enumerate(self._episodes):
@@ -650,21 +652,23 @@ def export_rlds(
     from resurrector.core.sync import views_of
 
     topics = list(dict.fromkeys(t for _, chosen in bags for t in chosen))
-    span = "the exported range" if unfinished is None else f"the split {split!r}"
+    this = "" if unfinished is None else split
     split = re.sub(r"\W", "_", split)
     empty = set(range(len(bags)))
     called = episode_names(bags)
 
     def write(where: Path, tables: Iterable[tuple[int, Iterable[pl.DataFrame]]], is_action, of: str = "") -> bool:
         where.mkdir(exist_ok=True)
-        writer = RldsWriter(where, split, task=task, is_action=is_action)
+        writer = RldsWriter(where, split, task=task, is_action=is_action, called="" if where == folder else where.name)
         names = []
         tables = list(tables)  # each bag's chunks are read when its turn comes
         for i, (at, chunks) in enumerate(tables, 1):
             bag = called[at]
             if on_bag:
                 on_bag(i, len(tables), bag if where == folder else f"{bag}, {where.name}")
-            if writer.episode(bag, chunks):
+            with naming(split=this, bag=bag if len(bags) > 1 else ""):
+                wrote = writer.episode(bag, chunks)
+            if wrote:
                 names.append(bag)
                 empty.discard(at)
             elif len(bags) > 1:
@@ -676,7 +680,8 @@ def export_rlds(
             return False
 
         def finish() -> None:
-            writer.finish(f"Recorded in {some(names)}. Exported with RosBag Resurrector.", metadata)
+            with naming(split=this):
+                writer.finish(f"Recorded in {some(names)}. Exported with RosBag Resurrector.", metadata)
             if writer.failures:
                 raise ExportError(writer.failures, where, "rlds")
 
@@ -711,7 +716,7 @@ def export_rlds(
             tables = ((i, topic_chunks(views_of(bf, chosen)[topic], downsample_hz))
                       for i, (bf, chosen) in enumerate(bags) if topic in chosen)
             if not write(folder / folder_name, tables, lambda column: topic in action_topics, f" on {topic}"):
-                logger.warning("Topic '%s' has no messages in %s; no dataset written for it", topic, span)
+                logger.warning("Topic '%s' has no messages in the exported range; no dataset written for it", topic)
     if len(empty) == len(bags):
         errors = [no_rows(*bag, sync_anchor if sync else None) for bag in bags]
         anchor = next((e.anchor for e in errors if e.anchor), None)

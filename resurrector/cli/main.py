@@ -3242,6 +3242,7 @@ def index_frames_cmd(
     import duckdb
 
     from resurrector.core.exceptions import ClipModelError
+    from resurrector.core.part import naming
     from resurrector.core.vision import FrameSearchEngine
     from resurrector.cli.formatters import create_progress
     from resurrector.ingest.indexer import BagIndex, OnDemandIndex
@@ -3299,10 +3300,11 @@ def index_frames_cmd(
                                     completed=done + share)
 
                 try:
-                    results = engine.index_topics(
-                        bag["id"], bag_path, topic=topic, sample_hz=sample_hz,
-                        batch_size=batch_size, force=force, on_progress=show,
-                    )
+                    with naming(bag=names[str(bag_path)]):
+                        results = engine.index_topics(
+                            bag["id"], bag_path, topic=topic, sample_hz=sample_hz,
+                            batch_size=batch_size, force=force, on_progress=show,
+                        )
                 except (ImportError, ClipModelError) as e:
                     # The same for every bag: say it once.
                     err_console.print(f"[red]{rich_escape(str(e))}[/red]")

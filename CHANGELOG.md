@@ -279,6 +279,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - LeRobot lists text fields and topics without numbers as left out, and
   refuses a rate over 240 with a camera before it reads the bag. What it says
   about a split or a slice names the split, in seconds from the bag's start.
+- What is logged while several splits or bags are exported, overlaid, joined
+  or indexed for search starts with the split's or bag's name, and a note on
+  a column names its table.
 - `split_manifest.json` gives each time split's range in seconds from the
   bag's start, also when a slice was split (`--start`, `bf.time_slice`), so
   `bf.time_slice(start_sec, end_sec)` cuts the same rows out again.

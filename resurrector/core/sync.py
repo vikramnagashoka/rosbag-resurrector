@@ -104,7 +104,6 @@ from __future__ import annotations
 
 import functools
 import itertools
-import logging
 import math
 from collections import deque
 from typing import Any, Callable, Iterable, Iterator
@@ -122,13 +121,14 @@ from resurrector.core.exceptions import (
     SyncSchemaDriftError,
     UndecodableTopicError,
 )
+from resurrector.core.part import part_logger
 from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import anchor_name, safe_name, safe_names, topic_list, topic_of_column
 from resurrector.core.units import called, limit_as_json, ms_to_ns, number, read_limit, whole_number
 from resurrector.ingest.latched import is_latched
 from resurrector.ingest.parser import peeking
 
-log = logging.getLogger("resurrector.core.sync")
+log = part_logger("resurrector.core.sync")
 
 # Rows per chunk yielded by iter_synchronize, and per input chunk the
 # streaming engine reads. The streaming engine holds one input chunk per

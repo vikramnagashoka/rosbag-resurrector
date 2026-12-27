@@ -9,7 +9,6 @@ an MCAP file come out of here in their ROS 2 form, name, definition and bytes
 from __future__ import annotations
 
 import errno
-import logging
 import os
 import re
 import shlex
@@ -28,8 +27,6 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 
 import numpy as np
 
-logger = logging.getLogger("resurrector.ingest.parser")
-
 from mcap.exceptions import McapError
 from mcap.reader import make_reader
 from mcap.records import Channel, Chunk, Message as McapMessage, Schema
@@ -40,6 +37,7 @@ from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, ImpossibleTimeError, NotABagError, UndecodableTopic,
     UnreadableBagError, bag_problem,
 )
+from resurrector.core.part import bag_here, part_logger
 from resurrector.core.paths import user_path
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
@@ -51,6 +49,8 @@ from resurrector.ingest.ros2msg import (
     parse_definitions, payload_column, row_list_max, split_definitions,
 )
 from resurrector.ingest.standard_msgs import STANDARD_TYPES
+
+logger = part_logger("resurrector.ingest.parser")
 
 
 @dataclass
@@ -1427,7 +1427,8 @@ def _decode_failure(
     """Log a message that didn't decode; return its ``_parse_error`` placeholder."""
     seen = DECODE_FAILURES.get(None)
     if seen is not None and not _PEEKING.get():
-        seen.setdefault(msg_type, [0, str(exc) or type(exc).__name__])[0] += 1
+        where = f" in {bag}" if (bag := bag_here()) else ""
+        seen.setdefault(msg_type + where, [0, str(exc) or type(exc).__name__])[0] += 1
     if failures is None or failures.first(msg_type, exc):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
     return {"_parse_error": True, "_msg_type": msg_type, "_raw_size": len(data),

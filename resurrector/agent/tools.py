@@ -697,6 +697,7 @@ _REPORTED = {
     "%s would get the same": "column_prefixes",
     "Topic %s gained columns": "left_out_columns",
     "Topic '%s' has no messages": "skipped_topics",
+    "Topic %s has no messages": "skipped_topics",
     "Topic %s has no numeric fields": "skipped_topics",
     "%s Skipping that bag.": "skipped_topics",
     "CDR parse error": "decode_failures",
@@ -737,7 +738,7 @@ class _CoreWarnings(logging.Handler):
             logging.lastResort.handle(record)
         if (_warned.get(None) is self and len(self._records) < self.LIMIT
                 and record.name.startswith(("resurrector.core.", "resurrector.ingest."))):
-            self._records.setdefault(record.getMessage(), str(record.msg))
+            self._records.setdefault(record.getMessage(), getattr(record, "unnamed", str(record.msg)))
 
     def notes(self, result: dict[str, Any]) -> list[str]:
         """What ``result`` doesn't say already, each at most 500 characters (a long list of names

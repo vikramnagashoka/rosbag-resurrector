@@ -444,6 +444,16 @@ class TestCommands:
         run("scan", path)
         assert "none.mcap: no image topics, nothing to index" in run("index-frames", path).stdout
 
+    def test_damaged_frames_name_their_bag(self, run, tmp_path, caplog):
+        cut = raw_msg("rgb8", b"\0" * 10, SIZE * 3, h=SIZE, w=SIZE)
+        (tmp_path / "bags").mkdir()
+        for name in "ab":
+            write_images(tmp_path / "bags" / f"{name}.mcap", {"/cam": [*camera(0.2, 10), cut]})
+        run("scan", tmp_path / "bags")
+        run("index-frames", tmp_path / "bags", "--sample-hz", 10)
+        for name in "ab":
+            assert f"{name}.mcap: 1 frame(s) on /cam couldn't be decoded and were skipped." in caplog.messages
+
     def test_a_bad_rate_leaves_the_index_alone(self, run, bag, tmp_path):
         """Would catch: --force --sample-hz 0 deleting the embeddings, then dividing by zero."""
         run("scan", bag)

@@ -44,7 +44,6 @@ from __future__ import annotations
 import errno
 import importlib.util
 import itertools
-import logging
 import os
 import platform
 import re
@@ -62,6 +61,7 @@ import polars as pl
 from resurrector.core.bag_text import sec_text
 from resurrector.core.capabilities import load_extra
 from resurrector.core.invocation import command_prefix, quote_arg
+from resurrector.core.part import naming, part_logger
 from resurrector.core.paths import user_path
 from resurrector.ingest.images import to_display, to_png, value_range
 from resurrector.ingest.parser import parse_bag
@@ -83,7 +83,7 @@ from resurrector.core.units import called, number, whole_number
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
 
-logger = logging.getLogger("resurrector.core.export")
+logger = part_logger("resurrector.core.export")
 
 CHUNK_SIZE = 50_000
 
@@ -988,10 +988,7 @@ class Exporter:
             if chunks is None:
                 # Every format writes nothing for it: a header-less
                 # CSV or an empty HDF5 file says nothing a reader can use.
-                logger.warning(
-                    "Topic '%s' has no messages in %s; no file written for it",
-                    topic, f"the split {part!r}" if part else "the exported range",
-                )
+                logger.warning("Topic '%s' has no messages in the exported range; no file written for it", topic)
                 empty[topic] = NO_MESSAGES
                 continue
             self._stream_dataframe_chunks(chunks, format, folder, names[topic])
@@ -1803,7 +1800,8 @@ def warn_left_out_of_export(views: Iterable, others: Mapping[str, str] = {}) -> 
         if not fields or key in _WARNED:
             continue
         _WARNED.add(key)
-        logger.warning("%s: %s", view.name, left_out_text(view, fields))
+        with naming():  # neither: it's said of every split and bag
+            logger.warning("%s: %s", view.name, left_out_text(view, fields))
 
 
 def left_out_text(view, fields: dict[str, str], others: Sequence[str] = ()) -> str:
@@ -1976,7 +1974,8 @@ class _NumpyColumns:
     datetimes).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, table: str) -> None:
+        self._table = table
         self._targets: dict[str, "pl.DataType | None"] = {}
         self._first_dtypes: dict[str, pl.DataType] = {}
         self._held: dict[str, int] = {}
@@ -2096,9 +2095,9 @@ class _NumpyColumns:
             and _beyond_float64_exact(series)
         ):
             logger.warning(
-                "Column %r has integers beyond +/-2**53; they are written "
+                "%s: column %r has integers beyond +/-2**53; they are written "
                 "as float64 and rounded. Export to Parquet to keep them "
-                "exact.", col,
+                "exact.", self._table, col,
             )
             self._warned.add(col)
         return series.cast(target, strict=True).to_numpy()
@@ -2107,6 +2106,7 @@ class _NumpyColumns:
 def _write_numpy_columns(
     chunks: Iterable,
     append: Callable[[str, np.ndarray, bool], None],
+    table: str,
 ) -> tuple[int, list[ExportColumnFailure]]:
     """Convert every column of every chunk with :class:`_NumpyColumns` and
     pass it to ``append(col, array, is_text)``, which creates the
@@ -2122,9 +2122,10 @@ def _write_numpy_columns(
     A column that fails to convert or append is recorded once and skipped
     from then on (an ``OSError`` ends the export instead); so is any column that doesn't end with exactly
     ``rows_written`` rows. The caller removes failed columns from its
-    output. Returns ``(rows_written, failures)``.
+    output. ``table`` is what its warnings call the output. Returns
+    ``(rows_written, failures)``.
     """
-    columns = _NumpyColumns()
+    columns = _NumpyColumns(table)
     failures: list[ExportColumnFailure] = []
     failed: set[str] = set()
     lengths: dict[str, int] = {}
@@ -2638,7 +2639,7 @@ def _write_hdf5(
             ds.resize((start + len(arr),))
             ds[start:] = arr
 
-        rows_written, failures = _write_numpy_columns(signals.between(chunks), append)
+        rows_written, failures = _write_numpy_columns(signals.between(chunks), append, name)
         for failure in failures:
             if failure.column in datasets:
                 del group[failure.column]
@@ -2674,7 +2675,7 @@ def _stream_numpy(chunks: Iterable, output_path: Path, name: str) -> ExportResul
             text_cols.add(col)
         col_chunks.setdefault(col, []).append(arr)
 
-    rows_written, failures = _write_numpy_columns(chunks, append)
+    rows_written, failures = _write_numpy_columns(chunks, append, name)
     failed_cols = {failure.column for failure in failures}
 
     # Written here and not by np.savez_compressed, which takes the arrays as
@@ -2687,7 +2688,7 @@ def _stream_numpy(chunks: Iterable, output_path: Path, name: str) -> ExportResul
             if col in failed_cols:
                 continue
             if col in text_cols:
-                array = _fixed_width_text(col, parts)
+                array = _fixed_width_text(col, parts, name)
             else:
                 array = np.concatenate(parts) if len(parts) > 1 else parts[0]
             del parts
@@ -2700,7 +2701,7 @@ def _stream_numpy(chunks: Iterable, output_path: Path, name: str) -> ExportResul
     return ExportResult(path=filepath, rows_written=rows_written, failures=failures)
 
 
-def _fixed_width_text(col: str, parts: list[np.ndarray]) -> np.ndarray:
+def _fixed_width_text(col: str, parts: list[np.ndarray], table: str) -> np.ndarray:
     """One ``<U`` array from a text column's object-array parts.
 
     Filled part by part, each part dropped once copied, so only one
@@ -2712,11 +2713,11 @@ def _fixed_width_text(col: str, parts: list[np.ndarray]) -> np.ndarray:
     nbytes = total * width * 4
     if nbytes > _NPZ_TEXT_WARN_BYTES:
         logger.warning(
-            "Column %r is written to .npz as fixed-width text: %d rows, each "
+            "%s: column %r is written to .npz as fixed-width text: %d rows, each "
             "as wide as its longest value (%d characters), %.0f MB before "
             "compression and in memory while writing. Export to Parquet or "
             "Zarr to store each string at its own length.",
-            col, total, width, nbytes / 2**20,
+            table, col, total, width, nbytes / 2**20,
         )
     out = np.empty(total, dtype=f"<U{width}")
     start = 0
@@ -2822,7 +2823,7 @@ def _write_zarr(
         if len(arr):
             arrays[col].append(arr)
 
-    rows_written, failures = _write_numpy_columns(signals.between(chunks), append)
+    rows_written, failures = _write_numpy_columns(signals.between(chunks), append, filepath.stem)
     for failure in failures:
         if failure.column in arrays:
             del root[names[failure.column]]

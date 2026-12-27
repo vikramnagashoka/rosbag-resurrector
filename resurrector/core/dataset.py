@@ -30,6 +30,7 @@ import duckdb
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.bag_text import short_names
+from resurrector.core.part import naming
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
 from resurrector.core.topic_names import anchor_name, topic_list
 from resurrector.core.units import NO_LIMIT, called, limit_as_json, number
@@ -749,9 +750,10 @@ class DatasetManager:
             folder = output_path / folders[i] if folders else output_path
             folder.mkdir(exist_ok=True)
             try:
-                left_out[i] = Exporter()._write(bf, topics, export_format, folder, name=version, sync=synced,
-                                                used=used, part=names[i],
-                                                sync_boundary=_boundary(sync_cfg, [(bf, topics)]), **settings)
+                with naming(bag=names[i] if len(episodes) > 1 else ""):
+                    left_out[i] = Exporter()._write(bf, topics, export_format, folder, name=version, sync=synced,
+                                                    used=used, part=names[i],
+                                                    sync_boundary=_boundary(sync_cfg, [(bf, topics)]), **settings)
             except EmptyExportError as e:
                 if len(episodes) == 1:
                     raise
