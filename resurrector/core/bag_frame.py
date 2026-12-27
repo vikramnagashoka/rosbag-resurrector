@@ -1044,7 +1044,7 @@ class BagFrame:
         """
         from resurrector.ingest.clock import Clock
         from resurrector.ingest.health_check import (
-            EXACT_MESSAGES, TopicHealthState, _worst_first, judge_by_the_rest, update_state,
+            EXACT_MESSAGES, TopicHealthState, _worst_first, judge_by_the_rest, too_few, update_state,
         )
 
         if config is not None and not isinstance(config, HealthConfig):
@@ -1108,7 +1108,7 @@ class BagFrame:
                 e, None if progress is None else lambda n: progress(max(n, seen))) from None
 
         for name, state in states.items():
-            if (state.begins_ns is None and state.ends_ns is None) or state.seen >= config.min_messages_for_rate_check:
+            if (state.begins_ns is None and state.ends_ns is None) or not too_few(state, config):
                 continue
             parser = earlier.get(name) or later.get(name) or self._parser
             info = parser._infos()[name]  # noqa: SLF001

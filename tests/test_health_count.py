@@ -388,7 +388,7 @@ class TestEverywhere:
         # Would catch: "/batch has silences in b.mcap: 641.0 Hz over the bag, 1093.9 Hz without them".
         note, others = infer_contract([bag]).notes
         assert note.startswith("/holes has silences") and "100.0 Hz without them" in note
-        assert "/batch_silent: Gap of" in others and "/holes" not in others and "/batch:" not in others
+        assert "/batch_silent: 1 gap of" in others and "/holes" not in others and "/batch:" not in others
 
 
 class TestCounting:

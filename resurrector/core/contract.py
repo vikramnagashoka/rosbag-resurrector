@@ -274,19 +274,19 @@ def _until_the_end(topic: TopicInfo, bag_end_ns: int) -> float | None:
     return min(topic.frequency_hz, 1e9 * topic.message_count / (bag_end_ns - topic.first_time_ns))
 
 
-def _by_health(path: Path) -> tuple[dict[str, float], dict[str, tuple[float, str]], dict[str, str]]:
+def _by_health(path: Path) -> tuple[dict[str, float], dict[str, tuple[float, str]], dict[str | None, str]]:
     """By the bag's health: each topic's rate without its silences, which a recording without one has;
     what share of its messages each that lost some is missing, and what else that may be; and the worst
-    that was found of each. That reads all of the bag, so a damaged one is an error here."""
+    that was found of each topic, and of the whole recording (None). That reads all of the bag, so a
+    damaged one is an error here."""
     from resurrector.core.bag_frame import BagFrame
 
     sending, lost, worst = {}, {}, {}
-    for t, th in BagFrame(path).health_report().topic_scores.items():
-        found = [i for i in th.issues if i.severity in (Severity.WARNING, Severity.ERROR)
-                 and i.check_name in ("time_gaps", "topic_completeness", "message_rate_stability")]
-        if found:
-            worst[t] = max(found, key=lambda i: (i.severity is Severity.ERROR, "missing" in i.details,
-                                                 i.details.get("gap_duration_ms", 0.0))).message
+    report = BagFrame(path).health_report()
+    for issue in report.issues_by_check():  # the most severe first
+        if issue.severity is not Severity.INFO and issue.check_name != "message_size_anomalies":  # a contract has no sizes
+            worst.setdefault(issue.topic, issue.message)
+    for t, th in report.topic_scores.items():
         found = {name: value for r in th.results for name, value in r.details.items()}
         sending[t] = found.get("sending_hz", 0.0)
         if found.get("may_lack"):
@@ -343,7 +343,7 @@ def infer_contract(
     lossy: dict[str, str] = {}
     lost: dict[str, tuple[float, str, str]] = {}  # (share, bag, what else it may be)
     missing_parts: dict[str, None] = {}
-    worst: list[dict[str, str]] = []
+    worst: list[dict[str | None, str]] = []
     for p in paths:
         if note := say_missing(p, log=False):
             missing_parts[note] = None
@@ -404,7 +404,8 @@ def infer_contract(
         if len(notes) > told or not all(rates):
             noted.add(name)
     for p, found in zip(paths, worst):
-        if rest := [f"{name}: {found[name]}" for name in sorted(common - noted) if name in found]:
+        rest = [found[None]] if None in found else []
+        if rest := rest + [f"{name}: {found[name]}" for name in sorted(common - noted) if name in found]:
             notes.append(f"The health report of {p.name} has warnings or errors, and the ranges are those of what was recorded. "
                          + "; ".join(rest[:3]) + (f"; and {len(rest) - 3} more" if len(rest) > 3 else ""))
 

@@ -203,6 +203,13 @@ class TestAPartOfARecording:
         for a in (5, 20.03, 50):
             assert warned(bf.time_slice(a, a + 1).health_report().issues) == [], a
 
+    def test_a_slice_with_ten_messages_or_more_is_too(self, tmp_path):
+        """Would catch: 100 and no word for 3 s in which every second message of a 10 Hz lidar is lost."""
+        lidar = np.concatenate([every(10, 30), every(5, 3, 30), every(10, 27, 33)])
+        bf = BagFrame(bag_of(tmp_path / "b.mcap", {"/imu": every(100, 60), "/lidar": lidar}))
+        (drop,) = warned(bf.time_slice(30, 33).health_report().topic_scores["/lidar"].issues)
+        assert "dropped to 5.0Hz (expected ~10.0Hz)" in drop.message
+
     def test_a_slice_with_its_own_rate_is_not_judged_by_the_whole(self, tmp_path):
         """A camera at 10 Hz for 20 s of its 60, else at 30: within those it is a steady 10 Hz topic."""
         cam = np.concatenate([every(30, 20), every(10, 20, 20), every(30, 20, 40)])

@@ -175,7 +175,7 @@ class TestLostAtRandom:
         contract = infer_contract([good, poor])
         (note,) = contract.notes
         assert note.startswith("The health report of poor.mcap has warnings or errors")
-        assert "/cam: Topic ends 20.0s before bag end" in note and "/lidar: Gap of 4100.0ms" in note and "/imu: About 298 of 6000" in note
+        assert "/cam: Topic ends 20.0s before bag end" in note and "/lidar: 1 gap of 4.1s at 29.90s: about 40 of 600" in note and "about 298 of 6000" in note
         assert check_contract(good, contract).passed and check_contract(poor, contract).passed
         # That of the good bag alone knows better.
         (v,) = check_contract(poor, infer_contract([good])).violations

@@ -381,7 +381,7 @@ Every bag and every topic gets a quality score (0-100), and every point off has 
 
 - **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
 - **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
-- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster. Below 30 Hz it takes longer to tell: about 5 s at 5 Hz. On a topic that is judged by its count (see below), 8% fewer or more messages than usual. What a slower stretch lacks counts as missing
+- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster. Below 30 Hz it takes longer to tell: about 5 s at 5 Hz. On a topic that is judged by its count (see below), 8% fewer or more messages than usual. What a slower stretch lacks counts as missing, except on a node that sends whenever it is done with something, where one interval says nothing about the next: it took longer, and that is a warning
 - **Pauses of the whole recording** — a second or more, and a hundred intervals of the fastest topic, without a message on any topic: the recording was paused or stalled, or its clock was set. Told once for the bag and not as a gap of each topic
 - **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
 - **Stuck and missing stamps** — a `header.stamp` that stands still for a second or more while 10 or more messages come, or that isn't set on some of them
@@ -430,13 +430,13 @@ for issue in report.issues:
 - A silence on a topic that has nothing to send, such as `/cmd_vel`, `/joy`, contacts, or detections with nothing in view, looks like a gap. So does each pause of a second or more of a sensor that is switched on and off. Leave these out: see `--ignore-topic` below.
 - On a topic that sends one message for each object in view, fewer objects look like a slower rate.
 
-A contract knows the rate: `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. The check fails when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`), or when the topic stopped before the end and its average up to there is. `contract init` says so when health has warnings or errors about the good run itself.
+A contract knows the rate: `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. The check fails when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`), or when the topic stopped before the end and its average up to there is. `contract init` says so when health has warnings or errors about the good run itself, but for those about message sizes, which a contract doesn't hold.
 
 What is an **error**, and what a warning:
 
 | Finding | Error | Warning |
 |---|---|---|
-| A topic is silent, or slower | A second or more between messages, and at least five of its intervals, or of its longest usual silences where it is judged by its count | Shorter, or slower than usual for most of the recording |
+| A topic is silent, or slower | A second or more between messages, and at least five of its intervals, or of its longest usual silences where it is judged by its count | Shorter, or slower than usual for most of the recording, or slower on a node that sends whenever it is done with something |
 | A topic ends before the recording does | 10 seconds before, or a fifth of a recording shorter than 50 seconds. It costs a point per percent of the recording | Less, from 5% of the recording on |
 | Message sizes | A tenth of the messages have another size than usual | Fewer |
 | Messages missing | A fifth of the topic | Fewer. Five lost messages of a 1 kHz IMU are 6 ms |

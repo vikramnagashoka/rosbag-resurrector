@@ -39,6 +39,7 @@ judged as if it hadn't been (see :mod:`resurrector.ingest.clock`).
 
 from __future__ import annotations
 
+import copy
 import heapq
 import html
 import math
@@ -56,7 +57,7 @@ from resurrector.core.units import at_most, ms_to_ns, number, sec_to_ns
 from resurrector.ingest.clock import Clock, undo_in
 from resurrector.ingest.pace import FAR_NS as _FAR_NS
 from resurrector.ingest.pace import SHORTEST_PERIOD_NS as _SHORTEST_PERIOD_NS
-from resurrector.ingest.pace import Counts, Pauses, Stretch, Tally, at_the_same_time, pace_of
+from resurrector.ingest.pace import FEW_INTERVALS, Counts, Pauses, Stretch, Tally, at_the_same_time, pace_of
 from resurrector.ingest.pace import sent_every, typical_interval  # noqa: F401 (for callers from before 0.10)
 
 
@@ -341,6 +342,8 @@ _MANY_PUBLISHERS = 0.05
 
 _NEVER = 2**62
 _YEAR_2000_NS = 946_684_800 * 10**9
+# A message of a send that comes within so many sends was late, not lost.
+_MADE_UP_IN = 8
 # A topic whose messages all came within this is one burst, not a rate.
 _ONE_BURST_NS = 10_000_000
 
@@ -397,8 +400,9 @@ class _Largest:
         return len(self._heap)
 
     def remove(self, item: tuple) -> None:
-        self._heap.remove(item)
-        heapq.heapify(self._heap)
+        if item in self._heap:
+            self._heap.remove(item)
+            heapq.heapify(self._heap)
         self.count -= 1
         if self.count == len(self._heap):  # else the ends are those of one that isn't listed
             self.first = min((e[1] for e in self._heap), default=None)
@@ -407,6 +411,32 @@ class _Largest:
     def listed(self) -> list[tuple]:
         """``(size, start, end, *details)`` of the kept events, in time order."""
         return sorted(self._heap, key=lambda e: (e[1], e[2]))
+
+
+class _Stretches(_Largest):
+    """Stretches above the usual rate, or below it: ``(length, start, end, messages)``."""
+
+    __slots__ = ("_one",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._one: tuple[tuple, int, int] | None = None  # the last one, its intervals, how many the topic had at its end
+
+    def join(self, start: int, end: int, n: int, upto: int, state: TopicHealthState, config: HealthConfig) -> None:
+        """Add one of ``n`` intervals, of which the last is the topic's ``upto``-th, or make the last one that
+        much longer: they are one, cut in two by a message that came late, unless the usual rate came back in
+        between."""
+        if self._one is not None:
+            last, n_last, upto_last = self._one
+            between, sent = start - last[2], upto - n - upto_last
+            usual = abs(sent * state.interval_ns - between) < config.rate_drop_threshold * between
+            silent = sent * last[0] / n_last < 0.5 * between
+            if not usual and (between <= ms_to_ns(config.rate_drop_window_ms) or not silent):
+                self.remove(last)
+                start, n = last[1], upto - upto_last + n_last
+        item = (end - start, start, end, n * state.each)
+        self.add(*item)
+        self._one = item, n, upto
 
 
 def _with_silences(spans: np.ndarray, times: np.ndarray, at_least: float) -> np.ndarray:
@@ -456,6 +486,7 @@ class TopicHealthState:
     lost_of: tuple[int, float] | None = None
     unsure: bool = False
     uneven: float = 0.0
+    when_done: bool = False
 
     # Judging a part of a recording: the topic has messages before it, or after it. Where the
     # part begins and ends, if that's known of the topic: a silence there is one.
@@ -514,14 +545,16 @@ class TopicHealthState:
     before: list[int] = field(default_factory=list)  # last intervals before `pending` that no gap used
     open_gap: _LongInterval | None = None  # the messages after it are still to come
     used: int = 0  # how many of the first intervals in `pending` made up for a gap already
+    # The times just before `pending` that `open_gap` waits with, and which of the intervals are in a slow run.
+    waiting: tuple[np.ndarray, np.ndarray] | None = None
 
     # Rate drops.
-    slow: _Largest = field(default_factory=_Largest)
+    slow: _Stretches = field(default_factory=_Stretches)
     slow_ns: int = 0
     fewer_ns: int = 0  # what of it was found by how many messages came, and how many fewer they were
     fewer: float = 0.0
     open_slow: tuple[int, int, bool] | None = None  # (start, intervals, any as long as an outage) of a stretch still going
-    fast: _Largest = field(default_factory=_Largest)  # stretches above the typical rate
+    fast: _Stretches = field(default_factory=_Stretches)  # stretches above the typical rate
     fast_ns: int = 0
     open_fast: _FastStretch | None = None
     earlier: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))  # the last 2 times before `pending`
@@ -529,6 +562,7 @@ class TopicHealthState:
     # Order in the file.
     prev_log: int | None = None
     log_back: _Largest = field(default_factory=_Largest)
+    misplaced: set[int] = field(default_factory=set)  # one was logged at a wrong time after each of these: it isn't missing
     prev_stamp: tuple[int, int] | None = None  # (stamp, log time)
     stamp_count: int = 0
     stamp_back: _Largest = field(default_factory=_Largest)
@@ -581,14 +615,19 @@ class TopicHealthState:
     size_off_span: tuple[int, int] | None = None
 
 
+def too_few(state: TopicHealthState, config: HealthConfig) -> bool:
+    """Whether the messages of a part of a recording are too few to tell the topic's pace, if the rest can."""
+    return state.seen < max(config.min_messages_for_rate_check, FEW_INTERVALS)
+
+
 def judge_by_the_rest(
     state: TopicHealthState, topic: str, config: HealthConfig, runs: list[np.ndarray], count: int, span_ns: int,
 ) -> None:
     """For a part of a recording that has too few messages of a topic to tell its pace, or
     none: take it from the rest, ``count`` messages over ``span_ns`` with these runs of
     intervals, if the topic has a steady one there."""
-    few = config.min_messages_for_rate_check
-    if state.seen >= few or count < few or state.interval_ns is not None or _is_latched(topic) or _is_events(topic):
+    if (not too_few(state, config) or count < config.min_messages_for_rate_check or state.interval_ns is not None
+            or _is_latched(topic) or _is_events(topic)):
         return
     pace = pace_of(runs, state.nodes)
     if pace.steps_ns is None and pace.uneven < 0.35 and count / pace.each * pace.interval_ns > 0.3 * span_ns:
@@ -697,24 +736,22 @@ def _judge(state: TopicHealthState, config: HealthConfig, final: bool = False) -
         for part in before:
             state.pending = part
             _check_intervals(state, config, final=True)
-            if state.open_gap is not None:
-                _record_missing(state, state.open_gap, config)
-            if state.open_slow is not None:
-                _record_slow(state, state.open_slow[0], int(part[0]), state.open_slow[1])
-            state.before, state.used, state.open_gap, state.open_slow = [], 0, None, None
+            state.before, state.used = [], 0
             state.earlier = state.earlier[:0]
         state.pending = t
     _check_intervals(state, config, final)
-    if state.ends:
-        state.ends = {first: last for first, last in state.ends.items() if first >= state.pending[0]
-                      or state.open_gap is not None and any(first == start for _, start, _ in state.open_gap.parts)}
+    if state.ends or state.misplaced:
+        waiting = {start for _, start, _ in state.open_gap.parts} if state.open_gap is not None else set()
+        state.ends = {first: last for first, last in state.ends.items() if first >= state.pending[0] or first in waiting}
+        state.misplaced = {at for at in state.misplaced if at >= state.pending[0] or at in waiting}
 
 
 def _sends(state: TopicHealthState, times: np.ndarray, final: bool) -> np.ndarray:
     """Of a topic whose messages come several at a time: when each send began. If every one
     has as many (``whole``), counts what the others lack."""
-    t = np.sort(np.concatenate([state.held, times]))
-    ready = len(t) if final else max(0, len(t) - max(16, 2 * math.ceil(state.each)))  # the newest may be out of order
+    t = everything = np.sort(np.concatenate([state.held, times]))
+    # The newest may be out of order, and say whether what the sends before them lack only came late.
+    ready = len(t) if final else max(0, len(t) - max(16, (_MADE_UP_IN + 2 if state.whole else 2) * math.ceil(state.each)))
     t, state.held = t[:ready], t[ready:].copy()
     if not ready:
         return t
@@ -722,11 +759,12 @@ def _sends(state: TopicHealthState, times: np.ndarray, final: bool) -> np.ndarra
     sizes = np.diff(np.concatenate([[0], begins, [ready]]))  # the first of them belong to the send before
     lasts = t[np.concatenate([begins, [ready]]) - 1]
     if state.send:
-        state.send = [state.send[0], int(lasts[0]) if sizes[0] else state.send[1], state.send[2] + int(sizes[0]), state.send[3]]
+        n = state.send[2]
+        state.send = [state.send[0], int(lasts[0]) if sizes[0] else state.send[1], n + int(sizes[0]), state.send[3]]
         if len(begins):
-            _end_send(state, *state.send[:3])
+            _end_send(state, *state.send[:3], everything, -n)
     for i in np.flatnonzero(sizes[1:-1] != state.each).tolist() if state.whole else ():
-        _end_send(state, int(t[begins[i]]), int(lasts[i + 1]), int(sizes[i + 1]))
+        _end_send(state, int(t[begins[i]]), int(lasts[i + 1]), int(sizes[i + 1]), everything, int(begins[i]))
     since = np.diff(t[begins], prepend=state.send[0] if state.send else t[begins[:1]]) / state.interval_ns
     long = np.flatnonzero(since[1:] > 1.5)
     state.ends.update(zip(t[begins[long]].tolist(), lasts[long + 1].tolist()))
@@ -752,11 +790,15 @@ def _sends_in(state: TopicHealthState, n: np.ndarray, due: np.ndarray) -> np.nda
     return np.where(n >= np.where(due > 1, state.most + 1, 2 * state.most), sends, 1)
 
 
-def _end_send(state: TopicHealthState, first: int, last: int, n: int) -> None:
+def _end_send(state: TopicHealthState, first: int, last: int, n: int, times: np.ndarray, at: int) -> None:
+    """A send of ``n`` messages is over: its first is ``times[at]``, or came so many before them."""
     state.ends[first] = last
     state.larger += state.whole and state.each < n < 2 * state.most
     # The recording may begin within one.
     if state.whole and n < state.each and first != state.first_ts:
+        k = np.arange(1, _MADE_UP_IN + 1)
+        if (np.searchsorted(times, first + (k - 0.25) * state.interval_ns) - at >= k * state.each).any():
+            return  # the others came late
         state.missing += int(state.each) - n
         state.drops.add(0, first, last, int(state.each) - n, 0)
 
@@ -810,6 +852,8 @@ def _judge_by_count(state: TopicHealthState, topic: str, config: HealthConfig, s
             if state.fast_ns <= 0.8 * _own_span(state) and state.larger <= max(2, 0.01 * state.dated / state.each):
                 maybe_lost = state.tally.many_at_a_time(state.interval_ns, state.each, outage_ns, state.nodes)
             many_at_a_time = maybe_lost is not None
+            if state.when_done and many_at_a_time and maybe_lost <= 1.5 * state.uneven ** 2:
+                maybe_lost = 0.0  # some just took longer
             if many_at_a_time:
                 pauses = None
             elif not pauses:
@@ -826,8 +870,8 @@ def _judge_by_count(state: TopicHealthState, topic: str, config: HealthConfig, s
     state.interval_ns, state.each = found.usual_ns, found.rate * found.usual_ns
     state.steady_from = state.first_ts
     state.missing, state.lacking, state.gaps, state.drops = 0, 0.0, _Largest(), _Largest()
-    state.slow, state.slow_ns, state.fewer, state.fewer_ns = _Largest(), 0, 0.0, 0
-    state.fast, state.fast_ns = _Largest(), 0
+    state.slow, state.slow_ns, state.fewer, state.fewer_ns = _Stretches(), 0, 0.0, 0
+    state.fast, state.fast_ns = _Stretches(), 0
     if pauses and pauses.lost:
         state.missing, state.drops.count = pauses.lost, pauses.drops
         state.drops.first, state.drops.last = state.first_ts, state.last_ts
@@ -907,6 +951,7 @@ def _check_order(state: TopicHealthState, times: np.ndarray, stamps: np.ndarray)
     log = np.concatenate([before, times])
     for i in np.flatnonzero(log[:-1] - log[1:] > _BACKSTEP_NS):
         state.log_back.add(int(log[i] - log[i + 1]), int(log[i]), int(log[i]))
+        state.misplaced.update(log[max(0, i - 1):i + 1].tolist())  # the time of the next is too early, or of this one too late
     state.prev_log = int(times[-1])
 
     if len(stamps) != len(times):
@@ -1061,10 +1106,13 @@ def _count_steady(state: TopicHealthState, judged: np.ndarray, final: bool) -> N
         state.steady_intervals += int(n.sum())
 
 
-def _record_slow(state: TopicHealthState, start: int, end: int, n: int) -> None:
-    state.slow.add(end - start, start, end, n * state.each)
+def _record_slow(state: TopicHealthState, start: int, end: int, n: int, upto: int, config: HealthConfig) -> None:
+    fewer = (end - start) / state.interval_ns - n
+    if state.when_done and fewer <= 6 * state.uneven * n ** 0.5:
+        return  # as many by chance
+    state.slow.join(start, end, n, state.intervals + upto, state, config)
     state.slow_ns += end - start
-    state.lacking += max(0.0, ((end - start) / state.interval_ns - n) * state.each)
+    state.lacking += max(0.0, fewer * state.each)
     if n >= _MIN_IDLE_RUN and state.paced_from is None:
         state.paced_from = start
 
@@ -1120,7 +1168,7 @@ def _find_fast_stretches(
             if run.ahead > run.most:
                 run.most, run.end, run.n_at_end = run.ahead, int(t[i + 1]), run.n
             elif run.ahead <= 0 or run.most - run.ahead > slack:
-                _end_fast(state, run, config)
+                _end_fast(state, run, i + 1, config)
                 run = None
     elif since_low[-1] > 0:  # one may be starting
         i = len(d) - int((since_low[::-1] <= 0).argmax()) if (since_low <= 0).any() else 0
@@ -1129,12 +1177,12 @@ def _find_fast_stretches(
             int(t[i]), int(d[i - 1]) if i else last_interval, float(since_low[-1]), len(d) - i,
             float(since_low[k]), int(t[k + 1]), k + 1 - i)
     if run is not None and final:
-        _end_fast(state, run, config)
+        _end_fast(state, run, len(d), config)
         run = None
     state.open_fast = run
 
 
-def _end_fast(state: TopicHealthState, run: _FastStretch, config: HealthConfig) -> None:
+def _end_fast(state: TopicHealthState, run: _FastStretch, upto: int, config: HealthConfig) -> None:
     """Count the stretch if it lasted, unless its messages are those of a long interval
     just before it, come late."""
     length = run.end - run.start
@@ -1143,7 +1191,7 @@ def _end_fast(state: TopicHealthState, run: _FastStretch, config: HealthConfig) 
     late += _give_or_take(state, late)
     if (run.n_at_end >= 2 * _LOOK_BACK and length > ms_to_ns(config.rate_drop_window_ms)
             and early > max(_FAST_BY, 1.02 * late + 1)):
-        state.fast.add(length, run.start, run.end, run.n_at_end * state.each)
+        state.fast.join(run.start, run.end, run.n_at_end, state.intervals + upto - run.n + run.n_at_end, state, config)
         state.fast_ns += length
 
 
@@ -1186,7 +1234,7 @@ def _find_rate_drops(
     slow = np.flatnonzero(is_slow[:stop])
     carried, state.open_slow = state.open_slow, None
     if carried is not None and (not len(slow) or slow[0] != 0):
-        _record_slow(state, carried[0], int(t[0]), carried[1])
+        _record_slow(state, carried[0], int(t[0]), carried[1], 0, config)
         carried = None
     if not len(slow):
         return stop, None
@@ -1211,7 +1259,7 @@ def _find_rate_drops(
         if open_end and r == len(firsts) - 1:
             state.open_slow = (start, n, at_idle)
         else:
-            _record_slow(state, start, int(t[b + 1]), n)
+            _record_slow(state, start, int(t[b + 1]), n, b + 1, config)
     # Wait to see how long the last stretch gets, but not forever: a config
     # with a huge window would keep the whole topic waiting.
     if open_end and not long_enough[-1] and stop - firsts[-1] < _LONGEST_WAIT:
@@ -1249,17 +1297,34 @@ def _find_missing(
     """Count the messages missing from the intervals before ``stop``, and
     record each place as a gap or as a drop."""
     count_from = period * min(config.gap_multiplier, 1.5)
-    if state.uneven > _UNEVEN:
-        count_from = max(count_from, period * (1 + 3.5 * state.uneven))
+    if state.uneven > _UNEVEN or state.when_done:
+        count_from = max(count_from, period * _longest_usual(state))
+    slow = np.zeros(len(d), dtype=bool) if in_slow_run is None else in_slow_run
+    if state.waiting is not None:
+        earlier_t, earlier_slow = state.waiting
+        t, slow, stop, state.waiting = np.append(earlier_t, t), np.append(earlier_slow, slow), stop + len(earlier_t), None
+        d = np.diff(t)
     is_long = d > count_from
 
-    def settle(g: _LongInterval, j: int) -> int:
-        """Let the intervals from ``j`` on make up for ``g``, then record it."""
+    def settle(g: _LongInterval, j: int) -> int | None:
+        """Let the intervals from ``j`` on make up for ``g``, then record it. None: the next block decides."""
         while g.open and j < len(d):
             if not is_long[j]:
                 g.add(int(d[j]), period)
-            elif g.goes_on(int(d[j]), period) and (in_slow_run is None or not in_slow_run[j]):
+            elif slow[j]:
+                break
+            elif g.goes_on(int(d[j]), period):
                 g.add_long(int(d[j]), int(t[j]), int(t[j + 1]), period)
+            elif g.silent:
+                both, k = with_the_next(g, j)
+                if both.open and k == len(d) and not final and k - j < BLOCK_MESSAGES:
+                    state.open_gap, state.before, state.used = g, [], max(0, j - stop)
+                    if j < stop:
+                        state.waiting = t[j:stop].copy(), slow[j:stop].copy()
+                    return None
+                if both.missing == 0:
+                    g, j = both, k
+                break
             else:
                 break
             j += 1
@@ -1271,13 +1336,27 @@ def _find_missing(
         _record_missing(state, g, config)
         return j
 
+    def with_the_next(g: _LongInterval, j: int) -> tuple[_LongInterval, int]:
+        """``g`` and the long interval ``j`` right after it as one, with what the messages after them make
+        up for, and where that ends: both were late if it is all."""
+        both = copy.copy(g)
+        both.parts = list(g.parts)
+        while both.open and j < len(d) and (not is_long[j] or both.silent):
+            if is_long[j]:
+                both.add_long(int(d[j]), int(t[j]), int(t[j + 1]), period)
+            else:
+                both.add(int(d[j]), period)
+            j += 1
+        return both, j
+
     before = state.before
     used = state.used
     if state.open_gap is not None:
         g, state.open_gap = state.open_gap, None
         used = settle(g, used)
-    todo = is_long[:stop] if in_slow_run is None else is_long[:stop] & ~in_slow_run[:stop]
-    for i in np.flatnonzero(todo).tolist():
+        if used is None:
+            return
+    for i in np.flatnonzero(is_long[:stop] & ~slow[:stop]).tolist():
         if i < used:
             continue  # it came before the queue of the one before was empty
         g = _LongInterval(int(d[i]), int(t[i]), int(t[i + 1]), period, state.uneven)
@@ -1291,10 +1370,17 @@ def _find_missing(
             g.add(interval, period)
         g.reopen()
         used = settle(g, i + 1)
+        if used is None:
+            return
     if stop > 0:
         kept = d[max(used, stop - _LOOK_BACK):stop].tolist()
         state.before = (before + kept)[-_LOOK_BACK:] if used == 0 else kept
     state.used = max(0, used - stop)
+
+
+def _longest_usual(state: TopicHealthState) -> float:
+    """How many typical intervals long one is by chance. What a computation takes varies by a factor."""
+    return math.exp(4.5 * state.uneven) if state.when_done else 1 + 3.5 * state.uneven
 
 
 def _record_missing(state: TopicHealthState, g: _LongInterval, config: HealthConfig) -> None:
@@ -1306,6 +1392,8 @@ def _record_missing(state: TopicHealthState, g: _LongInterval, config: HealthCon
         # A queue that is full loses the last ones.
         lost = _fit_in(length, period) if g.nothing_late else min(left, _fit_in(length, period)) if len(g.parts) > 1 else left
         left -= lost
+        if lost and first in state.misplaced:
+            lost -= 1
         # What of the time stayed empty: messages that came late don't count.
         gone = length if lost == _fit_in(length, period) else (lost + 1) * period
         missing = round(lost * state.each)
@@ -1414,7 +1502,7 @@ def _uneven(state: TopicHealthState, topic: str, *, between_silences: bool = Fal
     span, count = _own_span(state), state.dated
     if span <= _ONE_BURST_NS:
         return f"All {count} messages came within {_ms(span)}"
-    if state.outages >= 5 and state.outage_ns > 0.5 * span and count <= 20 * (state.outages + 1):
+    if state.outage_ns > 0.5 * span and count <= (20 if state.outages >= 5 else 6) * (state.outages + 1) and state.outages >= 2:
         if state.steps_ns is not None:
             return _in_steps(state)
         bursts = state.outages + 1
@@ -1725,11 +1813,10 @@ def _two_ways(state: TopicHealthState) -> _TwoWays | None:
         return _TwoWays(f"It looks as if {_in_turn_text(missing, of)}; {others} can look like that, too", missing / of,
                         "several nodes publish on it" if nodes else f"it is {one}")
     if state.pauses and state.pauses.even and state.pauses.length <= 0.55 * state.pauses.every:
-        length, every, n = state.pauses[:3]
-        n *= 1 + state.pauses.lost / state.dated
-        fit_in = max(1.0, length * (n - 1) / (every - length) - 1)  # between the last one before it and the first after
-        return _TwoWays(f"It looks as if ~{fit_in:.0f} messages are missing every {_ms(every)}; "
-                        f"a node that sends {n:.0f} in a row and then pauses can look like that, too", length / every,
+        length, every, interval = state.pauses.length, state.pauses.every, state.pauses.interval
+        fit_in = max(1.0, length / interval - 1)  # between the last one before it and the first after
+        return _TwoWays(f"It looks as if ~{fit_in:.0f} messages are missing every {_ms(every)}; a node that sends "
+                        f"{(every - length) / interval + 1:.0f} in a row and then pauses can look like that, too", length / every,
                         "it pauses that often")
     if state.lost_of:
         of, share = state.lost_of
@@ -1746,8 +1833,9 @@ def _two_ways(state: TopicHealthState) -> _TwoWays | None:
 
 
 def _idles(state: TopicHealthState) -> bool:
-    """Whether it was slower most of the time: that may be how it is when nothing happens."""
-    return not state.expected and state.slow_ns > 0.5 * _own_span(state)
+    """Whether a slower stretch may be how it is: it was slower most of the time, as when nothing happens,
+    or sends when it is done with something."""
+    return not state.expected and (state.when_done or state.slow_ns > 0.5 * _own_span(state))
 
 
 def _how_it_was_judged(state: TopicHealthState, topic: str, hz: float) -> list[HealthIssue]:
@@ -1834,7 +1922,7 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
             check_name=check,
             severity=Severity.ERROR if too_much else Severity.WARNING if lost >= 0.01 else Severity.INFO,
             message=(f"About {missing_in_all} of {total} messages missing "
-                     f"({_percent(missing_in_all, total)}), in {where}. "
+                     f"({_percent(missing_in_all, total)}), in {where}{_besides(state.left_out)}. "
                      f"Typical interval: {_ms(state.pauses.interval if state.pauses and state.pauses.even else state.interval_ns)}"),
             topic=topic,
             **_span_of(min(p.first for p in parts), max(p.last for p in parts)),
@@ -1842,7 +1930,12 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
                      "drops": state.drops.count, "gaps": state.gaps.count},
         ))
     return _result(check, 100 * (1 - _GAP_COST * lost), issues, missing=missing_in_all, messages=state.dated,
-                   gaps=state.gaps.count, drops=state.drops.count, slower=n_slow)
+                   gaps=state.gaps.count, drops=state.drops.count, slower=n_slow, left_out=state.left_out)
+
+
+def _besides(left_out_ns: int) -> str:
+    """What the number of messages that a topic misses doesn't count."""
+    return f", besides those of the {length_text(left_out_ns / 1e9)} in which no topic has a message" if left_out_ns else ""
 
 
 def _order_result(
@@ -2028,7 +2121,7 @@ def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
             where.append(f"{found['slower']} slower stretch{'es' * (found['slower'] > 1)}")
         missing, total = found["missing"], found["missing"] + found["messages"]
         message = worst.message if not found["messages"] else ", and ".join(where) + ": " + (
-            f"about {missing} of {total} messages missing ({_percent(missing, total)})" if missing
+            f"about {missing} of {total} messages missing ({_percent(missing, total)}){_besides(found['left_out'])}" if missing
             else "none missing, the messages came late")
     elif result.check_name == "message_rate_stability" and found.get("significant_drops"):
         n = found["significant_drops"]
@@ -2120,7 +2213,7 @@ def _silent_at_the_edges(state: TopicHealthState, config: HealthConfig) -> None:
     """Count as gaps what a part of a recording lacks of a topic that runs on beyond it."""
     if not state.interval_ns or not state.begun:
         return
-    times = config.gap_multiplier if state.counted else max(2.5, config.gap_multiplier, 1 + 3.5 * state.uneven)
+    times = config.gap_multiplier if state.counted else max(2.5, config.gap_multiplier, _longest_usual(state))
     for start, end in ((state.begins_ns, state.first_ts), (state.last_ts, state.ends_ns)):
         if start is not None and end is not None and end - start > times * state.interval_ns:
             missing = max(1, int((end - start) / state.interval_ns * state.each))

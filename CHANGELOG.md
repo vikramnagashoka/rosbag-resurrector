@@ -362,11 +362,12 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   both, with the share that would be missing. It costs one point.
 - `health` finds a rate that rose during the recording, slower stretches of
   topics with uneven intervals, and header stamps that stand still or are
-  missing. What a slower stretch lacks counts as missing. A topic that ends 10
-  seconds before the recording is an error and costs a point per percent of it.
-  Messages that only came late aren't counted as missing. It names the topics
-  it can't judge, and why, and says when a file has no checksums to find damage
-  with. A file without an index gets the same report as one with it.
+  missing. What a slower stretch lacks counts as missing, unless the node sends
+  whenever it is done with something. A topic that ends 10 seconds before the
+  recording is an error and costs a point per percent of it. Messages that only
+  came late aren't counted as missing. It names the topics it can't judge, and
+  why, and says when a file has no checksums to find damage with. A file
+  without an index gets the same report as one with it.
 - `contract check` fails for a topic that stopped before the end of the
   recording, if its average up to there is too low. `contract init` names what
   health found in the good run.
