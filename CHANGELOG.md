@@ -273,9 +273,16 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   its last message or before its first, and how old it is.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
-  has to be the observation.
+  has to be the observation. An action topic with data that an action has no
+  place for (a camera, a point cloud, a trajectory, a CAN frame), or without a
+  message, is refused with the reason; `--allow-any-action` exports it anyway.
 - A LeRobot dataset skips a bag with no messages and names it, and names the
   fields with NaN or infinity in them.
+- LeRobot export and splits by time don't take the result of
+  `concatenate_bags`, and say what to use.
+- NumPy export of `concatenate_bags` with `downsample_hz` works.
+- `export_lerobot` makes a camera that is only in `action_topics` an
+  observation, as every other way to export does.
 - LeRobot lists text fields and topics without numbers as left out, and
   refuses a rate over 240 with a camera before it reads the bag. What it says
   about a split or a slice names the split, in seconds from the bag's start.
@@ -359,7 +366,7 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   and when one of the nodes stops. Where the times look the same for lost
   messages and for how a topic sends (most messages missing at random, every
   third one missing, the same ones missing in every cycle), one warning names
-  both, with the share that would be missing. It costs one point.
+  both, with the share that would be missing. It costs one point at most.
 - `health` finds a rate that rose during the recording, slower stretches of
   topics with uneven intervals, and header stamps that stand still or are
   missing. What a slower stretch lacks counts as missing, unless the node sends
@@ -368,9 +375,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   came late aren't counted as missing. It names the topics it can't judge, and
   why, and says when a file has no checksums to find damage with. A file
   without an index gets the same report as one with it.
-- Messages larger than usual, such as a list that grew, are a warning in
-  `health` and cost one point. The health of a time slice notes a topic that
-  is a quarter or more slower there than on average.
+- Messages smaller or larger than usual, such as a list that is empty for a
+  while, are a warning in `health` and cost one point at most. The health of a
+  time slice notes a topic that is a quarter or more slower there than on
+  average.
 - `contract check` fails for a topic that stopped before the end of the
   recording, if its average up to there is too low. `contract init` names what
   health found in the good run.

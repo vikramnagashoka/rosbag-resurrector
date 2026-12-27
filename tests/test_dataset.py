@@ -792,6 +792,7 @@ class TestVersionsMadeBefore010:
         ({"downsample_hz": -5}, "its downsample rate is -5"),
         ({"topics": "/a"}, "its list of topics of two.mcap is '/a', not a list of names"),
         ({"action_topics": 5}, "its list of action topics is 5, not a list of names"),
+        ({"allow_any_action": "no"}, "its allow_any_action is 'no', not true or false"),
         ({"export_format": "mat"}, "its format is 'mat', not one of parquet"),
         ({"export_format": ["csv"]}, "its format is ['csv'], not one of parquet"),
         ({"bag_refs": None}, "its bags are None, not a list of paths"),

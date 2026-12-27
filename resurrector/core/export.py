@@ -63,16 +63,20 @@ from resurrector.core.capabilities import load_extra
 from resurrector.core.invocation import command_prefix, quote_arg
 from resurrector.core.part import naming, part_logger
 from resurrector.core.paths import user_path
+from resurrector.core.streaming import quietly
 from resurrector.ingest.images import to_display, to_png, value_range
-from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.parser import described, parse_bag
 from resurrector.core.exceptions import (
     AnchorNotSyncedError,
+    DecodeFailedError,
     EmptyExportError,
     LargeTopicError,
     MissingExtraError,
+    NotAnActionError,
     ResurrectorError,
     TopicNotFoundError,
     UndecodableTopicError,
+    UnreadableBagError,
 )
 from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
@@ -770,6 +774,7 @@ class Exporter:
         sync_tolerance_ms: float | None = None,
         sync_anchor: str | None = None,
         overwrite: bool = False,
+        allow_any_action: bool = False,
     ) -> Path:
         """Stream-export selected topics to the given format.
 
@@ -819,6 +824,10 @@ class Exporter:
                 beside this one's, instead of raising
                 ``EarlierExportError``. Files under other names that no
                 export wrote are never removed.
+            allow_any_action: Take an action topic that is refused otherwise
+                (:class:`NotAnActionError`), because an action has no place
+                for its data: the action is then what else is in the
+                message, such as a picture's height and width, or isn't there.
 
         Exports of the same recording add up: one topic at a time, or
         Parquet and then CSV, can go to one folder, also at the same time.
@@ -846,6 +855,9 @@ class Exporter:
                 this one would replace in part, or arrays that someone added
                 to a Zarr store for other rows than it would have, and
                 ``overwrite`` is False (a ``FileExistsError``). Raised
+                before anything is written.
+            NotAnActionError: One of the ``action_topics`` has data that an
+                action has no place for (also a ``ValueError``). Raised
                 before anything is written.
             EpisodeTooLargeError: ``rlds``: the bag's rows don't fit in one
                 2 GB record. Nothing is written.
@@ -879,16 +891,17 @@ class Exporter:
         return self._export(
             bag_frame, topics, format, output_dir, overwrite=overwrite, sync=sync, sync_method=sync_method,
             downsample_hz=downsample_hz, task=task, action_topics=action_topics,
-            sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor,
+            sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor, allow_any_action=allow_any_action,
         )
 
     def _export(
-        self, bag_frame, topics, format, output_dir, *, overwrite=False, **settings,
+        self, bag_frame, topics, format, output_dir, *, overwrite=False, allow_any_action=False, **settings,
     ) -> Path:
         from resurrector.core.output_folder import output_folder
 
         topics = check_export(bag_frame, topics, format, settings["downsample_hz"], sync=settings["sync"],
-                              anchor=settings.get("sync_anchor"), action_topics=settings.get("action_topics"))
+                              anchor=settings.get("sync_anchor"), action_topics=settings.get("action_topics"),
+                              allow_any_action=allow_any_action)
         output_path = user_path(output_dir)
         about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
         if format not in ("lerobot", "rlds"):  # each file is one table, whatever is beside it
@@ -1337,7 +1350,7 @@ def check_format(format: str) -> None:
 def check_export(
     bag_frame, topics: Sequence[str] | None, format: str, downsample_hz: float | None,
     parts: Sequence | None = None, sync: bool = False, anchor: str | None = None,
-    action_topics: Sequence[str] | None = (),
+    action_topics: Sequence[str] | None = (), allow_any_action: bool = False,
 ) -> list[str]:
     """Raise what an export would fail on, before anything is written.
     Returns the topics to export: each once, every one if ``topics`` is None,
@@ -1345,6 +1358,8 @@ def check_export(
     ``parts`` are the slices of the bag that each get files of their own.
     ``anchor`` is the topic whose messages are the rows of a synced table."""
     check_format(format)
+    if format == "lerobot":
+        check_one_bag(bag_frame, "LeRobot export", LEROBOT_BAGS)
     require_export_dependencies(format)
     topics = topic_list(topics, may_be_empty=True)
     if topics is None:
@@ -1356,6 +1371,7 @@ def check_export(
     topics = with_action_topics(list(dict.fromkeys(topics)), action_topics, format, sync)
     check_anchor(bag_frame, anchor, topics, format, sync)
     check_topics(bag_frame, topics)
+    check_actions([(bag_frame, topics)], action_topics, format, allow_any_action, anchor)
     if downsample_hz is not None:
         check_rate(downsample_hz, "The downsample rate")
         if format == "lerobot":
@@ -1377,6 +1393,17 @@ def check_anchor(bag_frame: "BagFrame", anchor: Any, topics: Sequence[str], form
         raise UndecodableTopicError(undecodable, anchor=anchor)
     if anchor not in topics:
         raise AnchorNotSyncedError(anchor, topics)
+
+
+LEROBOT_BAGS = ("export_lerobot([bag, ...], topics, output_dir) in resurrector.core.lerobot_export makes one dataset of "
+                "the bags, with an episode of each.")
+
+
+def check_one_bag(bag_frame, what: str, instead: str) -> None:
+    """Raise ValueError for concatenated bags given to ``what``, which takes
+    a recording."""
+    if hasattr(bag_frame, "bag_paths"):
+        raise ValueError(f"{what} doesn't take concatenated bags. {instead}")
 
 
 def why_no_rows(bag_frame: "BagFrame", topics: Sequence[str], anchor: str | None = None) -> EmptyExportError | None:
@@ -1466,10 +1493,130 @@ def with_action_topics(
     return topics
 
 
+def check_actions(
+    bags: Sequence[tuple["BagFrame", Sequence[str]]], action_topics: Sequence[str] | None, format: str,
+    allow_any_action: bool = False, anchor: str | None = None,
+) -> None:
+    """Raise :class:`NotAnActionError` for an action topic of a LeRobot or
+    RLDS dataset with data that an action has no place for: pixels, points,
+    the list of points of a trajectory, the bytes of a CAN frame. The action
+    would be what is beside it, such as a picture's height and width, or
+    nothing, and a training run on it doesn't fail. Also when no action topic
+    has a message. ``bags`` are ``(bag, topics)`` pairs, and one without a
+    row to export (:func:`why_no_rows`) isn't looked at: the export says so.
+
+    Which field is the command can't be known. So a topic that has it as
+    numbers, beside a list that is left out, is one of these too. Text
+    beside numbers isn't, nor is what :meth:`LeftOut.data` leaves out: the
+    export names those."""
+    from resurrector.core.bag_text import short_names
+
+    if not isinstance(allow_any_action, bool):
+        raise ValueError(f"{called('allow_any_action')} is True or False, got {allow_any_action!r}")
+    if allow_any_action or format not in ("lerobot", "rlds") or not action_topics:
+        return
+    topics = list(dict.fromkeys(action_topics))
+    parts_of = [getattr(bag, "_bag_frames", [bag]) for bag, _ in bags]  # of concatenated bags
+    names = short_names(bag.path for parts in parts_of for bag in parts)
+    anchor = anchor if format == "rlds" else None  # LeRobot has a grid of its own
+    each = [one for (bag, chosen), parts in zip(bags, parts_of) if not why_no_rows(bag, chosen, anchor) for one in parts]
+    silent = not any(bag[t].message_count for bag in each for t in topics if t in bag)
+    said: dict[str, dict[tuple, tuple[str, str, list[str]]]] = {t: {} for t in topics}  # alike: (text, shorter, bags)
+    something_left = False
+    per_bag = [(bag, {t: _action_of(bag[t], format) for t in topics if t in bag}) for bag in each]
+    if silent:  # each episode has the columns of all of them
+        columns = {t: next((p[t][1] for _, p in per_bag if t in p and p[t][1]), []) for t in topics}
+        per_bag = [(bag, {t: (lacks, left or columns[t]) for t, (lacks, left) in p.items()}) for bag, p in per_bag]
+    for bag, parts in per_bag:
+        some_action = any(left is None or left for _, left in parts.values())
+        for topic, (lacks, left) in parts.items():
+            valued = bool(bag[topic].message_count)
+            if lacks is None or not valued and not silent:  # some bag has it: the export says so
+                continue
+            something_left |= valued and bool(left)
+            if left:
+                then = (f"{'of it ' if len(topics) > 1 else ''}the action would have only {some(left, 6)}"
+                        f"{'' if valued else ', without a value'}")
+            else:
+                then = "it would add nothing to the action" if some_action else "there would be no action"
+            text, shorter = (f"{_lacks_text(lacks, sizes)}, and {then}." for sizes in (True, False))
+            kind = bag[topic].message_type
+            _, _, where = said[topic].setdefault((kind, shorter), (text, shorter, []))
+            if text != said[topic][kind, shorter][0]:  # as many bytes in one bag, and more in the next
+                said[topic][kind, shorter] = (shorter, shorter, where)
+            if names[os.fspath(bag.path)] not in where:
+                where.append(names[os.fspath(bag.path)])
+    wrong = {}
+    for topic, alike in said.items():
+        lines = [f"{topic} ({kind}) isn't taken as the action{f' in {some(where, 3)}' if len(names) > 1 else ''}: {text}"
+                 for (kind, _), (text, _, where) in alike.items()]
+        if len(lines) > 3:
+            lines[3:] = [f"Nor in {sum(len(w) for _, _, w in list(alike.values())[3:])} more bags."]
+        if lines:
+            wrong[topic] = " ".join(lines)
+    if wrong:
+        option = called("allow_any_action")
+        if not option.startswith("--"):
+            option = option.replace("allow_any_action", "allow_any_action=True")
+        raise NotAnActionError(wrong, option, nothing_left=not something_left)
+
+
+# Numbers that are no action by themselves.
+_NO_COMMAND = re.compile(r"(^|[._])(stamp|timestamp)([._](s|secs?|seconds|ms|msecs?|us|usecs?|ns|nsecs?|nanosecs?|nanoseconds))?$"
+                         r"|^time(\.(secs?|nanosec|nsecs?))?$|(^|\.)layout\.data_offset$")
+
+
+def _action_of(view, format: str) -> tuple["dict[str, str] | str | None", list[str] | None]:
+    """What an action of ``view`` would lack (``{field: what it holds}``, or
+    a sentence; None when it has its data), and the columns it would have.
+    Both None when the topic can't be read: the export says why.
+
+    Reads the topic's first messages, or all when a list in it can change
+    length: one that is empty at first is still the command."""
+    from resurrector.core.lerobot_export import gives_pictures, numeric_columns, other_columns
+    from resurrector.core.sync import columns_elsewhere
+
+    if view.undecodable_reason:
+        return None, None
+    schema: dict[str, Any] = {}
+    all_of_it = False
+    try:
+        if not view.message_count:  # a synced table has the columns of a topic that is silent in the range
+            schema = columns_elsewhere(view) or {} if format == "rlds" else {}
+            return "it has no messages in the exported range", [c for c in schema if c != "timestamp_ns"]
+        for chunk in quietly(view.iter_chunks(1000)):
+            schema |= {c: dtype for c, dtype in chunk.schema.items() if schema.get(c, pl.Null) == pl.Null}
+            all_of_it = all_of_it or view._find_left_out(scan=False).may_change()
+            if not all_of_it and len(schema) > 1:
+                break
+        left_out = view._find_left_out(scan=True)
+    except (DecodeFailedError, UnreadableBagError):
+        return None, None
+    numbers, text = numeric_columns(pl.Schema(schema)), other_columns(pl.Schema(schema))
+    left = numbers if format == "lerobot" else [c for c in schema if c != "timestamp_ns"]
+    alone = described(view).alone
+    if alone and format == "lerobot" and gives_pictures(view):
+        return "its pictures would be an observation", left
+    lists = {name: what for name, what in text.items() if what != "text" and format == "lerobot"}  # of a decoder of one's own
+    if lacks := _not_decoded(view) if alone else {**lists, **left_out.data()}:
+        return lacks, left
+    if any(not _NO_COMMAND.search(c) for c in numbers) or text and format == "rlds":
+        return None, left
+    if lacks := {**text, **{name: what for name, what in left_out.for_all().items() if not name.endswith("layout.dim")}}:
+        return lacks, left
+    return "it has no data but a time stamp" if any(not c.endswith("data_offset") for c in left) else "it has no data", left
+
+
+def _lacks_text(lacks: "dict[str, str] | str", sizes: bool) -> str:
+    if isinstance(lacks, str):
+        return lacks
+    return f"its {some([f'{name} ({what})' if sizes else name for name, what in lacks.items()], 3)} would be left out"
+
+
 def warn_unused(
     format: str, n_topics: int, *, sync: bool, synced: bool = True, sync_settings: Sequence[str] = (),
     split_strategy: str = "time", task: str | None = None, action_topics: Sequence[str] | None = None,
-    version_bags: Sequence[str] | None = None,
+    allow_any_action: bool = False, version_bags: Sequence[str] | None = None,
 ) -> None:
     """One warning for the export options given that an export of ``n_topics``
     topics doesn't use. ``sync_settings`` names the settings of a sync that
@@ -1478,7 +1625,10 @@ def warn_unused(
     unused = []
     if format not in ("lerobot", "rlds"):
         unused += [f"{called(name)} only applies to the lerobot and rlds formats"
-                   for name, value in (("task", task), ("action_topics", action_topics)) if value]
+                   for name, value in (("task", task), ("action_topics", action_topics),
+                                       ("allow_any_action", allow_any_action)) if value]
+    elif allow_any_action and not action_topics:
+        unused.append(f"{called('allow_any_action')} only applies with {called('action_topics')}")
     sync = sync or bool(sync_settings)
     if sync and format == "lerobot":
         unused.append(f"{called('sync')} doesn't apply to lerobot, which aligns every topic to its own frame grid")
@@ -1776,15 +1926,21 @@ def fields_left_out(view, format: str | None = None, *, scan: bool = True) -> di
     """``{field: what it holds}`` for the data an exported table of ``view``
     leaves out, pixels and points included. ``scan`` as in
     :meth:`TopicView.left_out_fields`."""
-    if not hasattr(view, "left_out_fields") or format == "lerobot" and view.is_image_topic:
+    from resurrector.core.lerobot_export import gives_pictures
+
+    if not hasattr(view, "left_out_fields") or format == "lerobot" and gives_pictures(view):
         return {}
     fields = view.left_out_fields(scan=scan)
-    if "data" not in fields and view.message_count:  # the built-in decoders skip it
-        if view.is_image_topic:
-            fields["data"] = "the pixels"
-        elif view.message_type == "sensor_msgs/msg/PointCloud2":
-            fields["data"] = "the points"
+    for name, what in _not_decoded(view).items() if view.message_count else ():
+        fields.setdefault(name, what)
     return fields
+
+
+def _not_decoded(view) -> dict[str, str]:
+    """The pixels or points that the messages describe, as :func:`fields_left_out` has it."""
+    if not any(described(view)):
+        return {}
+    return {"data": "the pixels" if view.is_image_topic else "the points"}
 
 
 _WARNED: set[tuple] = set()  # (topic, its fields left out) warn_left_out_of_export has named
@@ -1811,19 +1967,19 @@ def left_out_text(view, fields: dict[str, str], others: Sequence[str] = ()) -> s
     count = "1 field is" if len(fields) == 1 else f"{len(fields)} fields are"
     named = "; ".join(f"{name} ({what})" for name, what in fields.items())
     text = f"{count} not in the export: {named}. {_how_to_get(view)}"
-    if others and view.is_image_topic:
+    if others and view.is_image_topic and described(view).located:
         more = f" and {len(others) - 3} more" if len(others) > 3 else ""
         text += f" (and the same for {', '.join(others[:3])}{more})"
     return text
 
 
 def _how_to_get(view) -> str:
+    if not described(view).located:  # also a decoder of one's own for pictures or points
+        return "To get them, use iter_messages() in Python."
     if view.is_image_topic:
         return (f"The lerobot format stores the pictures as video; to write them as image files: "
                 f"{command_prefix()} export-frames {quote_arg(str(view._bag_path))} -t {quote_arg(view.name)}")
-    if view.message_type == "sensor_msgs/msg/PointCloud2":
-        return "To get the points, use decode_pointcloud2_xyz in resurrector.core.scene."
-    return "To get them, use iter_messages() in Python."
+    return "To get the points, use decode_pointcloud2_xyz in resurrector.core.scene."
 
 
 def synced_chunks(

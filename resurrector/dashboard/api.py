@@ -48,6 +48,7 @@ from resurrector.core.exceptions import (
     InvalidTimeWindowError,
     LargeTopicError,
     LeRobotFrameShapeError,
+    NotAnActionError,
     PathNotAllowedError,
     ResurrectorError,
     UnsupportedImageEncodingError,
@@ -2687,6 +2688,7 @@ def create_dataset_version_api(
         "bag_refs": [{"path": "...", "topics": [...], "start_time": "...", "end_time": "..."}, ...],
         "topics": ["/imu/data", ...],
         "action_topics": ["/cmd_vel"],
+        "allow_any_action": false,
         "sync_config": {"method": "nearest", "tolerance_ms": 25, "anchor": "/imu/data"},
         "export_format": "parquet",
         "downsample_hz": 50,
@@ -2694,7 +2696,9 @@ def create_dataset_version_api(
       }
 
     ``topics`` applies to every bag that gives none of its own;
-    ``action_topics`` and ``metadata.task`` are for lerobot and rlds.
+    ``action_topics`` and ``metadata.task`` are for lerobot and rlds. An
+    action topic with data that an action has no place for (a camera, a
+    trajectory) is a 400 of kind ``not_an_action``; ``allow_any_action`` takes it.
     ``tolerance_ms`` can be ``"no limit"``. ``sync_config`` needs none of its
     fields: ``{}`` is a sync with the defaults.
 
@@ -2707,8 +2711,8 @@ def create_dataset_version_api(
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
 
-    payload = fields(payload, "version", "bag_refs", "topics", "action_topics", "sync_config", "export_format",
-                     "downsample_hz", "metadata")
+    payload = fields(payload, "version", "bag_refs", "topics", "action_topics", "allow_any_action", "sync_config",
+                     "export_format", "downsample_hz", "metadata")
     version = text_field(payload, "version").strip()
     if not version:
         raise HTTPException(400, "'version' is required")
@@ -2730,6 +2734,7 @@ def create_dataset_version_api(
                     bag_refs=bag_refs,
                     topics=payload.get("topics"),
                     action_topics=payload.get("action_topics"),
+                    allow_any_action=_flag(payload, "allow_any_action"),
                     sync_config=sync_cfg,
                     export_format=text_field(payload, "export_format", "parquet"),
                     downsample_hz=payload.get("downsample_hz"),
@@ -2743,6 +2748,9 @@ def create_dataset_version_api(
             raise HTTPException(400, str(e))
         except DatasetExistsError as e:
             raise HTTPException(409, str(e))
+        except NotAnActionError as e:  # the form offers to send it again with allow_any_action
+            why = f"""{e.why} {e.way_out('choose "Add it anyway"')}"""
+            raise HTTPException(400, {"kind": "not_an_action", "message": str(e), "why": why})
         except (TypeError, ValueError) as e:  # a tolerance below 0, a bag that can't be read
             raise HTTPException(400, str(e))
         return {"name": name, "version": version, "notes": said.notes({})}
@@ -2814,6 +2822,8 @@ def export_dataset_version_api(
             raise  # 422, see _undecodable_handler
         except LeRobotFrameShapeError as e:
             raise HTTPException(400, _frame_shape_message(e))
+        except NotAnActionError as e:  # a version from before that was checked
+            raise HTTPException(400, f"""{e.why} {e.way_out('add it as a new version and choose "Add it anyway"')}""")
         except ValueError as e:
             # The dataset and version were checked above, so a ValueError
             # here is about the bags' contents (a LeRobot frame error, a

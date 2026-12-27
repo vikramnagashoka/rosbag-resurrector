@@ -18,14 +18,14 @@ import threading
 import zlib
 from array import array
 from collections import Counter, OrderedDict
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 import numpy as np
 
@@ -49,7 +49,7 @@ from resurrector.ingest.latched import LATCHED_QOS, LatchedMessages, is_latched
 from resurrector.ingest.pace import RUN_MESSAGES, RUNS
 from resurrector.ingest.ros2msg import (
     CDRDecodeError, FIELD_LESS_MAX, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
-    parse_definitions, payload_column, row_list_max, split_definitions,
+    ROW_LIST_MAX, parse_definitions, payload_column, row_list_max, split_definitions,
 )
 from resurrector.ingest.standard_msgs import STANDARD_TYPES
 
@@ -1556,6 +1556,30 @@ def usual_interval(intervals: np.ndarray, times: np.ndarray | None = None) -> fl
     return mean
 
 
+class Described(NamedTuple):
+    """What the messages of a picture or cloud topic have in place of the
+    pixels or points: ``located`` when they say where in the message those
+    are, ``alone`` when they hold no other data than the picture's or cloud's
+    size and layout. Both for the built-in decoders."""
+    located: bool
+    alone: bool
+
+
+def described(view) -> Described:
+    """See :class:`Described`. For a decoder of the user's own, by the first
+    message in which it gives anything."""
+    if view.message_type not in _METADATA_ONLY:
+        return Described(False, False)
+    if _DECODER_REGISTRY.get(view.message_type) in _METADATA_DECODERS:
+        return Described(True, True)
+    with peeking(), closing(view.iter_messages()) as messages:
+        fields = next((set(m.data) for m in messages if m.data and "_parse_error" not in m.data), set())
+    name = view.message_type.replace("/msg/", "/")
+    length, offset, _ = _PAYLOADS[name]
+    layout = {length, *(f.name for f in parse_definitions(name, _LAYOUTS[name])[name])} - {"data"}
+    return Described(offset in fields, bool(fields) and {f for f in fields if not f.startswith("_")} <= layout)
+
+
 def _row_prefix(channel, schema) -> int | None:
     """How much of a channel's payload :meth:`MCAPParser.iter_rows` needs."""
     if _to_cdr(channel) is not None:
@@ -1757,7 +1781,7 @@ def left_out(d: dict, prefix: str = "") -> dict[str, tuple[str, str]]:
                 found[name] = ("bytes", f"{len(value):,} bytes")
         elif isinstance(value, np.ndarray):
             if value.size:
-                found[name] = ("numbers", f"{value.size:,} numbers")
+                found[name] = ("numbers", f"{value.size:,} number{'s'[:value.size > 1]}")
         elif isinstance(value, list) and value and not _is_columns(key, value):
             if not any(v != {} for v in value):
                 continue  # messages without fields
@@ -1774,12 +1798,19 @@ def left_out(d: dict, prefix: str = "") -> dict[str, tuple[str, str]]:
     return found
 
 
+_ID = re.compile(r"(^|[._])(uuid|guid|id|hash|sha|md5|checksum|crc|signature|mac|reserved?|unused|spare)"
+                 r"\d*(sum|_addr(ess)?|_bytes)?_?\d*$|(^|\.)pad(ding)?_?\d*$", re.I)
+
+
+_POINT_FIELD = "with name, offset, datatype, count"  # what :func:`left_out` says of a cloud's ``fields``
+
+
 class LeftOut:
     """What the rows of one read leave out of a topic's messages.
 
-    The row functions keep each left-out field's longest length in
-    ``longest``, for every message. A field's first one is then decoded
-    whole and described by :func:`left_out`.
+    The row functions keep the longest length of each left-out field that
+    can have another one in ``longest``, for every message. A field's first
+    one is then decoded whole and described by :func:`left_out`.
     """
 
     def __init__(self) -> None:
@@ -1814,6 +1845,29 @@ class LeftOut:
             out[name] = (kind, what)
         return out
 
+    def data(self) -> dict[str, str]:
+        """``{field: what it holds}`` for those of :meth:`fields` that a
+        message is sent for: numbers, bytes and messages, however few. Not
+        text, covariances, the layout of a ``std_msgs`` array or a cloud's
+        points, or bytes that their name says are an id, a checksum or padding."""
+        return {
+            name: what for name, what in self.for_all().items()
+            if self._found[name][0] != "strings" and not name.endswith("layout.dim") and _POINT_FIELD not in what
+            and row_list_max(name) == ROW_LIST_MAX and not (self._found[name][0] == "bytes" and _ID.search(name))
+        }
+
+    def for_all(self) -> dict[str, str]:
+        """:meth:`fields` in words that are true of every message: one with
+        10 bytes in a field says nothing of the next one's."""
+        out = {}
+        for name, (kind, what) in self.fields().items():
+            if kind == "strings":
+                what = "text"
+            elif name in self._grows:
+                what = re.sub(r"^[\d,]+ items?", "a list", re.sub(r"^[\d,]+ bytes$", "bytes", what))
+            out[name] = what
+        return out
+
 
 def _lists(d: dict, prefix: str = "") -> set[str]:
     """The names of the lists and blobs in a decoded message, as :func:`left_out` names them."""
@@ -1824,7 +1878,7 @@ def _lists(d: dict, prefix: str = "") -> set[str]:
         name = f"{prefix}.{key}" if prefix else key
         if isinstance(value, dict):
             found |= _lists(value, name)
-        elif isinstance(value, (list, bytes, bytearray, memoryview)):
+        elif isinstance(value, (list, np.ndarray, bytes, bytearray, memoryview)):
             found.add(name)
     return found
 

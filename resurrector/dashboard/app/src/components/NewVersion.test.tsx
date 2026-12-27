@@ -22,7 +22,7 @@ const add = () => screen.getByRole('button', { name: 'Add version' })
 describe.each([true, false])('NewVersion (classic: %s)', classic => {
   // Would catch: the README's "add bags to them" possible in a terminal only.
   it('makes a version of the chosen bags and the topics they share', async () => {
-    const onAdd = vi.fn().mockResolvedValueOnce('A bag has changed').mockResolvedValue(null)
+    const onAdd = vi.fn().mockResolvedValueOnce({ message: 'A bag has changed' }).mockResolvedValue(null)
     const onClose = vi.fn()
     render(<NewVersion classic={classic} dataset="pick" taken={[]} onAdd={onAdd} onClose={onClose} />)
     expect(add()).toBeDisabled()
@@ -115,6 +115,40 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
     expect(onAdd.mock.calls[0][0]).toMatchObject({
       action_topics: ['/joints'], sync_config: null, downsample_hz: 30, metadata: { task: 'pick up the cube' },
     })
+  })
+
+  it('an action without data is added anyway only when that is asked for', async () => {
+    // Would catch: the reason without a way on, and a yes for one topic taken for the next one.
+    const why = '/joints isn’t taken as the action'
+    const onAdd = vi.fn().mockResolvedValue({ message: why, notAnAction: true })
+    const onClose = vi.fn()
+    render(<NewVersion classic={classic} dataset="pick" taken={[]} onAdd={onAdd} onClose={onClose} />)
+    const anyway = () => screen.queryByRole('button', { name: 'Add it anyway' })
+    fireEvent.click(await screen.findByText('a.mcap'))
+    fireEvent.change(screen.getByLabelText('Format'), { target: { value: 'rlds' } })
+    const action = within(await screen.findByRole('group', { name: 'Action topics' }))
+    fireEvent.click(action.getByLabelText('/joints'))
+    expect(anyway()).toBeNull()
+    fireEvent.click(add())
+    expect((await screen.findByRole('alert')).textContent).toContain(why)
+    expect(onAdd.mock.calls[0][0]).not.toHaveProperty('allow_any_action')
+
+    fireEvent.click(action.getByLabelText('/joints'))
+    fireEvent.click(action.getByLabelText('/tf'))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(anyway()).toBeNull()
+    fireEvent.click(add())
+    await waitFor(() => expect(anyway()).toBeEnabled())
+    expect(onAdd.mock.calls[1][0]).toMatchObject({ action_topics: ['/tf'] })
+    expect(onAdd.mock.calls[1][0]).not.toHaveProperty('allow_any_action')
+
+    fireEvent.change(screen.getByLabelText('Version'), { target: { value: '' } })
+    expect(anyway()).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('Version'), { target: { value: '2' } })   // the same action still
+    onAdd.mockResolvedValue(null)
+    fireEvent.click(anyway()!)
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    expect(onAdd).toHaveBeenLastCalledWith({ ...onAdd.mock.calls[1][0], version: '2', allow_any_action: true })
   })
 })
 

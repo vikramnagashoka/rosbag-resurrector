@@ -380,6 +380,20 @@ def to_rgb(arr: np.ndarray, topic: str | None = None) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
+def gives_pictures(view: "TopicView") -> bool:
+    """Whether ``view`` is a camera with pictures to decode. A decoder of the
+    user's own can give what it found in a picture instead."""
+    from resurrector.ingest.parser import described
+
+    return view.is_image_topic and described(view).located
+
+
+def cameras(bf: "BagFrame", topics: Sequence[str], action_topics: Sequence[str]) -> list[str]:
+    """Those of ``topics`` that become a video. Not an action topic of a
+    camera's type whose decoder gives the command alone."""
+    return [t for t in topics if bf[t].is_image_topic and (t not in action_topics or gives_pictures(bf[t]))]
+
+
 def _decode_frame(view: "TopicView", msg) -> np.ndarray | None:
     from resurrector.ingest.parser import get_compressed_image_array, get_image_array
 
@@ -453,15 +467,15 @@ class _Span:
     left_out: dict[str, str]  # its :func:`other_columns`, unless it isn't useful
 
 
-def _span(view: "TopicView") -> _Span | None:
-    """``view``'s span, or None if it has no messages."""
+def _span(view: "TopicView", pictures: bool) -> _Span | None:
+    """The span of ``view``, a camera if ``pictures``, or None if it has no messages."""
     from resurrector.core.export import topic_chunks
 
     first = last = None
-    count, useful = 0, view.is_image_topic
+    count, useful = 0, pictures
     others: dict[str, str] = {}
     left_out: dict[str, str] = {}
-    if view.is_image_topic:
+    if pictures:
         parts = ((m.timestamp_ns, m.timestamp_ns, 1) for m in view.iter_messages())
     else:
         def scan():
@@ -712,20 +726,16 @@ def _plan_episode(
     # A topic or action topic missing from this bag used to be skipped,
     # giving that episode different features than the others.
     check_topics(bf, [*topics, *action_topics])
-    image_views, state_topics = [], []
-    for t in topics:
-        view = bf[t]
-        if view.is_image_topic:
-            image_views.append(view)
-        elif t not in action_topics:
-            state_topics.append(t)
+    image_views = [bf[t] for t in cameras(bf, topics, action_topics)]
+    with_pictures = {v.name for v in image_views}
+    state_topics = [t for t in topics if t not in with_pictures and t not in action_topics]
     act_topics = list(action_topics)
     if use_videos:
         check_video_rate([v.name for v in image_views], fps)
 
     spans = {}
     for t in [*state_topics, *act_topics, *(v.name for v in image_views)]:
-        spans[t] = _span(bf[t])
+        spans[t] = _span(bf[t], t in with_pictures)
     if not any(spans.values()):
         # A time split skips such a window, a dataset version such a bag.
         raise EmptyExportError(list(dict.fromkeys([*topics, *action_topics])), bag_label(bf))
@@ -745,7 +755,7 @@ def _plan_episode(
     grid = build_grid(*_grid_bounds(bf, list(spans.values())), fps)
 
     # Of every topic asked for, so that each bag's names are the same.
-    labels = _labels([t for t in [*topics, *action_topics] if t in action_topics or not bf[t].is_image_topic])
+    labels = _labels([t for t in [*topics, *action_topics] if t in action_topics or t not in with_pictures])
     rounded: list[str] = []
     state, state_names = _resample_topics(bf, state_topics, grid, labels, rounded)
     action, action_names = (None, [])
@@ -894,6 +904,7 @@ def export_lerobot(
     robot_type: str | None = None,
     use_videos: bool = True,
     overwrite: bool = False,
+    allow_any_action: bool = False,
 ) -> LeRobotExportResult:
     """Write one LeRobot episode per bag into a new dataset at ``output_dir``.
 
@@ -917,6 +928,10 @@ def export_lerobot(
         overwrite: Replace another recording's dataset, or one changed by
             hand, and remove an earlier export's files that LeRobot's layout
             has no place for (that export was another format).
+        allow_any_action: Take an action topic that is refused otherwise
+            (:class:`NotAnActionError`), because an action has no place for its
+            data: the action is then what else is in the message, such as a
+            picture's height and width, or isn't there.
 
     Raises:
         MissingExtraError: LeRobot isn't installed (an ImportError; see :func:`missing_lerobot_error`).
@@ -932,6 +947,9 @@ def export_lerobot(
         After either error on a later frame or bag nothing is left behind.
         TopicNotFoundError: A bag lacks one of ``topics`` or
             ``action_topics``.
+        NotAnActionError: One of the ``action_topics`` has data that an
+            action has no place for (a ``ValueError``). Raised before
+            anything is encoded.
         EmptyExportError: No bag has any messages on the selected topics
             (a ``ValueError``).
         EpisodeMismatchError: The bags don't have the same fields and image
@@ -941,6 +959,10 @@ def export_lerobot(
             export can't read (nothing is left behind).
     """
     from resurrector.core.export import (
+        LEROBOT_BAGS,
+        check_actions,
+        check_one_bag,
+        check_topics,
         export_about,
         export_names,
         left_out_of,
@@ -953,15 +975,22 @@ def export_lerobot(
     import_lerobot_dataset()
     if not bags:
         raise ValueError("export_lerobot needs at least one bag")
+    for bf in bags:
+        check_one_bag(bf, "LeRobot export", LEROBOT_BAGS)
     topics, action_topics = topic_list(topics), topic_list(action_topics, "action_topics", may_be_empty=True) or []
     root = user_path(output_dir)
     chosen = with_action_topics(topics or bags[0].topic_names, action_topics, "lerobot", True)
+    # A camera among the action topics is an observation too, as in every other way to export.
+    episodes = [(bf, list(dict.fromkeys([*(topics or bf.topic_names), *action_topics]))) for bf in bags]
+    for bf, wanted in episodes:
+        check_topics(bf, wanted)
+    check_actions(episodes, action_topics, "lerobot", allow_any_action)
     about = export_about("lerobot", chosen, bags)
     with each_clash_once(), output_folder(
         root, export_names(chosen, "lerobot", True), overwrite=overwrite, about=about, alone=True,
     ) as folder:
         result = write_lerobot(
-            [(bf, list(topics) if topics else list(bf.topic_names)) for bf in bags], folder, name=root.name,
+            episodes, folder, name=root.name,
             fps=fps, task=task, action_topics=action_topics,
             repo_id=repo_id, robot_type=robot_type, use_videos=use_videos,
         )

@@ -1,8 +1,9 @@
-import React, { useEffect, useId, useState } from 'react'
+import React, { useEffect, useId, useRef, useState } from 'react'
 import { api, Bag, bagLabel, NewDatasetVersion } from '../api'
 import { LEROBOT_DEFAULT_FPS, fpsRoundingHint, isLerobot, rateError, syncAndRateParams } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
 import { useBags } from '../lib/useBags'
+import type { VersionProblem } from '../lib/useDatasets'
 import { SYNC_DEFAULTS, SYNC_METHODS, readSettings, toleranceError } from '../lib/syncSettings'
 import BagPicker from './BagPicker'
 import SyncSettings from './SyncSettings'
@@ -60,7 +61,7 @@ export function sharedTopics(bags: Pick<Bag, 'topics'>[]): { shared: string[]; s
 export default function NewVersion({ dataset, taken, onAdd, onClose, classic = false }: {
   dataset: string
   taken: string[]      // the versions it has
-  onAdd: (body: NewDatasetVersion) => Promise<string | null>   // why it didn't, or null
+  onAdd: (body: NewDatasetVersion) => Promise<VersionProblem | null>   // why it didn't, or null
   onClose: () => void
   classic?: boolean
 }) {
@@ -77,7 +78,7 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   const [rate, setRate] = useState('')
   const [task, setTask] = useState('')
   const [adding, setAdding] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<(VersionProblem & { of: string }) | null>(null)
 
   const look = (name: string) => (classic ? { style: CLASSIC[name] } : { className: NOTEBOOK[name] })
   const chosen = ids.flatMap(id => bags?.find(b => b.id === id) ?? [])
@@ -105,24 +106,33 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
       : !chosen.length ? 'Pick at least one bag.'
         : !ticked.length ? 'Tick at least one topic.' : wrong && 'A field above isn’t right yet.'
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault()
+  const actionTopics = episodes ? actions.filter(t => ticked.includes(t)) : []
+  // What a refused action is about: with another one picked, neither the
+  // reason nor the offer to take it anyway is about this form.
+  const of = JSON.stringify([format, ids, actionTopics])
+  const shown = error?.notAnAction && error.of !== of ? null : error
+  // It is at the end of a form that is often longer than the screen.
+  const why = useRef<HTMLDivElement>(null)
+  useEffect(() => { why.current?.scrollIntoView?.({ block: 'nearest' }) }, [error])
+
+  async function add(allowAnyAction = false) {
     if (missing) return
     setAdding(true)
     const aligned = synced ? readSettings({ ...settings, method: synced }, ticked) : null
-    const why = await onAdd({
+    const failed = await onAdd({
       version: version.trim(),
       bag_refs: chosen.map(b => ({ path: b.path })),
       topics: ticked,
-      action_topics: episodes ? actions.filter(t => ticked.includes(t)) : [],
+      action_topics: actionTopics,
+      ...(allowAnyAction && { allow_any_action: true }),
       sync_config: aligned && { method: aligned.method, tolerance_ms: aligned.toleranceMs ?? null, anchor: aligned.anchor },
       export_format: format,
       downsample_hz: syncAndRateParams(format, false, rate).downsample_hz ?? null,
       metadata: episodes && task.trim() ? { task: task.trim() } : {},
     })
     setAdding(false)
-    if (why === null) onClose()
-    else setError(why)
+    if (failed === null) onClose()
+    else setError({ ...failed, of })
   }
 
   const field = (name: string, input: React.ReactNode, flex?: number) => (
@@ -138,7 +148,7 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   return (
     <div {...look('backdrop')} onClick={onClose}>
       <div {...dialog} {...look('box')} aria-label={`New version of ${dataset}`} onClick={e => e.stopPropagation()}>
-        <form onSubmit={submit}>
+        <form onSubmit={e => { e.preventDefault(); add() }}>
           <h2 {...look('title')}>New version of {dataset}</h2>
           {field('Version', <input value={version} autoFocus placeholder={taken[0] ? `the last one is ${taken[0]}` : '1.0'}
             onChange={e => setVersion(e.target.value)} style={input} />)}
@@ -224,7 +234,19 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
             </>
           )}
 
-          {error && <div {...look('error')} role="alert">{error}</div>}
+          {shown && (
+            <div ref={why} className={classic ? undefined : NOTEBOOK.error} role="alert"
+              style={{ ...(classic && CLASSIC.error), scrollMarginBottom: 80 /* and the buttons under it */ }}>
+              {shown.message}
+              {shown.notAnAction && (
+                <div style={{ marginTop: 8 }}>
+                  <button type="button" {...look('button')} disabled={adding || !!missing} onClick={() => add(true)}>
+                    Add it anyway
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {missing && <div {...look('note')}>{missing}</div>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
             <button type="button" {...look('button')} onClick={onClose}>Cancel</button>

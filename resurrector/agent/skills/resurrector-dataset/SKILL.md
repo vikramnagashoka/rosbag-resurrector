@@ -85,6 +85,9 @@ installed it, and stop: retrying won't help.
    For settings the tool doesn't take (fps, action topics, the task label, a
    train/val split), use the CLI:
    `resurrector export run.mcap --preset lerobot --downsample 30 --action-topic /cmd_vel --task "pick up the cube" -o ./lerobot_data --json -`.
+   It refuses an action topic with data that an action has no place for (a
+   camera, a point cloud, a trajectory, a CAN frame). Give the user the
+   reason, and add `--allow-any-action` only if they still want it.
    For one dataset with an episode per bag, use a dataset version:
    `resurrector dataset create pick-place`, then
    `resurrector dataset add-version pick-place 1.0 -b run1.mcap -b run2.mcap -f lerobot --task "pick up the cube"`,

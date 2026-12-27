@@ -29,6 +29,13 @@ export function isOutputInUse(e: unknown): boolean {
   return e instanceof ApiError && (e.detail as any)?.detail?.kind === 'output_in_use'
 }
 
+// A 400 about an action topic with data that an action has no place for: why, and
+// the same request with `allow_any_action` goes ahead. Null for anything else.
+export function whyNotAnAction(e: unknown): string | null {
+  const detail = e instanceof ApiError ? (e.detail as any)?.detail : null
+  return detail?.kind === 'not_an_action' ? detail.why : null
+}
+
 // Pulls a human-readable message out of whatever the server returned.
 // FastAPI default: {detail: "string"}. Our structured 4xx/5xx: {detail: {kind, message, ...}}.
 // A value FastAPI refuses: {detail: [{loc, msg}, ...]}.
@@ -335,6 +342,7 @@ export interface NewDatasetVersion {
   bag_refs: { path: string }[]
   topics: string[]
   action_topics: string[]
+  allow_any_action?: boolean   // see whyNotAnAction
   sync_config: { method: string; tolerance_ms: Tolerance | null; anchor?: string } | null
   export_format: string
   downsample_hz: number | null

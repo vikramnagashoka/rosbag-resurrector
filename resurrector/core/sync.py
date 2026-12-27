@@ -536,7 +536,7 @@ def _tolerance_ns(method: str, tolerance_ms: float | None) -> int | None:
 # ---------------------------------------------------------------------------
 
 
-def _columns_elsewhere(view: "TopicView") -> pl.Schema | None:
+def columns_elsewhere(view: "TopicView") -> pl.Schema | None:
     """The columns of a topic with no messages in its view's time range,
     from its first messages in the bag. None when it has none there."""
     if not isinstance(view, TopicView) or (view._start_time_ns is None and view._end_time_ns is None):
@@ -702,7 +702,7 @@ def _iter_eager(
     rows = {name: df.height for name, df in dfs.items()}
     columns: dict[str, bool] = {}
     for name, n in rows.items():
-        schema = _columns_elsewhere(topic_views[name]) if n == 0 else None
+        schema = columns_elsewhere(topic_views[name]) if n == 0 else None
         columns[name] = n > 0 or schema is not None
         if n == 0:
             dfs[name] = pl.DataFrame(schema=schema or {"timestamp_ns": pl.Int64})
@@ -972,7 +972,7 @@ def _streaming_chunks(
     }
     for name, (schema, chunks) in sources.items():
         if schema is None:
-            sources[name] = (_columns_elsewhere(topic_views[name]), chunks)
+            sources[name] = (columns_elsewhere(topic_views[name]), chunks)
     # Read ahead past the first row, so a count of 0 or 1 is the whole topic's.
     if not _warn_too_few(
         method, anchor, rows_read, {name: schema is not None for name, (schema, _) in sources.items()},

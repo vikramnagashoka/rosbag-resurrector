@@ -387,7 +387,7 @@ Every bag and every topic gets a quality score (0-100), and every point off has 
 - **Stuck and missing stamps** — a `header.stamp` that stands still for a second or more while 10 or more messages come, or that isn't set on some of them
 - **Partial topics** — topics that start late, end early or recorded no messages
 - **Missing files** — a file of a split recording that its `metadata.yaml` lists and that isn't in the folder
-- **Message size anomalies** — sudden changes indicating corruption or config changes. Sizes that change all the time are noted, and cost nothing
+- **Message size anomalies** — sudden changes, which can be a setting that changed or messages cut short. Sizes that change all the time are noted, and cost nothing
 - **No checksums** — a note when the file has none, as `ros2 bag record` writes it by default: a value changed by damage can't be told from a real one there
 
 ```python
@@ -411,7 +411,7 @@ for issue in report.issues:
 
 **Topics judged by their count.** On a topic of several nodes, such as `/tf`, no interval between two messages says that one is missing. The same goes for a node that sends many messages at a time, and for very uneven times. Health judges these by how many messages come. It tells a silence of the whole topic, and one of several nodes that stops, if that one sent about a tenth of the messages. In a short recording, or with nodes of 1 or 2 Hz, only a larger one shows. The report says how large, or that it can't judge the topic.
 
-**Two readings.** Some times look the same whether messages were lost or the topic sends that way. The report then has a warning that names both, with the share that would be missing. It costs one point:
+**Two readings.** Some times look the same whether messages were lost or the topic sends that way. The report then has a warning that names both, with the share that would be missing. It costs one point at most:
 
 | What the times show | Lost messages, or |
 |---|---|
@@ -440,7 +440,7 @@ What is an **error**, and what a warning:
 |---|---|---|
 | A topic is silent, or slower | A second or more between messages, and at least five of its intervals, or of its longest usual silences where it is judged by its count | Shorter, or slower than usual for most of the recording, or slower on a node that sends whenever it is done with something |
 | A topic ends before the recording does | 10 seconds before, or a fifth of a recording shorter than 50 seconds. It costs a point per percent of the recording | Less, from 5% of the recording on |
-| Message sizes | A tenth of the messages are smaller than usual | Fewer, or larger ones: a longer list or text, or a setting that changed. Larger ones cost one point |
+| Message sizes | | Some are smaller or larger than usual: a shorter or longer list or text, a compressed picture with less in it, a setting that changed, or messages cut short. It costs one point at most |
 | Messages missing | A fifth of the topic | Fewer. Five lost messages of a 1 kHz IMU are 6 ms |
 | The whole recording pauses | Messages are missing. It takes up to 20 points off the bag's score, and none off a topic's | The messages came late and are all there |
 | Log times | 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, the same for every message, or a step back of 100 ms or more | A smaller step back |
@@ -784,6 +784,8 @@ String columns are written as text: variable-length UTF-8 in HDF5 and Zarr, fixe
 LeRobot needs `pip install 'rosbag-resurrector[lerobot]'` (Python 3.12+, LeRobot's own floor). Zarr and RLDS need `pip install 'rosbag-resurrector[all-exports]'`. RLDS writes TFRecords with tensorflow, which the extra installs only where tensorflow publishes stable wheels: Python 3.10-3.13 on Linux (x86_64, aarch64), Apple-silicon macOS, and Windows x64, and Python 3.10-3.12 on Intel macOS, where it installs tensorflow 2.16 (the last Intel-macOS release, which needs numpy below 2). Elsewhere (Python 3.14, for one) the extra installs Zarr only, and `resurrector doctor` says why RLDS is unavailable. Reading an RLDS dataset takes `pip install tensorflow-datasets` too.
 
 **How LeRobot export maps a bag.** Every topic is resampled onto a uniform `fps` grid (default 30, set with `--downsample`; at most 240 with a camera topic) using the latest sample at or before each frame time, so no future data leaks into a frame. One exception, logged as a warning: a field missing from a topic's first frames (a driver that starts publishing JointState velocity late) holds its first value in those frames, since NaN would make LeRobot's statistics for that field NaN. The grid spans only the window where all selected topics overlap; a topic with one message, such as a latched map, holds from then on. A topic that cuts the window short is named in a warning. Numeric fields become `observation.state`, without the message header and PX4's `timestamp` fields; image topics become `observation.images.<topic>` videos, and `--action-topic /cmd_vel` routes a topic into `action`. Text has no place in a frame: the export names the text fields and the topics it left out. LeRobot keeps numbers as float32, about seven digits, so a GPS latitude moves in steps of 0.4 m, and a Unix time or a long id is rounded; a warning names such fields. NaN, infinity or a number beyond 3.4e38 becomes NaN or infinity in the dataset, with a warning that names the fields. `--task "pick up the cube"` sets the task label. A multi-bag dataset version exports one episode per bag; bags whose fields or image sizes differ are refused before anything is encoded, with the differences. CI round-trips test exports through `LeRobotDataset` and checks frame values against the source bag.
+
+**The action has to have its data.** LeRobot and RLDS exports stop at an `--action-topic` with data that an action has no place for: a camera, a point cloud, a `JointTrajectory` or any other list of messages, a list of more than 128 numbers, and raw bytes such as those of a CAN frame. In LeRobot, also a message with only text. The action would be a picture's height and width, or nothing. The message says what would be left out and what the action would have. If that is the command, as in a message with joint targets and a debug list, or you want it anyway, `--allow-any-action` (`allow_any_action=True` in Python, a button in the dashboard) exports it. They also stop when no action topic has a message. The check reads the topic's whole exported range, also what comes after the last frame. Three things can be missing without a stop, and the export names them: text beside numbers, a covariance, and bytes that their name says are an id or a checksum (`uuid`, `crc`, `reserve`).
 
 ```bash
 resurrector export run.mcap --preset lerobot -o ./pick_cube \

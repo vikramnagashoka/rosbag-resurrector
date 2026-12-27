@@ -12,7 +12,7 @@ from __future__ import annotations
 import errno
 import os
 import shlex
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -367,6 +367,31 @@ class EpisodeTooLargeError(ResurrectorError, ValueError):
             f"time range, or use format=\"parquet\" (--format parquet), which has no limit. The options are those "
             f"of export and dataset add-version."
         )
+
+
+class NotAnActionError(ResurrectorError, ValueError):
+    """An action topic of a LeRobot or RLDS dataset with data that an action
+    has no place for (pixels, points, a trajectory), so that the action would
+    be what else is in the message, or nothing.
+
+    ``topics`` is ``{topic: what's wrong with it}`` and ``why`` all of that,
+    without the way out. ``nothing_left`` is whether none of them has
+    anything for the action. ``option`` exports them all the same.
+    """
+
+    def __init__(self, topics: Mapping[str, str], option: str, nothing_left: bool = False):
+        self.topics = dict(topics)
+        self.option = option
+        self.nothing_left = nothing_left
+        self.why = " ".join([*self.topics.values(), "The action should be the command the robot was given, such as joint "
+                             "targets or a velocity: choose a topic that has it as single numbers."])
+        super().__init__(f"{self.why} {self.way_out(f'use {option}')}")
+
+    def way_out(self, how: str) -> str:
+        """How to export them all the same, where ``how`` does it."""
+        if self.nothing_left:
+            return f"To export it anyway, {how}."
+        return f"If what is left is that command, or you want it anyway, {how}."
 
 
 class EpisodeMismatchError(ResurrectorError, ValueError):

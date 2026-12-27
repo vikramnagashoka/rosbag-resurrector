@@ -105,12 +105,16 @@ def quietly(items: Iterable[_T]) -> Iterator[_T]:
     from resurrector.ingest.parser import peeking
 
     it, done = iter(items), object()
-    while True:
-        with peeking():
-            item = next(it, done)
-        if item is done:
-            return
-        yield item
+    try:
+        while True:
+            with peeking():
+                item = next(it, done)
+            if item is done:
+                return
+            yield item
+    finally:
+        with peeking():  # a read that is stopped says what it left out, too
+            getattr(it, "close", lambda: None)()
 
 
 _Table = TypeVar("_Table", pl.DataFrame, pl.LazyFrame)

@@ -1261,6 +1261,12 @@ def export(
         help="lerobot and rlds: topic whose fields are the `action` instead of "
              "the observation. Repeatable. e.g. --action-topic /cmd_vel",
     )] = None,
+    allow_any_action: Annotated[bool, typer.Option("--allow-any-action",
+        help="lerobot and rlds: take an --action-topic with data that an action has no "
+             "place for (a camera, a point cloud, a trajectory, a CAN frame, only text in "
+             "lerobot) instead of stopping. The action is then what else is in the message, "
+             "such as a picture's height and width, or isn't there. e.g. --allow-any-action",
+    )] = False,
     overwrite: Annotated[bool, typer.Option("--overwrite",
         help="Replace what is in the way in the output directory (another "
              "bag's export, files of your own with the same names or that you "
@@ -1430,6 +1436,7 @@ def export(
                             split_strategy=split_strategy,
                             task=task,
                             action_topics=action_topic,
+                            allow_any_action=allow_any_action,
                             skip_undecodable=skip,
                             overwrite=overwrite,
                         )
@@ -2779,6 +2786,12 @@ def dataset_add_version(
         help="lerobot and rlds: topic whose fields are the `action` instead of "
              "the observation. Repeatable. e.g. --action-topic /cmd_vel",
     )] = None,
+    allow_any_action: Annotated[bool, typer.Option("--allow-any-action",
+        help="lerobot and rlds: take an --action-topic with data that an action has no "
+             "place for (a camera, a point cloud, a trajectory, a CAN frame, only text in "
+             "lerobot) instead of stopping. The action is then what else is in the message, "
+             "such as a picture's height and width, or isn't there. e.g. --allow-any-action",
+    )] = False,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
@@ -2821,6 +2834,7 @@ def dataset_add_version(
             downsample_hz=downsample,
             metadata=DatasetMetadata(task=task) if task else None,
             action_topics=action_topic,
+            allow_any_action=allow_any_action,
         )
     except DatasetNotFoundError as e:
         # "--" keeps a name with a leading dash from reading as an option.

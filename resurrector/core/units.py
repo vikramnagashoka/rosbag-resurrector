@@ -36,7 +36,8 @@ def called(name: str) -> str:
 def settings_of_a_new_version() -> Iterator[None]:
     """In the block, :func:`called` says where a dataset version's settings come
     from: they are fixed when it is made, so the export takes none of them."""
-    names = {"sync_anchor": "sync_anchor", "tolerance_ms": "sync_tolerance_ms", "downsample_hz": "downsample"}
+    names = {"sync_anchor": "sync_anchor", "tolerance_ms": "sync_tolerance_ms", "downsample_hz": "downsample",
+             "allow_any_action": "allow_any_action"}
     flags = FLAGS.get()
     made_with = " (`dataset add-version`)" if flags else ""
     token = FLAGS.set({**flags, **{

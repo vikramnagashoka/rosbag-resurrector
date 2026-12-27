@@ -133,7 +133,8 @@ def _bodies(bag, tmp_path) -> dict[str, tuple[dict, dict]]:
         "/api/bags/1/annotations": ({"text": "t", "t_sec": 0.1}, {**imu, "timestamp_ns": 5}),
         "/api/datasets": ({"name": "e"}, {"description": "d"}),
         "/api/datasets/d/versions": (version, {
-            "topics": [], "action_topics": [], "sync_config": {}, "metadata": {}, "export_format": "csv", "downsample_hz": 5}),
+            "topics": [], "action_topics": [], "allow_any_action": False, "sync_config": {}, "metadata": {},
+            "export_format": "csv", "downsample_hz": 5}),
         "/api/bags/1/trim": ({"start_sec": 0, "end_sec": 0.2, "topics": ["/imu/data"], "format": "mcap",
                               "output_path": str(tmp_path / "t.mcap")}, {"overwrite": True}),
         "/api/transforms/preview": ({"bag_id": 1, **imu, "op": "abs", "column": "linear_acceleration.x"}, {
@@ -164,7 +165,7 @@ def test_a_null_field_is_one_that_is_not_given(indexed, bag, tmp_path):
                 (tmp_path / "t.mcap").unlink(missing_ok=True)
             assert _same(indexed, path, {**without, name: None}) == first, (path, name)
             tried += 1
-    assert tried == 40
+    assert tried == 41
     names = [d["name"] for d in indexed.get("/api/datasets").json()["datasets"]]
     assert "None" not in names and "None" not in indexed.get("/api/datasets/d").text
     nested = {"version": "2", "bag_refs": [{"path": str(bag), "topics": None}], "sync_config": {"method": None},

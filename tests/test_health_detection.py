@@ -343,14 +343,17 @@ class TestPartialTopics:
 
 
 class TestSizes:
-    def test_one_odd_message_is_named_and_a_lasting_change_costs_more(self):
-        t = every(10, 30)
-        odd, step = np.full(300, 1000), np.full(300, 1000)
-        odd[150], step[200:] = 9, 100
-        r = report({"/odd": t, "/step": t}, sizes={"/odd": odd, "/step": step})
-        assert "1 message with abnormal size (9 to 1000 bytes" in r.topic_scores["/odd"].issues[0].message
-        assert "100 messages with abnormal size" in r.topic_scores["/step"].issues[0].message
-        assert r.topic_scores["/step"].score < r.topic_scores["/odd"].score < 100
+    @pytest.mark.parametrize("off, count", [(slice(150, 151), "1 message"), (slice(100, 220), "120 messages"),
+                                            (slice(200, None), "100 messages")])
+    def test_smaller_ones_are_a_warning_however_many(self, off, count):
+        """Would catch: qc failing for a list that is empty for a while, or a camera in a tunnel."""
+        sizes = np.full(300, 1000)
+        sizes[off] = 9
+        th = report({"/a": every(10, 30)}, sizes={"/a": sizes}).topic_scores["/a"]
+        (issue,) = th.issues
+        assert th.score == 99 and issue.severity is Severity.WARNING
+        assert issue.message == (f"{count} smaller than usual (down to 9 bytes, usually 1000): a shorter list or text, a compressed "
+                                 "picture with less in it, a setting that changed, or messages cut short")
 
     def test_a_type_with_lists_changes_size_all_the_time(self):
         """Would catch: diagnostics and markers called corrupt for having more to say."""
@@ -373,13 +376,33 @@ class TestSizes:
             assert "larger than usual (up to 256000 bytes, usually 150000)" in th.issues[0].message
             cut = np.where(np.arange(1200) < at, 150_000, 60_000)
             th = report({"/camera": t}, sizes={"/camera": cut}).topic_scores["/camera"]
-            assert th.score < 100 and th.issues[0].severity is Severity.ERROR
+            assert th.score == 99 and th.issues[0].severity is Severity.WARNING
+            assert "smaller than usual (down to 60000 bytes, usually 150000)" in th.issues[0].message
 
-    def test_as_many_smaller_ones_are_a_fault_whatever_others_grew(self):
+    def test_smaller_and_larger_ones_are_one_warning(self):
         sizes = np.full(1000, 500)
         sizes[300:420], sizes[700:780] = 2000, 10
-        (issue,) = report({"/a": every(10, 100)}, sizes={"/a": sizes}).topic_scores["/a"].issues
-        assert issue.severity is Severity.ERROR and "200 messages with abnormal size (10 to 2000 bytes" in issue.message
+        th = report({"/a": every(10, 100)}, sizes={"/a": sizes}).topic_scores["/a"]
+        (issue,) = th.issues
+        assert th.score == 99 and issue.severity is Severity.WARNING
+        assert issue.message.startswith("200 messages of another size than usual (80 smaller, 120 larger; 10 to 2000 bytes, usually 500): "
+                                        "a shorter or longer list or text")
+
+    @pytest.mark.parametrize("small, large, said, cut_short", [
+        (92, 8, "100 messages of another size than usual (92 smaller, 8 larger; ", True),
+        (8, 92, "100 messages of another size than usual (8 smaller, 92 larger; ", True),
+        (100, 0, "100 messages smaller than usual (down to 100 bytes", True),
+        (0, 100, "100 messages larger than usual (up to 2000 bytes", False),
+    ])
+    def test_a_few_of_the_other_kind_are_told(self, small, large, said, cut_short):
+        """Would catch: 100 smaller messages, of which 8 were larger; and larger ones that may have been cut short."""
+        sizes = np.full(1000, 500)
+        sizes[300:300 + small], sizes[300 + small:300 + small + large] = 100, 2000
+        r = report({"/a": every(10, 100)}, sizes={"/a": sizes})
+        (issue,) = r.topic_scores["/a"].issues
+        assert issue.message.startswith(said) and r.topic_scores["/a"].score == 99
+        (advice,) = [text for text in r.recommendations if "message size" in text]
+        assert ("cut short" in advice) == ("cut short" in issue.message) == cut_short
 
     @pytest.mark.parametrize("share, times", [(0.15, 1), (0.3, 3), (0.45, 5)])
     def test_a_list_that_grows_now_and_then_isnt_an_error(self, share, times):

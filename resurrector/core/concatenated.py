@@ -232,6 +232,8 @@ class ConcatenatedBagFrame:
         """Sum of underlying bag durations (no overlap detection)."""
         return sum(bf.metadata.duration_sec for bf in self._bag_frames)
 
+    duration_sec = total_duration_sec  # as BagFrame has it
+
     def undecodable_topics(self, topics: list[str] | None = None) -> list:
         """:meth:`BagFrame.undecodable_topics` over every bag, one entry per topic."""
         found: dict = {}

@@ -1228,6 +1228,7 @@ class BagFrame:
         overwrite: bool = False,
         sync_tolerance_ms: float | None = None,
         sync_anchor: str | None = None,
+        allow_any_action: bool = False,
     ) -> Path:
         """Export bag data to ML-friendly formats — the main bulk-export entry point.
 
@@ -1294,6 +1295,10 @@ class BagFrame:
             sync_anchor: With ``sync``, the ``anchor`` of :meth:`sync`: the
                 exported topic whose messages are the rows. ``None`` picks
                 the one with the most messages.
+            allow_any_action: Take an action topic that is refused otherwise
+                (``NotAnActionError``), because an action has no place
+                for its data: the action is then what else is in the
+                message, such as a picture's height and width, or isn't there.
 
         Returns:
             ``Path`` to the output directory.
@@ -1315,6 +1320,10 @@ class BagFrame:
                 earlier export's own, or files this one doesn't write, and
                 ``overwrite`` is False (a ``FileExistsError``); nothing is
                 written.
+            NotAnActionError: One of the ``action_topics`` has data that an
+                action has no place for: a camera, a point cloud, a
+                trajectory, bytes, or only text in ``lerobot`` (also a
+                ``ValueError``); nothing is written.
             EpisodeTooLargeError: ``rlds`` of more data than one 2 GB
                 record holds; nothing is written.
             TopicNotFoundError: A topic isn't in the bag (also a
@@ -1392,6 +1401,7 @@ class BagFrame:
                 ("sync_method", sync_method), ("sync_tolerance_ms", sync_tolerance_ms), ("sync_anchor", sync_anchor),
             ) if given is not None],
             split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
+            allow_any_action=allow_any_action,
         )
 
         # Split path: compute splits, export each into its own subdir
@@ -1411,6 +1421,7 @@ class BagFrame:
                 overwrite=overwrite,
                 sync_tolerance_ms=sync_tolerance_ms,
                 sync_anchor=sync_anchor,
+                allow_any_action=allow_any_action,
             )
 
         exporter = Exporter()
@@ -1427,6 +1438,7 @@ class BagFrame:
             sync_tolerance_ms=sync_tolerance_ms,
             sync_anchor=sync_anchor,
             overwrite=overwrite,
+            allow_any_action=allow_any_action,
         )
 
     def __repr__(self) -> str:

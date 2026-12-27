@@ -1577,7 +1577,7 @@ def _payload_note(bf: BagFrame, topics: list[str], format: str) -> dict[str, Any
     left = []
     for t in topics:
         mt = types.get(t, "")
-        if mt not in parser._METADATA_ONLY or parser._DECODER_REGISTRY.get(mt) not in parser._METADATA_DECODERS:
+        if not mt or not any(parser.described(bf[t])):
             continue  # a .msg override decodes the whole message
         if format == "lerobot" and mt != "sensor_msgs/msg/PointCloud2":
             continue

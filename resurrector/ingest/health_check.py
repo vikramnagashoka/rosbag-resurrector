@@ -275,7 +275,7 @@ class HealthConfig:
         "time_gaps": 25,
         "timestamp_ordering": 20,
         "topic_completeness": 15,
-        "message_size_anomalies": 15,
+        "message_size_anomalies": 15,  # only in the total: odd sizes are a warning, a point at most
     })
 
     # When missing messages are an ERROR, which fails `qc --fail-on-error`,
@@ -359,7 +359,7 @@ _EVENTS = {"rosout", "parameter_events"}
 # their weight of 25 in 100, the topic loses one point per percent missing,
 # and isn't capped at those 25. The same for a topic that is gone before the
 # end, whose check has a weight of 15.
-_GAP_COST, _END_COST, _RATE_COST, _ORDER_COST, _SIZE_COST = 4, 100 / 15, 2, 10, 5
+_GAP_COST, _END_COST, _RATE_COST, _ORDER_COST = 4, 100 / 15, 2, 10
 # So many drops, for more than half of the time in all, are one of two rates.
 _SWINGS = 10
 # The most that silences of the whole recording and a clock set back cost the bag: a
@@ -2075,15 +2075,16 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
     check = "message_size_anomalies"
     if state.size_count < config.min_messages_for_size_check or not state.size_off:
         return _result(check, 100, [])
-    share = state.size_off / state.size_count
     # A type with lists or strings in it (diagnostics, markers) changes size
     # all the time; a fault or a new setting changes it once or now and then.
     # But not like a clock, as a second node on /tf does, and a fault makes
     # messages smaller, where the key frames of a video are larger.
+    # A list with nothing in it and a picture of the dark are smaller too, so
+    # that's a warning, however many there are.
     n, (_, apart, squares) = state.size_changes, state.size_apart
     regular = squares / (n - 1) <= 1.1 * (apart / (n - 1)) ** 2 if n >= 10 else False
-    larger = state.size_larger >= 0.9 * state.size_off
-    varies = n >= 3 and n > 0.01 * state.size_count or regular or n >= 10 and larger
+    larger, smaller = state.size_larger, state.size_off - state.size_larger
+    varies = n >= 3 and n > 0.01 * state.size_count or regular or n >= 10 and larger >= 0.9 * state.size_off
     drifts = not state.size_jumped
     if drifts:
         severity = Severity.INFO
@@ -2094,14 +2095,17 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
         message = (f"Message size often changes ({state.size_min} to {state.size_max} bytes, usually "
                    f"{state.typical_size:.0f}): normal for a type with lists or text in it, "
                    f"a sign of corrupt messages in any other")
-    elif larger:
+    elif not smaller:
         severity = Severity.WARNING
         message = (f"{_count(state.size_off, 'message')} larger than usual (up to {state.size_max} bytes, usually "
                    f"{state.typical_size:.0f}): a longer list or text, or a setting that changed")
     else:
-        severity = Severity.WARNING if share < 0.1 else Severity.ERROR
-        message = (f"{_count(state.size_off, 'message')} with abnormal size ({state.size_min} to "
-                   f"{state.size_max} bytes, median: {state.typical_size:.0f} bytes)")
+        severity = Severity.WARNING
+        size = (f"of another size than usual ({smaller} smaller, {larger} larger; {state.size_min} to {state.size_max}" if larger else
+                f"smaller than usual (down to {state.size_min}")
+        message = (f"{_count(state.size_off, 'message')} {size} bytes, usually {state.typical_size:.0f}): a "
+                   f"{'shorter or longer' if larger else 'shorter'} list or text, a compressed picture with less in it, "
+                   f"a setting that changed, or messages cut short")
     issue = HealthIssue(
         check_name=check,
         severity=severity,
@@ -2110,13 +2114,14 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
         **_span_of(state.size_off_span[0], state.size_off_span[1]),
         details={
             "anomaly_count": state.size_off,
+            "smaller_count": smaller,
             "median_size": state.typical_size,
             "mean_size": state.size_sum / state.size_count,
             "min_size": float(state.size_min),
             "max_size": float(state.size_max),
         },
     )
-    return _result(check, 100 if varies or drifts or larger else 100 * (1 - _SIZE_COST * share), [issue])
+    return _result(check, 100, [issue])
 
 
 def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
@@ -2617,6 +2622,7 @@ def _recommendations(
         recs.append(f"{named(early)} stopped before the recording ended. "
                     "Check whether the sensor or its node died then.")
     if sizes := found("message_size_anomalies", *bad):
-        recs.append(f"{named(sizes)}: the message size changed suddenly. "
-                    "Look for corrupt messages or a changed setting (resolution, encoding) at that time.")
+        short = any(i.details.get("smaller_count") for t in sizes for i in topics[t].issues)
+        recs.append(f"{named(sizes)}: the message size changed suddenly. Check what changed then: how much there was to "
+                    f"send{',' if short else ' or'} a setting (resolution, encoding){', or messages cut short' if short else ''}.")
     return recs

@@ -291,6 +291,7 @@ class DatasetManager:
         downsample_hz: float | None = None,
         metadata: DatasetMetadata | None = None,
         action_topics: list[str] | None = None,
+        allow_any_action: bool = False,
     ) -> int:
         """Pin a set of bags + sync / export settings to a named version.
 
@@ -322,6 +323,10 @@ class DatasetManager:
                 step.
             action_topics: ``lerobot`` and ``rlds``: topics whose fields are
                 the ``action`` instead of the observation.
+            allow_any_action: Take an action topic that is refused otherwise
+                (``NotAnActionError``), because an action has no place for
+                its data: the action is then what else is in the message,
+                such as a picture's height and width, or isn't there.
 
         For ``export_format="lerobot"`` and ``"rlds"`` the version exports as
         one dataset with one episode per bag. LeRobot episodes all have the
@@ -352,6 +357,8 @@ class DatasetManager:
                 ``ValueError``).
             LargeTopicError: ``numpy``: a table would have over
                 ``NUMPY_HARD_CAP`` rows.
+            NotAnActionError: One of the ``action_topics`` has data that an
+                action has no place for (also a ``ValueError``).
             ValueError: No bags, an empty list of topics, a negative ``sync_config.tolerance_ms``, an
                 anchor that isn't one of a bag's topics, a rate that
                 isn't above 0 (for LeRobot, a whole number), a time that
@@ -425,6 +432,7 @@ class DatasetManager:
             "topics": topics,
             # Also says that 0.10 or later made this version: see _settings_used.
             "action_topics": action_topics,
+            "allow_any_action": allow_any_action,
             "sync_config": {
                 "method": sync_config.method,
                 "tolerance_ms": sync_config.tolerance_ms,
@@ -437,6 +445,7 @@ class DatasetManager:
         names = short_names(br.path for br in bag_refs)
         warn_unused(
             export_format, max(counts), sync=sync_config is not None, action_topics=action_topics,
+            allow_any_action=allow_any_action,
             version_bags=[names[br.path] for br, n in zip(bag_refs, counts) if n == 1],
         )
         if undecodable:
@@ -618,7 +627,8 @@ class DatasetManager:
             _check_unchanged(ref, dataset_name, version)
             ref.pop("missing_part", None)  # as it is now
             ref |= _missing_part(Path(ref["path"]))
-        episodes = _open_episodes(config, skip_undecodable)
+        with settings_of_a_new_version():
+            episodes = _open_episodes(config, skip_undecodable)
 
         synced = config.get("sync_config") is not None
         folders = None if export_format in ("lerobot", "rlds") else bag_folder_names(config["bag_refs"])
@@ -940,6 +950,7 @@ def _usable(recorded: Any) -> tuple[dict[str, Any], list[str]]:
         keep(ref, "topics", f"list of topics of {Path(ref['path']).name}", "a list of names", names)
     keep(config, "topics", "list of topics", "a list of names", names)
     keep(config, "action_topics", "list of action topics", "a list of names", names)
+    keep(config, "allow_any_action", "allow_any_action", "true or false", lambda v: isinstance(v, bool))
     keep(config, "downsample_hz", "downsample rate", "a number of Hz", rate)
     keep(config, "export_format", "format", f"one of {', '.join(EXPORT_FORMATS)}", lambda f: f in EXPORT_FORMATS)
     keep(config, "sync_config", "sync", "a method with its settings", lambda s: isinstance(s, dict))
@@ -1162,8 +1173,8 @@ def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, 
     has no such time range, or lacks a topic or the anchor, if the episodes
     would have no observation beside the action, or if the export would have
     no rows or, for NumPy, too many."""
-    from resurrector.core.export import bags_without_rows, check_numpy_cap, check_times, with_action_topics
-    from resurrector.core.lerobot_export import check_video_rate
+    from resurrector.core.export import bags_without_rows, check_actions, check_numpy_cap, check_times, with_action_topics
+    from resurrector.core.lerobot_export import cameras, check_video_rate
 
     _check_lerobot_topics(config)
     anchor = (config["sync_config"] or {}).get("anchor")
@@ -1184,7 +1195,7 @@ def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, 
                                         config["sync_config"] is not None)
             _check_anchor(config, ref, bf, chosen)
             if config["export_format"] == "lerobot":
-                check_video_rate([t for t in chosen if bf[t].is_image_topic], config["downsample_hz"] or 0)
+                check_video_rate(cameras(bf, chosen, config["action_topics"]), config["downsample_hz"] or 0)
             undecodable |= {t.topic: t for t in bf.undecodable_topics(chosen)}
             episodes.append((bf, chosen))
     if not unknown and not any(anchor_in.values()):  # LeRobot has no use for it, but it is a typo
@@ -1195,6 +1206,7 @@ def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, 
         bags_without_rows(episodes, anchor if synced else None)
     except EmptyExportError as e:
         raise EmptyExportError(e.topics, e.bag, e.anchor, outcome="the version wasn't made") from None
+    check_actions(episodes, config["action_topics"], config["export_format"], config["allow_any_action"], anchor)
     if config["export_format"] == "numpy":
         for bf, chosen in episodes:
             check_numpy_cap(bf, [anchor] if anchor and synced and len(chosen) > 1 else chosen, config["downsample_hz"])
@@ -1207,7 +1219,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     Every bag is checked here, before any is written, so a topic missing
     from the last one doesn't fail an export that is nearly done.
     """
-    from resurrector.core.export import check_anchor, check_export
+    from resurrector.core.export import check_actions, check_anchor, check_export
 
     if not config["bag_refs"]:  # one from before that was checked
         raise ValueError(NO_BAGS)
@@ -1231,7 +1243,9 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
                 raise UndecodableTopicError(undecodable)
             logger.warning("%s", went_without(undecodable, names[ref["path"]]))
         episodes.append((bf, check_export(bf, topics, export_format, config.get("downsample_hz"),
-                                          sync=sync_cfg is not None, anchor=anchor, action_topics=actions)))
+                                          sync=sync_cfg is not None, anchor=anchor, action_topics=actions,
+                                          allow_any_action=True)))  # checked below, to name every bag at once
+    check_actions(episodes, config.get("action_topics"), export_format, config.get("allow_any_action") or False, anchor)
     return episodes
 
 

@@ -235,5 +235,4 @@ class TestSizes:
         """A cloud cut short, a tunnel, and a setting that changed."""
         lidar, k = every(10, 300), np.arange(3000)
         for off in (k == 1000, (k > 1000) & (k < 1150), k > 2100):
-            (severity,) = self.sized((lidar, np.where(off, 40_000, 1_200_000)))
-            assert severity in (Severity.WARNING, Severity.ERROR)
+            assert self.sized((lidar, np.where(off, 40_000, 1_200_000))) == [Severity.WARNING]

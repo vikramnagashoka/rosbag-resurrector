@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, Dataset, isOutputInUse, NewDatasetVersion, type ExportLeftovers } from '../api'
+import { api, Dataset, isOutputInUse, NewDatasetVersion, whyNotAnAction, type ExportLeftovers } from '../api'
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { useBags } from './useBags'
@@ -9,6 +9,9 @@ import { useOnReturn } from './useOnReturn'
 import { suggestedFolder, useSystemPaths } from './useSystemPaths'
 
 // What the two Datasets pages (classic and notebook) do; they differ in looks.
+
+/** Why a version wasn't added; `notAnAction`: it is, with `allow_any_action`. */
+export type VersionProblem = { message: string; notAnAction?: boolean }
 
 type FailedExport = ExportProblem & { name: string; version: string }
 
@@ -79,12 +82,13 @@ export function useDatasets() {
   }
 
   // Why it wasn't added, for the form to show; null when it was.
-  async function addVersion(name: string, body: NewDatasetVersion): Promise<string | null> {
+  async function addVersion(name: string, body: NewDatasetVersion): Promise<VersionProblem | null> {
     try {
       const { version, notes } = await api.createDatasetVersion(name, body)
       setAdded({ name, version, notes })
     } catch (e) {
-      return e instanceof Error ? e.message : String(e)
+      const why = whyNotAnAction(e)
+      return why ? { message: why, notAnAction: true } : { message: e instanceof Error ? e.message : String(e) }
     }
     toast.push('info', `Added ${name}@${body.version}`)
     refresh()

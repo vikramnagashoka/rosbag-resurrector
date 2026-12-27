@@ -822,6 +822,36 @@ def test_agent_tool_levels_off_after_the_first_chunk(joint_state_bags, tmp_path,
     assert big - small < 65, f"{name} peak RSS grew {big - small:.1f} MB from 200K to 800K messages"
 
 
+_ACTION_CHECK_CHILD = """
+import json, resource, sys
+from resurrector.core.bag_frame import BagFrame
+from resurrector.core.export import check_actions
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+bag = BagFrame(sys.argv[1])
+next(bag["/joint_states"].iter_chunks(10))  # load the decoder
+before = peak_bytes()
+check_actions([(bag, bag.topic_names)], ["/joint_states"], "lerobot")
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag["/joint_states"]._find_left_out(False).complete}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_action_topic_check_bounded(joint_state_bags):
+    """The check of an action topic reads it to the end when a list in it can
+    change length. Would catch: the rows kept."""
+    got = {}
+    for label, bag in joint_state_bags.items():
+        proc = subprocess.run([sys.executable, "-c", _ACTION_CHECK_CHILD, str(bag)], capture_output=True, text=True, timeout=600)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["4x"]["whole"] and got["16x"]["whole"], got
+    assert got["16x"]["delta_mb"] < 60 and got["16x"]["delta_mb"] - got["4x"]["delta_mb"] < 20, got
+
+
 @pytest.fixture(scope="session")
 def many_topic_agent_bags(tmp_path_factory):
     """600 topics at 2 Hz, 100 s and 800 s: the topic-count axis (DA-E2E-01)."""

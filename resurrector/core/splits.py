@@ -99,6 +99,7 @@ def split_export(
     overwrite: bool = False,
     sync_tolerance_ms: float | None = None,
     sync_anchor: str | None = None,
+    allow_any_action: bool = False,
 ) -> Path:
     """Materialize a multi-way split of a bag, one subdirectory per split.
 
@@ -128,7 +129,7 @@ def split_export(
             :func:`validate_split_ratios` accepts it.
         strategy: ``"time"`` (default) or ``"random"``.
         format / sync / sync_method / sync_tolerance_ms / sync_anchor /
-        downsample_hz / task / action_topics:
+        downsample_hz / task / action_topics / allow_any_action:
             Applied to each split the way :meth:`Exporter.export` applies
             them. ``"random"`` assigns rows after syncing and downsampling,
             and can't write ``lerobot`` or ``rlds`` (an episode is a
@@ -150,6 +151,8 @@ def split_export(
             before anything is written).
         TopicNotFoundError: A topic isn't in the bag (raised before
             anything is written).
+        NotAnActionError: An action topic has data that an action has no
+            place for (raised before anything is written).
         EarlierExportError: ``output`` holds an export of another
             recording, a file in the way, or an export that was split
             differently or not at all (a ``FileExistsError``; raised before
@@ -158,6 +161,7 @@ def split_export(
     """
     from resurrector.core.export import (
         check_export,
+        check_one_bag,
         export_about,
         export_names,
         export_tables,
@@ -171,9 +175,13 @@ def split_export(
 
     split = validate_split_ratios(split)
     check_strategy(strategy, format)
+    if strategy == "time":
+        check_one_bag(bag_frame, "A split by time", "Split each bag by itself" + (
+            "." if format in ("lerobot", "rlds") else ', or all of them at random (strategy="random").'))
     windows = _time_windows(bag_frame, split) if strategy == "time" else []
     topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for _, part in windows],
-                          sync=sync, anchor=sync_anchor, action_topics=action_topics)
+                          sync=sync, anchor=sync_anchor, action_topics=action_topics,
+                          allow_any_action=allow_any_action)
     aligned = {"sync": sync, "sync_method": sync_method, "sync_tolerance_ms": sync_tolerance_ms,
                "sync_anchor": sync_anchor}
     synced = sync and format != "lerobot" and len(topics) > 1
