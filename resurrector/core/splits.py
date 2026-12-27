@@ -265,9 +265,11 @@ def _split_export_time(
             empty = why_empty(e, sliced, topics)
             # A short window can hold no messages; that split is just empty.
             shutil.rmtree(folder, ignore_errors=True)
+            # Counted from the recording's start, also when a slice of it is split.
+            begin = (bag_frame._window_ns[0] - bag_frame._recorded.start_time_ns) / 1e9  # noqa: SLF001
             logger.warning(
                 "Split '%s' (%.3fs to %.3fs) has no messages%s; nothing written for it",
-                split_name, start_sec, end_sec, f" on the anchor {e.anchor}" if e.anchor else "",
+                split_name, begin + start_sec, begin + end_sec, f" on the anchor {e.anchor}" if e.anchor else "",
             )
         skipped += skipped_topics(empty, split=split_name)
         manifest["splits"][split_name] = {

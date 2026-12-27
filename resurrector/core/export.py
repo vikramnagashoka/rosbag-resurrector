@@ -989,8 +989,8 @@ class Exporter:
                 # Every format writes nothing for it: a header-less
                 # CSV or an empty HDF5 file says nothing a reader can use.
                 logger.warning(
-                    "Topic '%s' has no messages in the exported range; "
-                    "no file written for it", topic,
+                    "Topic '%s' has no messages in %s; no file written for it",
+                    topic, f"the split {part!r}" if part else "the exported range",
                 )
                 empty[topic] = NO_MESSAGES
                 continue

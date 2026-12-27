@@ -391,7 +391,14 @@ def _frame_encoding(msg) -> str | None:
     return msg.data.get("encoding") or msg.data.get("format")
 
 
-def frames_on_grid(view: "TopicView", grid: np.ndarray) -> Iterator[np.ndarray]:
+def _bag_sec(view: "TopicView", ns: int) -> str:
+    """A time as seconds from the recording's start, which ``--start`` and every report count from."""
+    from resurrector.ingest.parser import parse_bag
+
+    return sec_text((int(ns) - parse_bag(view._bag_path).get_metadata().start_time_ns) / 1e9, 1)  # noqa: SLF001
+
+
+def frames_on_grid(view: "TopicView", grid: np.ndarray, where: str = "") -> Iterator[np.ndarray]:
     """Yield one RGB frame per grid point (latest frame at or before it).
 
     A frame that can't become 8-bit RGB (depth and other 16-bit or float
@@ -422,13 +429,13 @@ def frames_on_grid(view: "TopicView", grid: np.ndarray) -> Iterator[np.ndarray]:
         if current is None:
             enc = undecoded and _frame_encoding(undecoded)
             detail = f" (frame encoding {enc!r})" if enc else ""
-            raise ValueError(f"No decodable frame on {view.name} at or before {t}{detail}")
+            raise ValueError(f"{where}No decodable frame on {view.name} at or before {_bag_sec(view, t)} s{detail}")
         if i == last and damaged:
             # Logged before the last yield: the writer takes exactly one
             # frame per grid point, so code after the loop never runs.
             logger.warning(
-                "%d frame(s) on %s didn't decode (first at %d); each was "
-                "replaced by the frame before it", damaged, view.name, first_damaged,
+                "%s%d frame(s) on %s didn't decode (first at %s s); each was "
+                "replaced by the frame before it", where, damaged, view.name, _bag_sec(view, first_damaged),
             )
         yield current
 
@@ -478,23 +485,23 @@ def _span(view: "TopicView") -> _Span | None:
 _SHORT_EPISODE = 0.9
 
 
-def _grid_bounds(bf: "BagFrame", spans: Sequence[_Span]) -> tuple[int, int]:
+def _grid_bounds(bf: "BagFrame", spans: Sequence[_Span], where: str = "") -> tuple[int, int]:
     """The time range in which every topic has a value: from the last one's
     first message to the first one's last message. A topic with one message
     (a map, a robot description, a goal) holds from then on, so it doesn't
-    end the episode."""
+    end the episode. Messages start with ``where``, and count time from the
+    recording's start, also for a split or a slice of it."""
     late = max(spans, key=lambda s: s.first)
     ending = [s for s in spans if s.count > 1]
     early = min(ending, key=lambda s: s.last) if ending else max(spans, key=lambda s: s.last)
     start, end = late.first, early.last
-    t0 = bf.metadata.start_time_ns
 
     def at(ns: int) -> str:
-        return f"{sec_text((ns - t0) / 1e9, 1)} s"
+        return f"{_bag_sec(bf[late.topic], ns)} s"
 
     if end < start:
         raise ValueError(
-            f"{late.topic} starts at {at(start)}, after {early.topic} stops at {at(end)}, so no frame can hold "
+            f"{where}{late.topic} starts at {at(start)}, after {early.topic} stops at {at(end)}, so no frame can hold "
             f"both and nothing was exported. Leave one of them out: list the topics you want (-t, topics=[...])."
         )
     lo, hi = min(s.first for s in spans), max(s.last for s in spans)
@@ -505,9 +512,9 @@ def _grid_bounds(bf: "BagFrame", spans: Sequence[_Span]) -> tuple[int, int]:
         if end < hi:
             cuts.append(f"{early.topic} stops at {at(end)}")
         logger.warning(
-            "The episode covers %.1f s of the %.1f s these topics span, because every frame needs a value of "
+            "%sThe episode covers %.1f s of the %.1f s these topics span, because every frame needs a value of "
             "every topic and %s. To cover more, leave %s out: list the topics you want (-t, topics=[...]).",
-            (end - start) / 1e9, (hi - lo) / 1e9, " and ".join(cuts), "it" if len(cuts) == 1 else "them",
+            where, (end - start) / 1e9, (hi - lo) / 1e9, " and ".join(cuts), "it" if len(cuts) == 1 else "them",
         )
     return start, end
 
@@ -562,7 +569,7 @@ class _Episode:
 
 def _resample_topics(
     bf: "BagFrame", topics: Sequence[str], grid: np.ndarray, labels: dict[str, str] | None = None,
-    rounded: list[str] | None = None,
+    rounded: list[str] | None = None, where: str = "",
 ) -> tuple[np.ndarray, list[str]]:
     """Every numeric field of each topic on ``grid``, as float32 columns.
 
@@ -601,9 +608,9 @@ def _resample_topics(
         late = {c: n for c, n in late.items() if n}
         if late:
             logger.warning(
-                "Topic %s: %s; those frames hold the field's first value, "
+                "%sTopic %s: %s; those frames hold the field's first value, "
                 "which comes later in time",
-                topic, ", ".join(
+                where, topic, ", ".join(
                     f"{c} has no value in the first {n} of {df.height} frames"
                     for c, n in late.items()
                 ),
@@ -612,8 +619,8 @@ def _resample_topics(
         stopped = {c: n for c, n in stopped.items() if n < df.height}
         if stopped:
             logger.warning(
-                "Topic %s: %s; those frames hold the field's last value",
-                topic, ", ".join(
+                "%sTopic %s: %s; those frames hold the field's last value",
+                where, topic, ", ".join(
                     f"{c} has no value after frame {n - 1} of {df.height}"
                     for c, n in stopped.items()
                 ),
@@ -697,8 +704,9 @@ def _spill(ep: _Episode, folder: Path) -> _Episode:
 
 
 def _plan_episode(
-    bf: "BagFrame", topics: Sequence[str], action_topics: Sequence[str], fps: int, use_videos: bool,
+    bf: "BagFrame", topics: Sequence[str], action_topics: Sequence[str], fps: int, use_videos: bool, where: str = "",
 ) -> _Episode:
+    """``where`` starts what is said of this episode: which split or bag it is, when there are others."""
     from resurrector.core.export import bag_label, check_topics
 
     # A topic or action topic missing from this bag used to be skipped,
@@ -724,30 +732,30 @@ def _plan_episode(
     no_numbers = {t: "no numeric fields" for t, s in spans.items() if s is not None and not s.useful}
     for t, span in spans.items():
         if span is None:
-            logger.warning("Topic %s has no messages in the exported range, so it is not in the dataset", t)
+            logger.warning("%sTopic %s has no messages in the exported range, so it is not in the dataset", where, t)
         elif not span.useful:
             logger.warning("Topic %s has no numeric fields; skipped for LeRobot", t)
     spans = {t: s for t, s in spans.items() if s is not None and s.useful}
     if not spans:
-        raise ValueError("No numeric or image data in the selected topics")
+        raise ValueError(f"{where}No numeric or image data in the selected topics")
     state_topics = [t for t in state_topics if t in spans]
     act_topics = [t for t in act_topics if t in spans]
     image_views = [v for v in image_views if v.name in spans]
 
-    grid = build_grid(*_grid_bounds(bf, list(spans.values())), fps)
+    grid = build_grid(*_grid_bounds(bf, list(spans.values()), where), fps)
 
     # Of every topic asked for, so that each bag's names are the same.
     labels = _labels([t for t in [*topics, *action_topics] if t in action_topics or not bf[t].is_image_topic])
     rounded: list[str] = []
-    state, state_names = _resample_topics(bf, state_topics, grid, labels, rounded)
+    state, state_names = _resample_topics(bf, state_topics, grid, labels, rounded, where)
     action, action_names = (None, [])
     if act_topics:
-        action, action_names = _resample_topics(bf, act_topics, grid, labels, rounded)
+        action, action_names = _resample_topics(bf, act_topics, grid, labels, rounded, where)
     if state.shape[1] == 0 and not image_views:
         raise ValueError(
-            f"Only the action topics ({', '.join(act_topics)}) have numbers to export, and a LeRobot dataset needs "
+            f"{where}Only the action topics ({', '.join(act_topics)}) have numbers to export, and a LeRobot dataset needs "
             f"an observation too. Add the topics to observe (-t, topics=[...])."
-            if action_names else "No numeric or image data in the selected topics"
+            if action_names else f"{where}No numeric or image data in the selected topics"
         )
     return _Episode(grid, state, action, state_names, action_names, image_views, labels, rounded, no_numbers,
                     {t: s.left_out for t, s in spans.items() if s.left_out})
@@ -1023,8 +1031,9 @@ class LeRobotWriter:
         no_numbers: dict[int, dict[str, str]] = {}
         left_out: dict[str, dict[str, str]] = {}
         for i, (bag, (bf, topics)) in enumerate(zip(episode_names(episodes), episodes)):
+            where = f"Split {split!r}: " if split else f"{bag}: " if len(episodes) > 1 else ""
             try:
-                ep = _plan_episode(bf, topics, action_topics, self.fps, use_videos)
+                ep = _plan_episode(bf, topics, action_topics, self.fps, use_videos, where)
             except EmptyExportError as e:
                 if len(episodes) == 1:
                     raise
@@ -1037,7 +1046,7 @@ class LeRobotWriter:
                 ep = _match_field_order(ep, (self.plans[0].state_names, self.plans[0].action_names))
             shapes = {}
             for v in ep.image_views:
-                shapes[v.name] = tuple(int(x) for x in next(frames_on_grid(v, ep.grid)).shape)
+                shapes[v.name] = tuple(int(x) for x in next(frames_on_grid(v, ep.grid, where)).shape)
                 check_frame_shape(v.name, shapes[v.name], use_videos, bag=getattr(bf, "path", None))
             self.contents.append((bag, _topic_features(ep, {t: f"{w}x{h}" for t, (h, w, _) in shapes.items()})))
             if ep.no_numbers:
@@ -1104,7 +1113,8 @@ class LeRobotWriter:
                 for i, ((bag, _), ep) in enumerate(zip(self.contents, self.plans), 1):
                     if on_bag:
                         on_bag(i, len(self.plans), bag)
-                    streams = {self.camera_keys[v.name]: frames_on_grid(v, ep.grid) for v in ep.image_views}
+                    where = f"Split {self.split!r}: " if self.split else f"{bag}: " if len(self.plans) > 1 else ""
+                    streams = {self.camera_keys[v.name]: frames_on_grid(v, ep.grid, where) for v in ep.image_views}
                     for f in range(len(ep.grid)):
                         frame: dict = {"task": self.task}
                         if ep.state_names:

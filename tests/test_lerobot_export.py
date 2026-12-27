@@ -541,6 +541,90 @@ class TestEpisodeRange:
             self._frames(tmp_dir, fake_lerobot, {"/early": self.rate[:31], "/late": self.rate[90:]})
         assert not fake_lerobot.create
 
+    @pytest.fixture
+    def every_format(self, fake_lerobot, monkeypatch):
+        from tests.fixtures.rlds import fake_tensorflow
+
+        monkeypatch.setattr("resurrector.core.export.dependency_error", lambda format: None)
+        monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
+
+    @pytest.fixture
+    def pause(self, tmp_dir):
+        """/a for 20 s, and /b with none from 9 s to 17 s."""
+        tenths = [i / 10 for i in range(200)]
+        return _values_bag(tmp_dir / "pause.mcap", {"/a": tenths, "/b": tenths[:90] + tenths[170:]})
+
+    @pytest.mark.parametrize("door", ["split", "split a slice", "slice", "dataset", "cli split", "cli slice"])
+    def test_times_count_from_the_recordings_start(self, tmp_dir, every_format, caplog, pause, door):
+        """Would catch: "/b starts at 7.0 s" for the val split of a bag where
+        it starts at 17.0 s, and no word on which split that is."""
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+        from resurrector.core.dataset import BagRef, DatasetManager
+        from resurrector.core.lerobot_export import export_lerobot
+        from resurrector.core.splits import split_export
+
+        bf, out, topics, halves = BagFrame(pause), tmp_dir / "lr", ["/a", "/b"], {"train": 0.5, "val": 0.5}
+        if door == "split":
+            split_export(bf, topics, out, halves, format="lerobot")
+        elif door == "split a slice":
+            split_export(bf.time_slice(4, None), topics, out, halves, format="lerobot")
+        elif door == "slice":
+            export_lerobot([bf.time_slice(10, None)], topics, out)
+        elif door == "dataset":
+            datasets = DatasetManager(tmp_dir / "index.db")
+            datasets.create("d")
+            datasets.create_version("d", "1", [BagRef(str(pause), topics=topics, start_time="10s")],
+                                    export_format="lerobot")
+            datasets.export_version("d", "1", str(tmp_dir / "out"))
+            datasets.close()
+        else:
+            args = ["--split", "train=0.5", "--split", "val=0.5"] if door == "cli split" else ["--start", "10"]
+            done = CliRunner().invoke(app, ["export", str(pause), "-t", "/a", "-t", "/b", "-f", "lerobot", *args,
+                                            "-o", str(out)])
+            assert done.exit_code == 0, done.output
+        [said] = [r.getMessage() for r in caplog.records if "/b starts at" in r.getMessage()]
+        assert "/b starts at 17.0 s" in said
+        assert said.startswith("Split 'val': The episode" if "split" in door else "The episode")
+
+    def test_what_has_no_frame_names_the_split_or_the_bag(self, tmp_dir, every_format):
+        """Would catch: "/late starts at 1.0 s, after /early stops at 0.0 s",
+        with neither the split nor the bag it is about."""
+        from resurrector.core.lerobot_export import export_lerobot
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(100)]
+        never = _values_bag(tmp_dir / "never.mcap", {"/early": tenths[:70], "/late": tenths[:5] + tenths[80:]})
+        whole = _values_bag(tmp_dir / "whole.mcap", {"/early": tenths, "/late": tenths})
+        message = "/late starts at 8.0 s, after /early stops at 6.9 s"
+        with pytest.raises(ValueError, match=f"^Split 'val': {message}"):
+            split_export(BagFrame(never), ["/early", "/late"], tmp_dir / "s", {"train": 0.5, "val": 0.5}, format="lerobot")
+        with pytest.raises(ValueError, match=f"^never.mcap: {message}"):
+            export_lerobot([BagFrame(whole), BagFrame(never).time_slice(5, None)], None, tmp_dir / "b")
+
+    @pytest.mark.parametrize("format, file", [("parquet", "file"), ("csv", "file"), ("rlds", "dataset"), ("lerobot", "")])
+    def test_a_topic_a_split_lacks_is_named_with_the_split(self, tmp_dir, every_format, caplog, format, file):
+        """The other formats' word for the same thing."""
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(100)]
+        bag = _values_bag(tmp_dir / "b.mcap", {"/a": tenths, "/b": tenths[:40]})
+        try:
+            split_export(BagFrame(bag), ["/a", "/b"], tmp_dir / "out", {"train": 0.5, "val": 0.5}, format=format)
+        except ValueError as e:
+            assert format == "lerobot" and "val has no data on /b" in str(e)
+        [said] = [r.getMessage() for r in caplog.records if "no messages" in r.getMessage()]
+        assert "/b" in said and "'val'" in said and (not file or f"no {file} written" in said)
+
+    def test_a_split_of_a_slice_without_messages(self, tmp_dir, caplog):
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(101)]
+        bag = _values_bag(tmp_dir / "b.mcap", {"/a": tenths, "/b": tenths[:50]})
+        split_export(BagFrame(bag).time_slice(2, None), ["/b"], tmp_dir / "out", {"train": 0.75, "val": 0.25})
+        assert "Split 'val' (8.000s to 10.000s) has no messages" in caplog.text
+
 
 class TestSeveralBags:
     times = [i / 30 for i in range(31)]
@@ -1096,7 +1180,10 @@ class TestGuardsRunBeforeLeRobot:
         bag = _raw_frames_bag(tmp_dir / "cut.mcap",
                               [("rgb8", rgb, 0)] * 3 + [("rgb8", rgb, 100)] + [("rgb8", rgb, 0)] * 3)
         export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
-        assert "1 frame(s) on /cam didn't decode (first at 1700000000300000000)" in caplog.text
+        assert "1 frame(s) on /cam didn't decode (first at 0.30 s)" in caplog.text
+        caplog.clear()
+        export_lerobot([BagFrame(bag).time_slice(0.2, None)], ["/cam"], tmp_dir / "slice")
+        assert "1 frame(s) on /cam didn't decode (first at 0.30 s)" in caplog.text
 
     def test_frame_with_no_encoding_counts_as_damaged(self, tmp_dir, fake_lerobot, caplog):
         """A frame whose header didn't parse has no encoding at all. Would

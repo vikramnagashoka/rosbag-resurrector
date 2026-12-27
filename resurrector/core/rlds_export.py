@@ -650,6 +650,7 @@ def export_rlds(
     from resurrector.core.sync import views_of
 
     topics = list(dict.fromkeys(t for _, chosen in bags for t in chosen))
+    span = "the exported range" if unfinished is None else f"the split {split!r}"
     split = re.sub(r"\W", "_", split)
     empty = set(range(len(bags)))
     called = episode_names(bags)
@@ -710,7 +711,7 @@ def export_rlds(
             tables = ((i, topic_chunks(views_of(bf, chosen)[topic], downsample_hz))
                       for i, (bf, chosen) in enumerate(bags) if topic in chosen)
             if not write(folder / folder_name, tables, lambda column: topic in action_topics, f" on {topic}"):
-                logger.warning("Topic '%s' has no messages in the exported range; no dataset written for it", topic)
+                logger.warning("Topic '%s' has no messages in %s; no dataset written for it", topic, span)
     if len(empty) == len(bags):
         errors = [no_rows(*bag, sync_anchor if sync else None) for bag in bags]
         anchor = next((e.anchor for e in errors if e.anchor), None)
