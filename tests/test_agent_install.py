@@ -1690,3 +1690,229 @@ def test_claude_code_skills_get_the_git_bash_command_on_windows(env, monkeypatch
     claude = (env["ws"] / ".claude" / "skills" / "resurrector-triage" / "SKILL.md").read_text()
     codex = (env["ws"] / ".agents" / "skills" / "resurrector-triage" / "SKILL.md").read_text()
     assert "--%" not in claude.split("## This install")[1] and "--%" in codex.split("## This install")[1]
+
+
+class TestChooseWorkflows:
+    def test_discover_workflows_without_a_host(self, env):
+        from resurrector.agent.server import load_skill_prompts
+
+        before = tree(env["root"])
+        prompts = load_skill_prompts()
+        r = run_cli("agent", "skills", "--json", "-")
+        assert r.exit_code == 0, r.output
+        assert json.loads(r.stdout)["skills"] == [
+            {"name": p.name, "id": p.source.parent.name, "title": p.title, "description": p.description}
+            for p in prompts]
+        r = run_cli("agent", "skills")
+        assert r.exit_code == 0 and "--skill" in r.stdout
+        assert all(p.name in r.stdout and p.title in r.stdout for p in prompts)
+        assert tree(env["root"]) == before
+
+    def test_scoped_install_then_update_and_remove(self, env):
+        ws = env["ws"]
+        args = ("agent", "install", "--for", ",".join(ALL), "--agents-md")
+        pick = ("--skill", "python,triage", "--skill", "resurrector-triage")
+        before = tree(env["root"])
+        r = run_cli(*args, *pick, "--print")
+        assert r.exit_code == 0 and "resurrector-triage" in r.stdout and "resurrector-dataset" not in r.stdout
+        assert tree(env["root"]) == before
+        r = run_cli(*args, *pick)
+        assert r.exit_code == 0, r.output
+        folders = [ws / folder / "skills" for folder in (".agents", ".github", ".claude")]
+
+        def check(*names):
+            for folder in folders:
+                files = {p.parent.name for p in folder.glob("*/SKILL.md")}
+                assert files == {"resurrector-" + name for name in names}
+            assert inst.status(ws)["problems"] == []
+
+        check("triage", "python")
+        assert run_cli(*args, "--skill", "ci-gate").exit_code == 0
+        assert run_cli(*args, "--tool-timeout", "600").exit_code == 0
+        check("triage", "python", "ci-gate")
+        server_files = [ws / f for f in (".mcp.json", ".codex/config.toml", ".cursor/mcp.json", "AGENTS.md", "CLAUDE.md")]
+        before = {p: p.read_bytes() for p in server_files}
+        remove = ("agent", "uninstall", "--skill", "triage,python")
+        r = run_cli(*remove, "--print")
+        assert r.exit_code == 0 and "resurrector-triage" in r.stdout and "resurrector-ci-gate" not in r.stdout
+        check("triage", "python", "ci-gate")
+        assert run_cli(*remove).exit_code == 0
+        check("ci-gate")
+        assert run_cli("agent", "uninstall", "--skill", "ci-gate").exit_code == 0
+        assert {p: p.read_bytes() for p in server_files} == before
+        check()
+        assert run_cli(*args).exit_code == 0
+        check()
+        assert run_cli(*args, "--skill", "all").exit_code == 0
+        check(*(k.removeprefix("resurrector-") for k in inst.skill_sources()))
+        assert run_cli("agent", "uninstall").exit_code == 0
+        assert not any(p.exists() for p in server_files)
+
+    @pytest.mark.parametrize("host", ALL)
+    @pytest.mark.parametrize("scope", ["project", "user"])
+    def test_skills_only_no_server_and_workspace_round_trip(self, env, monkeypatch, host, scope):
+        monkeypatch.chdir(env["root"])
+        ws = env["ws"]
+        user = scope == "user"
+        where = ["--user"] if user else ["--workspace", str(ws)]
+        t = inst.target(host, scope, ws)
+        t.config.parent.mkdir(parents=True, exist_ok=True)
+        t.config.write_text("# hand-written, not a valid config!\n{")
+        before = tree(t.config.parent) if scope == "project" else None
+        args = ("agent", "install", "--for", host, *where, "--skills-only", "--skill", "triage")
+        r = run_cli(*args)
+        assert r.exit_code == 0, r.output
+        assert "MCP server entry" not in r.stdout
+        assert "resurrector tool" in r.output
+        assert t.config.read_text().startswith("# hand-written")
+        assert [s.name for s in inst.managed_skills(t.skills)] == ["resurrector-triage"]
+        r = run_cli("agent", "status", "--workspace", str(ws), "--json", "-")
+        assert r.exit_code == 0, r.output
+        report = json.loads(r.stdout)
+        assert list(report["scopes"][scope]) == [host]
+        assert report["scopes"][scope][host]["entry"] is None
+        assert run_cli(*args).exit_code == 0
+        r = run_cli("agent", "uninstall", *where, "--skill", "triage")
+        assert r.exit_code == 0, r.output
+        assert t.config.read_text().startswith("# hand-written") and not t.skills.exists()
+        if before is not None:
+            assert tree(t.config.parent) == before
+
+    def test_standalone_command_and_script_in_workspace_with_spaces(self, env, monkeypatch, tmp_path):
+        import subprocess
+
+        script = write_console_script(tmp_path / "robot tools" / "bin")
+        monkeypatch.setattr(invocation, "this_executable", lambda: script)
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        ws = env["ws"]
+        r = run_cli("agent", "install", "--skills-only", "--for", "codex", "--skill", "python")
+        assert r.exit_code == 0, r.output
+        assert not (ws / ".codex").exists()
+        folder = ws / ".agents/skills/resurrector-python"
+        text = (folder / "SKILL.md").read_text()
+        launch = re.search(r"`([^`]+ tool) <name> \.\.\.`", text).group(1)
+        bag = generate_bag(ws / "run.mcap", BagConfig(duration_sec=0.5))
+        p = subprocess.run([*shlex.split(launch), "bag_summary", "--bag", str(bag)], capture_output=True, timeout=60)
+        assert p.returncode == 0 and json.loads(p.stdout)["topics"], p.stderr
+        cmd = re.search(r"`python (.+?) run\.mcap /imu/data`", text).group(1)
+        p = subprocess.run([sys.executable, *shlex.split(cmd), "run.mcap", "/imu/data"], capture_output=True, timeout=60)
+        assert p.returncode == 0 and json.loads(p.stdout)["count"] > 0, p.stderr
+
+    def test_conflict_hints_do_not_force_other_skills_or_add_a_server(self, env):
+        ws = env["ws"]
+        args = ("agent", "install", "--for", "claude", "--skills-only")
+        r = run_cli(*args, "--skill", "triage,python")
+        assert r.exit_code == 0, r.output
+        triage, other = (ws / ".claude/skills" / ("resurrector-" + name) / "SKILL.md" for name in ("triage", "python"))
+        for f in triage, other:
+            f.write_text("my notes")
+        r = run_cli(*args, "--skill", "triage")
+        assert r.exit_code == 0
+        argv = shlex.split(re.search(r"`([^`]+--force)`", r.output).group(1))
+        assert run_cli(*argv[argv.index("agent"):]).exit_code == 0
+        assert triage.read_text() != "my notes" and other.read_text() == "my notes"
+        assert not (ws / ".mcp.json").exists()
+        assert run_cli("agent", "uninstall", "--skill", "python").exit_code == 0
+        assert other.read_text() == "my notes"
+        assert run_cli("agent", "uninstall", "--skill", "python", "--force").exit_code == 0
+        assert not other.exists() and triage.exists()
+
+    @pytest.mark.parametrize("args", [
+        ("install", "--skill", "triage,unknown"), ("install", "--skill", ""), ("uninstall", "--skill", ","),
+        ("install", "--skills-only", "--out", "output"), ("install", "--skills-only", "--allow", "."),
+        ("install", "--skills-only", "--agents-md"), ("install", "--skills-only", "--bags", "."),
+        ("install", "--skills-only", "--tool-timeout", "600"), ("install", "--skills-only", "--decoders", "."),
+        ("uninstall", "--skill", "../triage"), ("uninstall", "--user", "--workspace", "."),
+    ])
+    def test_bad_choices_fail_before_changes(self, env, args):
+        install(env, ["codex"])
+        before = tree(env["ws"])
+        r = run_cli("agent", *args, "--for", "codex")
+        assert r.exit_code == 1 and ("--skill" in r.output or "--workspace" in r.output), r.output
+        assert tree(env["ws"]) == before
+
+    @pytest.mark.parametrize("marker", ["broken", "{}", '{"managed_by": "other", "package":"another"}'])
+    def test_foreign_marker_does_not_own_a_skill(self, env, marker):
+        folder = env["ws"] / ".agents/skills/my-workflow"
+        folder.mkdir(parents=True)
+        (folder / inst.MANAGED_FILE).write_text(marker)
+        (folder / "mine.py").write_text("notes")
+        before = tree(folder)
+        install(env, ["codex"])
+        assert tree(folder) == before
+        uninstall(env, ["codex"], force=True)
+        assert tree(folder) == before
+
+    def test_shared_folders_do_not_claim_another_hosts_invalid_config(self, env):
+        ws = env["ws"]
+        (ws / ".codex").mkdir()
+        cfg = ws / ".codex/config.toml"
+        cfg.write_text("{unexpected")
+        assert run_cli("agent", "install", "--for", "cursor", "--skills-only", "--skill", "dataset").exit_code == 0
+        assert inst.installed_hosts(ws, "project") == ["cursor"]
+        r = run_cli("agent", "uninstall")
+        assert r.exit_code == 0, r.output
+        assert cfg.read_text() == "{unexpected" and not (ws / ".agents/skills").exists()
+
+    @pytest.mark.parametrize("host", ALL)
+    def test_skills_only_update_keeps_legacy_server_ownership(self, env, host):
+        ws = env["ws"]
+        install(env, [host])
+        ledger = inst.resurrector_home() / inst.CREATED_FILE
+        old = json.loads(ledger.read_text())
+        old.pop("skills")  # The previous installer tracked only folders and configs.
+        ledger.write_text(json.dumps(old))
+        config = inst.target(host, "project", ws).config
+        before = config.read_bytes()
+        install(env, [host], skills_only=True, skills=["triage"])
+        assert config.read_bytes() == before
+        uninstall(env, [host])
+        assert not config.exists()
+
+    def test_skills_only_update_does_not_claim_peers_server(self, env):
+        ws = env["ws"]
+        install(env, ["claude"])
+        for skill in ("triage", "python"):
+            install(env, ["vscode"], skills_only=True, skills=[skill])
+        uninstall(env, ["claude"])
+        assert not (ws / ".mcp.json").exists()
+        assert not inst.status(ws)["problems"]
+
+    def test_standalone_and_server_share_while_in_use(self, env):
+        ws = env["ws"]
+        install(env, ["cursor"], skills_only=True, skills=["dataset"])
+        install(env, ["codex"], skills=["triage"])
+        uninstall(env, ["codex"], skills=["triage"])
+        assert len(inst.managed_skills(ws / ".agents/skills")) == 2
+        uninstall(env, ["codex"])
+        assert not (ws / ".codex/config.toml").exists()
+        assert len(inst.managed_skills(ws / ".agents/skills")) == 2
+        assert list(inst.status(ws)["scopes"]["project"]) == ["cursor"]
+        uninstall(env, ["cursor"])
+        assert not (ws / ".agents/skills").exists()
+
+    def test_scoped_updates_leave_retired_and_other_edited_skills_alone(self, env):
+        folder = env["ws"] / ".claude/skills"
+        install(env, ["claude"], skills_only=True, skills=["python", "triage"])
+        retired = folder / "resurrector-retired"
+        inst._write_skill(retired, {"SKILL.md": b"old"})
+        edited = folder / "resurrector-python/SKILL.md"
+        edited.write_text("my analysis")
+        install(env, ["claude"], skills_only=True, skills=["triage"], force=True)
+        assert edited.read_text() == "my analysis" and (retired / "SKILL.md").read_text() == "old"
+        assert not (env["ws"] / ".mcp.json").exists()
+
+    def test_missing_selected_skill_is_repaired_in_the_same_workspace(self, env, monkeypatch):
+        ws = env["ws"]
+        install(env, ["cursor"], skills_only=True, skills=["dataset", "python"])
+        folder = ws / ".agents/skills/resurrector-dataset"
+        shutil.rmtree(folder)
+        monkeypatch.chdir(env["root"])
+        r = run_cli("agent", "status", "--workspace", str(ws), "--json", "-")
+        assert r.exit_code == 1, r.output
+        [problem] = json.loads(r.stdout)["problems"]
+        fix = shlex.split(re.search(r"`([^`]+)`", problem).group(1))
+        assert "resurrector-dataset" in problem and "--skills-only" in fix
+        assert run_cli(*fix[fix.index("agent"):]).exit_code == 0
+        assert folder.is_dir() and not (ws / ".cursor").exists()
+        assert len(inst.managed_skills(folder.parent)) == 2

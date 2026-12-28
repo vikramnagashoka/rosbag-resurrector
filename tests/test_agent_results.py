@@ -1049,3 +1049,142 @@ def test_a_tool_timeout_is_a_number_of_seconds_from_one(monkeypatch, caplog, raw
     monkeypatch.setenv("RESURRECTOR_TOOL_TIMEOUT", raw)
     assert tools.make_context(surface="mcp").tool_timeout_sec == used
     assert ("isn't a number of seconds from 1; ignoring it" in caplog.text) == (used is None)
+
+
+def test_filtered_window_reports_the_same_grouped_issues_as_health(tmp_path, ctx):
+    bag = write_typed_bag(tmp_path / "drive.mcap", {"/speed": FLOAT, "/bumper": BOOL, "/relay": BOOL},
+                          [(i * MS, "/speed", {"data": 0.0}) for i in range(50)]
+                          + [(MS, "/bumper", {"data": True}), (MS, "/relay", {"data": False})])
+    for topics in [["/speed"], ["/bumper"], None, ["/relay"], ["/speed"]]:
+        args = {"bag": bag, "topics": topics}
+        issues = ok("health_check", args, ctx)["issues"]
+        assert ok("explain_window", {**args, "start": 0, "end": 0.1}, ctx)["health_issues"] == issues
+        if topics == ["/speed"]:
+            assert issues == []
+
+
+def test_event_pages_keep_separate_intervals_with_one_stamp(tmp_path, ctx, monkeypatch):
+    """A batch of contact states can share one recorder timestamp. The next nanosecond skips some."""
+    monkeypatch.setattr(tools, "CHUNK_SIZE", 13)
+    bag = write_typed_bag(tmp_path / "contacts.mcap", {"/bumper": BOOL},
+                          [(i // 40 * MS, "/bumper", {"data": i % 2 == 0}) for i in range(81)])
+    args = {"bag": bag, "topic": "/bumper", "where": "data", "limit": 4, "start": 0.001}
+    events = pages("find_events", args, "events", ctx)
+    assert [e["start_ns"] - T0 for e in events] == [MS] * 20 + [2 * MS]
+    assert err("find_events", {**args, "offset": -1}, ctx)["code"] == "invalid_arguments"
+
+
+def test_camera_burst_keeps_both_frames(tmp_path, ctx):
+    from tests.fixtures.ros2_definitions import DEFINITIONS
+
+    name = "sensor_msgs/msg/Image"
+    frame = {"header": {"stamp": {"sec": 1, "nanosec": 0}, "frame_id": "c"}, "height": 4, "width": 4,
+             "encoding": "mono8", "is_bigendian": 0, "step": 4}
+    bag = write_typed_bag(tmp_path / "burst.mcap", {"/cam": (name, DEFINITIONS[name])},
+                          [(i * 200_000, "/cam", {**frame, "data": bytes([i * 255]) * 16}) for i in range(2)])
+    args = {"bag": bag, "topic": "/cam", "window_sec": 0}
+    first = ok("get_frame", {**args, "time_sec": 0}, ctx)
+    original = Path(first["path"]).read_bytes()
+    second = ok("get_frame", {**args, "time_sec": 0.0002}, ctx)
+    assert second["frame_ns"] - first["frame_ns"] == 200_000
+    assert Path(first["path"]).read_bytes() == original != Path(second["path"]).read_bytes()
+    assert first["path"] == ok("get_frame", {**args, "time_sec": 0}, ctx)["path"]
+
+
+@pytest.fixture
+def many_unknown(tmp_path):
+    from mcap.writer import Writer
+
+    bag = tmp_path / "unknown.mcap"
+    names = [f"/rover/{i:02d}/" + "e" * 188 for i in range(30)]
+    with bag.open("wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2")
+        schema = w.register_schema("motor_msgs/msg/Unknown", "ros2idl", b"")
+        for topic in names:
+            channel = w.register_channel(topic, "cdr", schema)
+            w.add_message(channel, log_time=T0, publish_time=T0, data=b"")
+        w.finish()
+    return bag, names
+
+
+@pytest.mark.parametrize("name", ["bag_summary", "run_qc", "health_check", "explain_window", "export"])
+def test_small_budget_reaches_topics_and_bags_with_many_undecodable_topics(many_unknown, name, ctx, monkeypatch):
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "2048")
+    bag, topics = many_unknown
+    if name == "export":
+        error = err(name, {"bag": bag}, ctx)
+        assert error["code"] == "undecodable_topics" and budget._size({"error": error}) <= 2048
+    elif name == "bag_summary":
+        assert sorted(t["topic"] for t in pages(name, {"bag": bag}, "topics", ctx)) == topics
+    elif name == "run_qc":
+        assert [b["bag_path"] for b in pages(name, {"path": bag}, "bags", ctx)] == [str(bag)]
+    elif name == "health_check":
+        assert ok(name, {"bag": bag}, ctx)["topic_scores_total"] == len(topics)
+    else:
+        assert ok(name, {"bag": bag, "start": 0, "end": 0}, ctx)["active_topics_total"] == len(topics)
+
+
+@pytest.mark.parametrize("values,expected", [
+    ([2**53 - 1, 2**53 - 1], 2**53 - 1),
+    ([-(2**63), 2**63 - 1], -0.5),
+    ([2**60 + 1, 2**60 + 3], 2**60 + 2),
+])
+def test_integral_means_avoid_cancellation_and_rounding_outside_range(tmp_path, ctx, monkeypatch, values, expected):
+    schema = ("std_msgs/msg/Int64", "int64 data\n")
+    bag = write_typed_bag(tmp_path / "encoder.mcap", {"/ticks": schema},
+                          [(i * MS, "/ticks", {"data": v}) for i, v in enumerate(values)])
+    for size in (1, 2):
+        monkeypatch.setattr(tools, "CHUNK_SIZE", size)
+        stats = ok("topic_stats", {"bag": bag, "topic": "/ticks"}, ctx)["fields"]["data"]
+        assert stats["mean"] == expected
+
+
+def test_summary_topic_names_can_be_used_as_arguments(tmp_path, ctx):
+    names = ["/robot/" + "x" * 210 + "/" + side for side in ["left", "right"]]
+    bag = write_typed_bag(tmp_path / "wide.mcap", dict.fromkeys(names, FLOAT),
+                          [(MS, t, {"data": float(i)}) for i, t in enumerate(names)])
+    topics = [t["topic"] for t in ok("bag_summary", {"bag": bag}, ctx)["topics"]]
+    assert sorted(topics) == names
+    for topic in topics:
+        args = {"bag": bag, "topic": topic, "fields": ["data"]}
+        assert ok("read_series", args, ctx)["columns"]["data"] == [names.index(topic)]
+
+
+def test_unusually_large_results_count_escaped_bytes_and_keep_an_actionable_answer(tmp_path, ctx, monkeypatch):
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "2048")
+    names = ["/robot/" + "測" * 145 + f"/motor_{i}" for i in range(20)]
+    bag = write_typed_bag(tmp_path / "arm.mcap", dict.fromkeys(names, FLOAT),
+                          [(MS, t, {"data": float(i)}) for i, t in enumerate(names)])
+    window = ok("explain_window", {"bag": bag, "start": 0, "end": 0}, ctx)
+    assert window["active_topics_total"] == len(names) and window["health_issues_total"] == 1
+    error = err("topic_stats", {"bag": bag, "topic": "測" * 5000}, ctx)
+    assert error["code"] == "not_found" and budget._size({"error": error}) <= 2048
+    # Even with one interval, the condition alone is larger than the budget.
+    error = err("find_events", {"bag": bag, "topic": names[0], "where": "data" + " " * 3000 + "== 0"}, ctx)
+    assert budget.MAX_BYTES_ENV in error["hint"] and budget._size({"error": error}) <= 2048
+
+
+def test_change_hints_advance_or_offer_a_lossless_export(tmp_path, ctx, monkeypatch):
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "2048")
+    for step in (MS, 0):
+        bag = write_typed_bag(tmp_path / f"edges_{step}.mcap", {"/switch": BOOL},
+                              [(i * step, "/switch", {"data": i % 2 == 0}) for i in range(100)])
+        args = {"bag": bag, "topic": "/switch", "fields": ["data"], "max_points": 5}
+        result = ok("read_series", args, ctx)
+        if step:
+            start = float(re.search(r"start=([\d.]+)", result["changes_hint"]).group(1))
+            assert start == len(result["changes"]) / 1000
+            assert ok("read_series", {**args, "start": start}, ctx)["changes"][0]["t_sec"] == start
+        else:
+            assert "export" in result["changes_hint"] and "start=0" not in result["changes_hint"]
+
+
+def test_written_sync_keeps_its_path_when_one_identifier_exceeds_the_budget(tmp_path, ctx, monkeypatch):
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "2048")
+    topics = ["/" + "測" * 350, "/speed"]
+    bag = write_typed_bag(tmp_path / "large.mcap", dict.fromkeys(topics, FLOAT),
+                          [(MS, name, {"data": 1.0}) for name in topics])
+    result = ok("sync_topics", {"bag": bag, "topics": topics, "anchor": topics[0]}, ctx)
+    assert result["truncated"] and Path(result["path"]).is_file()
+    assert json.loads(Path(result["path"]).with_name("result.json").read_text())["topics"] == topics

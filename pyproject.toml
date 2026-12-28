@@ -100,6 +100,9 @@ ros1 = ["rosbags>=0.11.2"]
 # stays out of the extra.
 all-exports = [
     "zarr>=2.16.0",
+    # TensorFlow 2.22.1 sets _tf_api_names on np.issubdtype at import.
+    # NumPy 2.6 made it a builtin. Limit only the matching TF installations.
+    "numpy<2.6; python_version < '3.14' and ((platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (platform_system == 'Darwin' and platform_machine == 'arm64') or (platform_system == 'Windows' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')))",
     "tensorflow>=2.18; python_version < '3.14' and ((platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (platform_system == 'Darwin' and platform_machine == 'arm64') or (platform_system == 'Windows' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')))",
     "tensorflow>=2.16,<2.17; python_version < '3.13' and platform_system == 'Darwin' and platform_machine == 'x86_64'",
 ]

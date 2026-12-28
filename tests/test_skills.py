@@ -449,7 +449,35 @@ def test_python_blocks_run_on_a_demo_bag(demo, tmp_path, monkeypatch):
     for c in code:
         exec(compile(c.replace('"run.mcap"', repr(str(demo["path"]))), "<skill>", "exec"), ns)
     assert (tmp_path / "synced.parquet").stat().st_size > 0
-    assert "timestamp_ns" in ns["fast"].columns
+    assert "timestamp_ns" in ns["fast"].columns and ns["fast"].height <= 100
+    assert ".limit(100)" in code[1]
+
+
+def test_ci_folder_example_checks_the_decision_even_on_exit_zero(tmp_path, monkeypatch):
+    from mcap_ros2.writer import Writer
+
+    from tests.fixtures.console_script import write_console_script
+
+    _, blocks = strip_fences(parse("resurrector-ci-gate")[2])
+    code = textwrap.dedent(next(c for lang, c in blocks if lang == "python"))
+    write_console_script(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "recordings"
+    folder.mkdir()
+    with Writer(str(folder / "drive.mcap")) as writer:
+        schema = writer.register_msgdef("std_msgs/msg/Int32", "int32 data\n")
+        for i in range(120):
+            t = 1_780_000_000_000_000_000 + i * 50_000_000
+            writer.write_message("/speed", schema, {"data": i}, log_time=t, publish_time=t)
+    for topic, passed in [("/speed", True), ("/missing", False)]:
+        (tmp_path / "contract.json").write_text(json.dumps({
+            "version": 1, "topics": {topic: {"type": "std_msgs/msg/Int32"}},
+        }))
+        p = subprocess.run([sys.executable, "-c", code], text=True, capture_output=True, cwd=tmp_path, timeout=60)
+        assert p.returncode == (0 if passed else 1), p.stderr
+        assert json.loads(p.stdout)["passed"] is passed
 
 
 def test_ci_gate_contract_example_loads_and_checks(demo, tmp_path):
@@ -583,8 +611,31 @@ def test_chunked_template_counts_fields_that_start_late_and_64_bit_integers(chun
         assert set(got["fields"]) == set(want)
         for field, st in want.items():
             mean, std = got["fields"][field].pop("mean"), got["fields"][field].pop("std")
+            if field == "ticks":
+                # Relative tolerance hides errors larger than the entire range.
+                assert mean == 2**62 + (32 if "--start" in flags else 30)
             assert (mean, std) == (pytest.approx(st.pop("mean"), rel=1e-12), pytest.approx(st.pop("std"), rel=1e-12)), field
             assert got["fields"][field] == st, field
+
+
+def test_template_explains_a_late_numeric_field_missing_from_a_window(tmp_path):
+    from tests.fixtures.changing_columns import write_joint_state_bag
+
+    bag = write_joint_state_bag(tmp_path / "late.mcap", 60, velocity=range(40, 60), effort_until=50)
+    args = {"bag": str(bag), "topic": "/joint_states", "fields": ["velocity.0"], "end": 0.025}
+    ref = tools.call("topic_stats", args, tools.make_context(tmp_path / "out"))
+    assert ref["no_value_in_window"] == ["velocity.0"] and ref["fields"]["velocity.0"]["nulls"] == 25
+    p = subprocess.run([sys.executable, str(TEMPLATE), str(bag), "/joint_states", "--fields", "velocity.0",
+                        "--end", "0.025", "--chunk-size", "7"], capture_output=True, text=True, timeout=120)
+    assert p.returncode == 1 and "topic_stats" in p.stderr and "no values in this window" in p.stderr
+    assert _template(bag, "/joint_states", "--fields", "velocity.0", "--chunk-size", 7)["fields"]["velocity.0"]["count"] == 20
+
+
+@pytest.mark.parametrize("size", ["0", "-1"])
+def test_template_rejects_invalid_chunk_sizes_without_a_traceback(size, demo):
+    p = subprocess.run([sys.executable, str(TEMPLATE), str(demo["path"]), "/imu/data", "--chunk-size", size],
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 1 and "--chunk-size" in p.stderr and "Traceback" not in p.stderr
 
 
 def test_chunked_template_has_no_rate_for_one_message(tmp_path):
@@ -633,9 +684,9 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
-SKEW = ("**Version.** These steps need resurrector {v} or newer. If `resurrector tool --list` fails, or "
-        "`resurrector --version` prints an older version, tell the user to upgrade Resurrector the way they "
-        "installed it, and stop: retrying won't help.")
+SKEW = ("**Version.** Released packages need resurrector {v} or newer. For an unreleased source build, "
+        "the version number can lag. Check that `resurrector tool --list` includes the tools you need "
+        "before continuing. If the command or tools are missing, stop and ask the user to upgrade.")
 
 
 @pytest.mark.parametrize("skill", SKILL_NAMES)
@@ -647,6 +698,17 @@ def test_how_to_call_says_what_to_do_on_an_older_install(skill):
     body = parse(skill)[2]
     section = body.split("\n## How to call the tools\n", 1)[1].split("\n## ", 1)[0]
     assert SKEW.format(v=gen.SKILLS_MIN_VERSION) in _flat(section)
+
+
+def test_source_build_lists_the_tools_the_skills_use():
+    from typer.testing import CliRunner
+
+    r = CliRunner().invoke(cli.app, ["tool", "--list"])
+    assert r.exit_code == 0
+    available = {tool["name"] for tool in json.loads(r.stdout)["tools"]}
+    for skill in SKILL_NAMES:
+        names = {n for line in commands_in(skill) if (n := check_command(line, skill))}
+        assert names and names <= available
 
 
 INSTALL_RE = re.compile(r"\b(pip install|uv pip install|uv tool install|pipx install|uv add)\s+([^`\n]*)")

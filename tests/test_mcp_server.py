@@ -183,7 +183,7 @@ class TestToolList:
             schema = json.dumps(t.input_schema)
             total += len(schema)
             props = t.input_schema.get("properties", {})
-            assert len(props) <= 7, (t.name, list(props))
+            assert len(props) <= (8 if t.name == "find_events" else 7), (t.name, list(props))
             assert len(schema) <= 1024, (t.name, len(schema))
             assert "$defs" not in schema and "$ref" not in schema, t.name
             assert not {"mcp_context", "decoder_choice"} & set(props), t.name
@@ -286,6 +286,21 @@ class TestCalls:
             image = next(b for b in r.content if isinstance(b, ImageContent))
             assert base64.b64decode(image.data) == p.read_bytes()
 
+    async def test_image_note_is_inside_the_result_budget(self, tmp_path, monkeypatch):
+        from resurrector.agent import budget
+
+        monkeypatch.setenv(budget.MAX_BYTES_ENV, "2048")
+        monkeypatch.setattr(server_mod, "IMAGE_ATTACH_MAX_BYTES", 10)
+        # Leave only 20 bytes for the note added after tools.call returns.
+        result = {"path": "frame.jpg", "topic": ""}
+        result["topic"] = "/" + "n" * (2027 - budget._size(result))
+        monkeypatch.setattr(server_mod, "_run_tool", lambda *args: result.copy())
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            sent = await c.call_tool("get_frame", {"bag": "burst.mcap", "topic": "/cam", "time_sec": 0})
+        data = _ok(sent)
+        assert len(sent.content[0].text.encode()) <= 2048
+        assert data["path"] == "frame.jpg" and "image_note" in data and data["truncated"]
+
     def test_long_bag_and_topic_names_still_make_a_frame_file(self, demo_bag, tmp_path):
         """The frame's file name carries the bag name, a hash and the topic. Would catch: a
         230-character bag name failing with 'File name too long' (255-byte limit)."""
@@ -372,6 +387,23 @@ class TestCalls:
             unknown = _err(await c.call_tool("no_such_tool", {}), "not_found")
             assert "bag_summary" in unknown["hint"]
             _ok(await c.call_tool("bag_summary", {"bag": str(demo_bag)}))
+
+    @pytest.mark.parametrize("bad", [{"offset": True}, {"contract": ""}])
+    async def test_early_argument_errors_are_json(self, bad, und_bag, tmp_path):
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            e = _err(await c.call_tool("run_qc", {"path": str(und_bag), **bad}), "invalid_arguments")
+            assert next(iter(bad)) in e["message"] and e["hint"]
+            assert "run_qc" in e["hint"] or "value" in e["hint"]
+
+    async def test_string_null_does_not_expand_a_selection(self, und_bag, tmp_path):
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            for name, args in (("export", {"topics": "null"}), ("health_check", {"topics": "null"}),
+                               ("topic_stats", {"topic": "/widget", "start": "null"})):
+                _err(await c.call_tool(name, {"bag": str(und_bag), **args}), "invalid_arguments")
+            # Hosts that stringify a list can still select a single topic.
+            r = _ok(await c.call_tool("health_check", {"bag": str(und_bag), "topics": '["/widget"]'}))
+            assert list(r["topic_scores"]) == ["/widget"]
+        assert _no_export_folder(tmp_path / "out")
 
     async def test_crash_in_the_mcp_layer_is_internal_error_and_the_server_keeps_serving(
             self, demo_bag, tmp_path, monkeypatch, caplog):
@@ -541,6 +573,8 @@ class TestElicitation:
                                                        "topics": ["/widget", "/gizmo", "/widget2"]}),
                      "undecodable_topics")
         assert "the anchor /gizmo" in e["message"]
+        assert "skip sync_topics" in ask.asked[0].message
+        assert "/gizmo" in e["health"]["topic_scores"]
 
     async def test_health_only_export_on_an_undecodable_anchor_is_an_error(self, mode, three_topic_bag, tmp_path):
         """Would catch: "undecodable topics" again, after the user chose to do without them."""
@@ -550,7 +584,40 @@ class TestElicitation:
                 e = _err(await c.call_tool("export", {"bag": str(three_topic_bag), "topics": topics,
                                                       "sync": {"anchor": "/gizmo"}}), "undecodable_topics")
                 assert "nchor /gizmo" in e["message"] and "can't be decoded" in e["message"], e
+        assert "skip export" in ask.asked[0].message
         assert not list((tmp_path / "out").glob("export-*"))
+
+    async def test_invalid_topic_selection_is_not_expanded_for_elicitation(self, mode, three_topic_bag, tmp_path):
+        """An empty selection plus a health-only answer used to sync the entire decodable bag."""
+        ask = Asker(content={"choice": "health_only"})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            for name, topics in (("sync_topics", []), ("export", []),
+                                 ("sync_topics", ["/gizmo"]), ("sync_topics", ["/gizmo", "/gizmo"])):
+                _err(await c.call_tool(name, {"bag": str(three_topic_bag), "topics": topics}), "invalid_arguments")
+        assert ask.asked == []
+        assert not list((tmp_path / "out").glob("sync-*"))
+        assert _no_export_folder(tmp_path / "out")
+
+    async def test_cancelled_default_export_keeps_a_working_follow_up(self, mode, tmp_path):
+        bag = _write_bag(tmp_path / "only_gizmo.mcap", ["/gizmo"])
+        ask = Asker(action="cancel")
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            e = _err(await c.call_tool("export", {"bag": str(bag)}), "undecodable_topics")
+            follow = e["follow_up"]["health_only"]
+            assert follow["tool"] == "health_check"
+            checked = _ok(await c.call_tool(follow["tool"], follow["args"]))
+        assert "/gizmo" in checked["topic_scores"]
+
+    async def test_invalid_settings_do_not_ask_for_definitions(self, mode, und_bag, tmp_path):
+        ask = Asker(action="cancel")
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            args = {"bag": str(und_bag), "topics": ["/gizmo", "/widget"]}
+            for settings in ({"sync": {"anchor": []}}, {"sync": {"method": "bad"}}, {"format": "bad"}):
+                _err(await c.call_tool("export", {**args, **settings}), "invalid_arguments")
+            _err(await c.call_tool("sync_topics", {**args, "method": "bad"}), "invalid_arguments")
+            _err(await c.call_tool("sync_topics", {**args, "anchor": "/missing"}), "not_found")
+        assert ask.asked == []
+        assert _no_export_folder(tmp_path / "out")
 
     @pytest.mark.parametrize("action,content", [("decline", None), ("cancel", None),
                                                 ("accept", {"choice": "stop"})])

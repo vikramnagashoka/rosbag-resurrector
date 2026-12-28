@@ -55,6 +55,12 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   skills to the project for each host it finds, or `--for
   claude,codex,cursor,vscode`; `--user` for every project. `agent status`
   shows what's installed and `agent uninstall` removes it.
+- `agent skills` lists the workflows. Choose one with `agent install --for
+  codex --skill triage --skills-only` to leave MCP settings alone.
+  `agent uninstall --for codex --skill triage` removes just that workflow.
+  A connected MCP server still offers the complete tool and prompt catalog.
+- `tool NAME --describe` includes a JSON input schema. Use `offset` to
+  page through `find_events` when several intervals share a timestamp.
 - Also as a Claude Code plugin (`/plugin marketplace add
   vikramnagashoka/rosbag-resurrector`), skills only with `npx skills add
   vikramnagashoka/rosbag-resurrector`, and in the MCP Registry as
