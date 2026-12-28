@@ -41,9 +41,9 @@ class TestCapabilitiesEndpoint:
         d = _client().get("/api/system/capabilities").json()
         assert "pip install" in d["vision"]["install_command"]
 
-    def test_ros1_install_command_mentions_mcap(self):
+    def test_ros1_install_command_adds_the_extra(self):
         d = _client().get("/api/system/capabilities").json()
-        assert "mcap" in d["ros1_convert"]["install_command"].lower()
+        assert "[ros1]" in d["ros1_convert"]["install_command"]
 
 
 class TestBridgeStartLiveModePreCheck:
@@ -140,6 +140,22 @@ def test_restart_applies_only_where_the_command_adds_to_this_copy(monkeypatch, t
     caps = {name: cap.to_dict() for name, cap in get_capabilities().items()}
     for name in ("vision", "all_exports", "lerobot", "publish", "copilot"):
         assert caps[name]["restart_applies"] is restarts, (name, caps[name])
-    # Not Python extras: ROS 2 and the mcap CLI land outside any copy.
-    assert caps["bridge_live"]["restart_applies"] is True
-    assert caps["ros1_convert"]["restart_applies"] is True
+    # Not Python extras: ROS 2 lands outside any copy, and only the desktop app
+    # can't use one that arrives. The mcap CLI lands outside too, and is what
+    # the desktop app gets for ROS 1 bags.
+    assert caps["bridge_live"]["restart_applies"] is (kind != "frozen")
+    assert caps["ros1_convert"]["restart_applies"] is (restarts or kind == "frozen")
+
+
+@pytest.mark.parametrize("missing, kind", [
+    ("mcap", "ros1_convert_unavailable"), ("ros2", "ros2_convert_unavailable"),
+    ("ros2-mcap-plugin", "ros2_convert_unavailable"), (None, "unknown"),
+])
+def test_a_bag_that_needs_a_converter_gets_that_converters_banner(missing, kind):
+    """Would catch: the steps for ROS 2 under a ROS 1 bag, or install steps
+    under a bag whose converter ran and failed."""
+    from resurrector.core.exceptions import ConversionError
+    from resurrector.dashboard.api import _classify_scan_error
+
+    said = _classify_scan_error(Path("a.bag"), ConversionError("a.bag", "It can't be converted.", missing))
+    assert said == {"file": "a.bag", "error": "It can't be converted.", "kind": kind}

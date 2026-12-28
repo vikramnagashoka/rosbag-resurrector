@@ -18,7 +18,6 @@ import tempfile
 import warnings
 from pathlib import Path
 
-import polars as pl
 import pytest
 
 from resurrector.core.bag_frame import BagFrame, IpcCache

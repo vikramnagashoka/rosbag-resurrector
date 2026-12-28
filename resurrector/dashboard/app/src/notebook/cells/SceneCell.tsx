@@ -1,5 +1,7 @@
 import React, { useState } from 'react'
-import SceneCanvas from './SceneCanvas'
+import { count, noMessages } from '../../lib/format'
+import { cloudCount, seconds } from '../../components/sceneMath'
+import SceneCanvas, { type SceneStats } from './SceneCanvas'
 
 // `scene` cell body — a live 3D render (point cloud + TF triads) sized to
 // the cell, with a metadata caption. Uses the slim SceneCanvas (react-three-
@@ -7,22 +9,25 @@ import SceneCanvas from './SceneCanvas'
 // at the bag's mid-time; drag to orbit.
 
 export default function SceneCell({
-  bagId, topic, timeNs, onRuntime,
+  bagId, topic, empty, atSec, onRuntime,
 }: {
   bagId?: number
   topic?: string
-  timeNs: number
+  empty: boolean
+  atSec: number
   onRuntime?: (ms: number) => void
 }) {
-  const [stats, setStats] = useState<{ nPoints: number; nFrames: number } | null>(null)
+  const [stats, setStats] = useState<SceneStats | null>(null)
 
   if (bagId == null) return <div className="nb-cell-loading">No bag bound.</div>
   if (!topic) return <div className="nb-cell-loading">No point cloud topics on this bag.</div>
+  if (empty) return <div className="nb-cell-loading">{noMessages(topic)}</div>
 
   const caption = [
     topic,
-    stats ? `${stats.nPoints.toLocaleString()} pts` : null,
-    stats && stats.nFrames ? `TF ${stats.nFrames} frame${stats.nFrames === 1 ? '' : 's'}` : null,
+    stats && cloudCount(stats.nPoints, stats.nRecorded),
+    stats?.cloudSec != null ? `recorded at ${seconds(stats.cloudSec)}` : null,
+    stats && stats.nFrames ? `TF ${count(stats.nFrames, 'frame')}` : null,
   ].filter(Boolean).join(' · ')
 
   return (
@@ -31,7 +36,7 @@ export default function SceneCell({
         <SceneCanvas
           bagId={bagId}
           topic={topic}
-          timeNs={timeNs}
+          atSec={atSec}
           onRuntime={onRuntime}
           onStats={setStats}
         />

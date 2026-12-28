@@ -553,7 +553,7 @@ def test_fill_rows_are_appended_in_chunk_sized_pieces(monkeypatch):
     chunks.append(pl.DataFrame({"timestamp_ns": list(range(12, 21))}))
     appended: list[tuple[str, int]] = []
     rows, failures = _write_numpy_columns(
-        iter(chunks), lambda col, arr, text: appended.append((col, len(arr))),
+        iter(chunks), lambda col, arr, text: appended.append((col, len(arr))), "table",
     )
     assert (rows, failures) == (21, [])
     assert [n for col, n in appended if col == "x"] == [4, 4, 2, 2, 4, 4, 1]
@@ -635,7 +635,7 @@ def test_every_column_must_end_with_rows_written_rows(monkeypatch):
         pl.DataFrame({"timestamp_ns": [1], "x": [1.0]}),
         pl.DataFrame({"timestamp_ns": [2]}),
     ]
-    rows, failures = _write_numpy_columns(iter(chunks), lambda *a: None)
+    rows, failures = _write_numpy_columns(iter(chunks), lambda *a: None, "table")
     assert rows == 2
     assert [(f.column, f.message) for f in failures] == [
         ("x", "1 rows written where the export has 2"),
@@ -666,7 +666,7 @@ def test_zero_row_arrays_are_appended_only_to_create_a_column():
     ]
     appended: list[tuple[str, int]] = []
     rows, failures = _write_numpy_columns(
-        iter(chunks), lambda col, arr, text: appended.append((col, len(arr))),
+        iter(chunks), lambda col, arr, text: appended.append((col, len(arr))), "table",
     )
     assert (rows, failures) == (1, [])
     assert appended == [("timestamp_ns", 1), ("s", 1), ("e", 1)]
@@ -674,7 +674,7 @@ def test_zero_row_arrays_are_appended_only_to_create_a_column():
     appended.clear()
     rows, failures = _write_numpy_columns(
         iter([pl.DataFrame(schema=schema)]),
-        lambda col, arr, text: appended.append((col, len(arr))),
+        lambda col, arr, text: appended.append((col, len(arr))), "table",
     )
     assert (rows, failures, appended) == (0, [], [("timestamp_ns", 0), ("s", 0)])
 

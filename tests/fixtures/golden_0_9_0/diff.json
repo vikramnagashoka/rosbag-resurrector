@@ -7,9 +7,9 @@
     {
       "topic": "/camera/rgb",
       "kind": "rate",
-      "detail": "rate 30.1 Hz \u2192 21.1 Hz (-30%)",
-      "a_value": 30.08,
-      "b_value": 21.05
+      "detail": "rate 30.0 Hz \u2192 20.8 Hz (-31%)",
+      "a_value": 30.0,
+      "b_value": 20.8474576
     },
     {
       "topic": "/camera/rgb",
@@ -21,9 +21,9 @@
     {
       "topic": "/lidar/scan",
       "kind": "rate",
-      "detail": "rate 10.0 Hz \u2192 6.0 Hz (-40%)",
-      "a_value": 10.03,
-      "b_value": 6.02
+      "detail": "rate 10.0 Hz \u2192 5.8 Hz (-42%)",
+      "a_value": 10.0,
+      "b_value": 5.78947368
     },
     {
       "topic": "/lidar/scan",
@@ -44,5 +44,49 @@
     "topics_removed": 0,
     "topic_changes": 4,
     "has_changes": true
-  }
+  },
+  "shared_topics": [
+    {
+      "topic": "/camera/compressed",
+      "count_a": 20,
+      "count_b": 20,
+      "rate_a_hz": 10.0,
+      "rate_b_hz": 10.0
+    },
+    {
+      "topic": "/camera/rgb",
+      "count_a": 60,
+      "count_b": 42,
+      "rate_a_hz": 30.0,
+      "rate_b_hz": 20.8474576
+    },
+    {
+      "topic": "/imu/data",
+      "count_a": 400,
+      "count_b": 400,
+      "rate_a_hz": 200.0,
+      "rate_b_hz": 200.0
+    },
+    {
+      "topic": "/joint_states",
+      "count_a": 200,
+      "count_b": 200,
+      "rate_a_hz": 100.0,
+      "rate_b_hz": 100.0
+    },
+    {
+      "topic": "/lidar/scan",
+      "count_a": 20,
+      "count_b": 12,
+      "rate_a_hz": 10.0,
+      "rate_b_hz": 5.78947368
+    },
+    {
+      "topic": "/tf",
+      "count_a": 0,
+      "count_b": 0,
+      "rate_a_hz": null,
+      "rate_b_hz": null
+    }
+  ]
 }

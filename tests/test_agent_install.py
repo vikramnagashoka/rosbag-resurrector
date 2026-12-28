@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -172,6 +174,11 @@ class TestInstallProject:
         cursor = entry(env["ws"] / ".cursor" / "mcp.json")
         assert "timeout" not in cursor and cursor["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "1800"
 
+    @pytest.mark.parametrize("hosts, says", [
+        (["cursor"], "Cursor documents no MCP"), (["cursor", "vscode"], " document no MCP")])
+    def test_the_timeout_note_reads_right_for_one_host_and_two(self, env, hosts, says):
+        assert any(says in n for n in install(env, hosts, tool_timeout=1200).notes)
+
     def test_no_timeout_written_for_claude_by_default(self, env):
         install(env, ["claude", "cursor"])
         for path in (env["ws"] / ".mcp.json", env["ws"] / ".cursor" / "mcp.json"):
@@ -188,6 +195,24 @@ class TestInstallProject:
         plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"],
                                                      decoders=[tmp_path / "nope"]))
         assert any("--decoders" in r for r in plan.refusals)
+
+    @pytest.mark.skipif(os.pathsep != ":", reason="folder names with the separator of this system")
+    def test_a_folder_the_list_cannot_hold_refuses(self, env, tmp_path):
+        """``--allow /data/a:b`` allowed /data/a and a folder called b."""
+        odd = tmp_path / "a:b"
+        odd.mkdir()
+        for option in ("allow", "bags", "decoders"):
+            plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"], **{option: [odd]}))
+            assert any(f"--{option}" in r and "has ':' in it" in r for r in plan.refusals), (option, plan.refusals)
+        assert f"give the folder above it, {tmp_path}." in plan.refusals[0]
+        inside = env["ws"] / "c:d"  # a project in a folder that is allowed anyway
+        inside.mkdir()
+        plan = inst.plan_install(inst.InstallOptions(workspace=inside, hosts=["claude"], allow=[env["ws"]]))
+        assert not plan.refusals
+        # A folder in one that is on the list needs no entry of its own.
+        for given in ({"bags": [inside]}, {"allow": [inside]}, {"allow": [odd, tmp_path]}):
+            plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"], **given))
+            assert not plan.refusals, given
 
     def test_installs_whatever_skills_ship(self, env, monkeypatch, tmp_path):
         src = tmp_path / "skills"
@@ -243,7 +268,55 @@ class TestMerge:
         data = json.loads(cfg.read_text())
         assert data["mcpServers"]["git"] == {"command": "git-mcp"} and data["theme"] == "dark"
         assert list(data["mcpServers"]) == ["git", "resurrector"]
-        assert cfg.read_text().startswith('{\n  "mcpServers"')  # 2-space indent
+
+    @pytest.mark.parametrize("before", [
+        '{"mcpServers":{"other":{"command":"x"}},"n":1}',
+        '{"mcpServers": {"other": {"command": "x"}}}\n',
+        '{\n\t"mcpServers": {\n\t\t"other": {\n\t\t\t"command": "x"\n\t\t}\n\t}\n}\n',
+        '{\n    "a": [1.0, 1e3, "\\u00e9 }"],\n    "mcpServers": {\n        "other": {"command": "x"}\n    },\n    "b": 2\n}',
+        '\ufeff{\r\n  "mcpServers": {\r\n    "other": {"command": "x"}\r\n  }\r\n}\r\n',
+        '{ "a": 1 }', '{\n  "a": 1\n}\n', '{}', '{}\n', '{"mcpServers": {}}\n', '{\n  "mcpServers": {},\n  "a": 1\n}\n', "",
+    ])
+    def test_uninstall_gives_the_file_back_byte_for_byte(self, env, before):
+        """Would have caught: a tracked .mcp.json with a whole-file diff, an added "mcpServers": {},
+        and the user's own {} file deleted."""
+        cfg = env["ws"] / ".mcp.json"
+        cfg.write_bytes(before.encode())
+        install(env, ["claude"])
+        after = cfg.read_bytes().decode()
+        assert inst.is_our_entry(json.loads(after.lstrip("\ufeff"))["mcpServers"]["resurrector"])
+        lines = lambda text: [ln.rstrip(",") for ln in text.splitlines()]
+        assert "\n" not in before.strip() or set(lines(before)) - set(lines(after)) <= {'  "mcpServers": {}'}
+        install(env, ["claude", "vscode"], tool_timeout=70)  # an update, and another host with the same file
+        uninstall(env, ["claude", "vscode"])
+        assert cfg.read_bytes().decode() == before
+
+    def test_our_entry_is_laid_out_like_the_file(self, env):
+        cfg = env["ws"] / ".mcp.json"
+        cfg.write_text('{\n\t"mcpServers": {\n\t\t"other": {"command": "x"}\n\t}\n}\n')
+        install(env, ["claude"])
+        assert cfg.read_text().startswith(
+            '{\n\t"mcpServers": {\n\t\t"other": {"command": "x"},\n\t\t"resurrector": {\n\t\t\t"type": "stdio",\n')
+        cfg.write_text('{"mcpServers":{"other":{"command":"x"}}}')
+        install(env, ["claude"])
+        assert cfg.read_text().startswith('{"mcpServers":{"other":{"command":"x"},"resurrector":{"type":"stdio","command":')
+
+    def test_a_file_install_created_goes_unless_something_was_added(self, env):
+        cfg = env["ws"] / ".cursor" / "mcp.json"
+        install(env, ["cursor"])
+        assert cfg.read_text().startswith('{\n  "mcpServers": {\n    "resurrector": {\n')
+        uninstall(env, ["cursor"])
+        assert not cfg.exists()
+        install(env, ["cursor"])
+        data = json.loads(cfg.read_text())
+        data["mcpServers"]["mine"] = {"command": "x"}
+        cfg.write_text(json.dumps(data, indent=2))
+        uninstall(env, ["cursor"])
+        assert json.loads(cfg.read_text()) == {"mcpServers": {"mine": {"command": "x"}}}
+
+    def test_a_key_given_twice_falls_back_to_a_rewrite(self, env):
+        text = '{"mcpServers": {"resurrector": 1, "resurrector": {"command": "a"}}}'
+        assert json.loads(inst.json_without_entry(text, False)[0]) == {"mcpServers": {}}
 
     def test_our_entry_keeps_user_keys_and_env(self, env):
         install(env, ["cursor"])
@@ -440,54 +513,69 @@ class TestSkills:
     def skill(self, env):
         return env["ws"] / ".claude" / "skills" / "resurrector-triage"
 
-    def test_edited_skill_refuses_without_force(self, env):
+    def test_an_edited_skill_stays_and_the_rest_is_installed(self, env):
+        """AGT-17: one edited skill stopped everything, so `--allow DIR` never took effect and the
+        only way on, --force, deleted the edit."""
         install(env, ["claude"])
-        md = self.skill(env) / "SKILL.md"
+        md, other = self.skill(env) / "SKILL.md", self.skill(env).with_name("resurrector-python") / "SKILL.md"
         md.write_text(md.read_text() + "\nmy note\n")
+        shutil.rmtree(other.parent)
         r = run_cli("agent", "install", "--for", "claude", "--tool-timeout", "100")
-        assert r.exit_code == 1 and "was edited" in r.output and "--force" in r.output
-        assert "my note" in md.read_text()
-        assert "timeout" not in entry(env["ws"] / ".mcp.json")  # nothing else was written either
-        install(env, ["claude"], force=True)
+        assert r.exit_code == 0, r.output
+        assert "my note" in md.read_text() and other.is_file()
+        assert entry(env["ws"] / ".mcp.json")["timeout"] == 100_000
+        last = r.output.strip().splitlines()[-1]
+        assert "resurrector-triage (edited after it was installed)" in last and "resurrector-python" not in last
+        argv = shlex.split(re.search(r"`(.+)`", last).group(1))
+        assert run_cli(*argv[argv.index("agent"):]).exit_code == 0  # what it says to run
         assert "my note" not in md.read_text()
 
     def test_plan_with_a_refusal_runs_nothing(self, env):
         """The Python API keeps the CLI's rule: one refusal and no action runs."""
         install(env, ["claude"])
-        md = self.skill(env) / "SKILL.md"
-        md.write_text("mine\n")
+        bad = env["ws"] / ".cursor" / "mcp.json"
+        bad.parent.mkdir()
+        bad.write_text("{ // mine\n}")
         before = tree(env["ws"])
         plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude", "cursor"],
                                                      tool_timeout=100))
         assert plan.refusals and plan.actions
-        with pytest.raises(inst.InstallError, match="was edited"):
+        with pytest.raises(inst.InstallError, match="mcp.json"):
             plan.run()
         assert tree(env["ws"]) == before
 
-    def test_foreign_folder_refused_unless_same_content(self, env):
+    def test_a_folder_someone_else_wrote_stays_unless_same_content(self, env):
         dest = self.skill(env)
         dest.mkdir(parents=True)
         (dest / "SKILL.md").write_text("someone else's skill\n")
-        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"]))
-        assert any("didn't write" in r for r in plan.refusals)
+        plan = install(env, ["claude"])
+        assert "resurrector-triage (not written by `agent install`)" in plan.kept[0]
+        assert (dest / "SKILL.md").read_text() == "someone else's skill\n"
         # The same files `npx skills add` copies: adopted without --force.
-        import shutil
-
         shutil.rmtree(dest)
         shutil.copytree(inst.skills_source() / "resurrector-triage", dest)
-        install(env, ["claude"])
+        assert not install(env, ["claude"]).kept
         assert inst.skill_state(dest).state == "managed"
 
-    def test_symlinked_skill_refused(self, env, tmp_path):
-        target = tmp_path / "central" / "resurrector-triage"
-        target.mkdir(parents=True)
-        (target / "SKILL.md").write_text("x")
-        self.skill(env).parent.mkdir(parents=True)
-        self.skill(env).symlink_to(target)
-        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"]))
-        assert any("is a link" in r for r in plan.refusals)
+    def test_skills_linked_by_another_installer_stay_and_the_server_is_added(self, env, tmp_path):
+        """AGT-17: after `npx skills add` (which links them) nothing was written, no .mcp.json either.
+        `agent status` must not call them missing."""
+        central = tmp_path / "central"
+        for name, src in inst.skill_sources().items():
+            (central / name).mkdir(parents=True)
+            (central / name / "SKILL.md").write_bytes((src / "SKILL.md").read_bytes())
+            self.skill(env).parent.mkdir(parents=True, exist_ok=True)
+            self.skill(env).with_name(name).symlink_to(central / name)
+        r = run_cli("agent", "install", "--for", "claude")
+        assert r.exit_code == 0 and "(a link)" in r.output and entry(env["ws"] / ".mcp.json")
+        assert self.skill(env).is_symlink()
+        rep = inst.status(env["ws"])
+        assert not rep["problems"]
+        assert {s["name"]: s["managed"] for s in rep["scopes"]["project"]["claude"]["skills"]} == \
+            dict.fromkeys(inst.skill_sources(), False)
+        assert inst.installed_hosts(env["ws"], "project") == ["claude"]
         install(env, ["claude"], force=True)
-        assert not self.skill(env).is_symlink() and (target / "SKILL.md").read_text() == "x"
+        assert not self.skill(env).is_symlink() and (central / "resurrector-triage" / "SKILL.md").is_file()
 
     def test_skill_no_longer_shipped_is_removed(self, env):
         install(env, ["claude"])
@@ -888,6 +976,11 @@ class TestStatus:
         assert [(g["tool"], g["seconds"]) for g in got] == [("export", 950.0), ("sync_topics", 59.0),
                                                             ("bag_summary", 61.0)]
         assert got[0]["fix"] == invocation.command_line("agent", "install", "--tool-timeout", "1920")
+        # AGT-18: the fix names the entry the call came through.
+        log.write_text(json.dumps({**rows[0], "install": ["--workspace", "/data/ws"]}) + "\n")
+        assert inst.timeout_overruns()[0]["fix"] == invocation.command_line(
+            "agent", "install", "--workspace", "/data/ws", "--tool-timeout", "1920")
+        log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
         for g in got:  # never below the timeout the call ran under
             assert int(g["fix"].rsplit(" ", 1)[1].strip("'")) > g["timeout_sec"]
         r = run_cli("agent", "status")
@@ -897,8 +990,6 @@ class TestStatus:
 def test_following_the_allow_hint_fixes_the_entry_the_server_runs_from(env, monkeypatch, tmp_path):
     """DA-RC-01: a --user server's hint left out --user, so the command wrote a second, project-only
     entry and the retry was refused again. Runs the hint's command as printed, from a project."""
-    import shlex
-
     drive = tmp_path / "drive"
     drive.mkdir()
     bag = generate_bag(drive / "run.mcap", BagConfig(duration_sec=0.5, include_compressed=False))
@@ -929,7 +1020,91 @@ def test_following_the_allow_hint_fixes_the_entry_the_server_runs_from(env, monk
     install(env, ["cursor"])
     for k, v in entry(env["ws"] / ".cursor" / "mcp.json")["env"].items():
         monkeypatch.setenv(k, v)
-    assert "agent install --allow" in tools._allow_hint() and "--user" not in tools._allow_hint()
+    hint = tools._allow_hint()
+    assert f"agent install --workspace {env['ws']} --allow" in hint and "--user" not in hint
+
+
+def test_the_allow_hint_works_from_a_new_terminal(env, monkeypatch, tmp_path):
+    """AGT-18: a project server's hint named no folder. Run in a new terminal, which starts in the
+    home folder, it set up a second copy there and the project's entry stayed as it was."""
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    bag = generate_bag(drive / "run.mcap", BagConfig(duration_sec=0.5, include_compressed=False))
+    (env["home"] / ".claude").mkdir()
+    install(env, ["cursor"])
+    cfg = env["ws"] / ".cursor" / "mcp.json"
+
+    def as_the_server(args):
+        with monkeypatch.context() as m:
+            for k, v in entry(cfg)["env"].items():
+                m.setenv(k, v)
+            return tools.call("bag_summary", args, tools.make_context(None, surface="mcp"))
+
+    e = as_the_server({"bag": str(bag)})["error"]
+    argv = [*shlex.split(re.search(r"`(.+) <dir>`", e["hint"]).group(1)), str(drive)]
+    monkeypatch.chdir(env["home"])
+    before = tree(env["home"])
+    r = run_cli(*argv[argv.index("agent"):])
+    assert r.exit_code == 0, r.output
+    assert "topics" in as_the_server({"bag": str(bag)})
+    assert {k for k in tree(env["home"]) if not k.startswith(".resurrector")} == \
+        {k for k in before if not k.startswith(".resurrector")}
+
+
+def test_a_project_install_in_the_home_folder_is_refused_unless_named(env, monkeypatch):
+    """AGT-18: `agent install` in a new terminal wrote ~/.mcp.json and ~/.codex/config.toml."""
+    (env["home"] / ".claude").mkdir()
+    monkeypatch.chdir(env["home"])
+    r = run_cli("agent", "install")
+    assert r.exit_code == 1 and "--user" in r.output and "--workspace" in r.output
+    assert not (env["home"] / ".mcp.json").exists()
+    assert run_cli("agent", "install", "--workspace", str(env["home"])).exit_code == 0
+    assert (env["home"] / ".mcp.json").is_file()
+    assert run_cli("agent", "install", "--user", "--workspace", str(env["ws"])).exit_code == 1
+
+
+def test_out_moves_the_output_folder_and_a_reinstall_keeps_it(env, tmp_path, monkeypatch):
+    """AGT-24: installed entries pass --out, which wins over RESURRECTOR_OUT, and nothing changed it."""
+    def out_of(path):
+        args = entry(path)["args"]
+        return args[args.index("--out") + 1]
+
+    cfg = env["ws"] / ".mcp.json"
+    install(env, ["claude"])
+    assert out_of(cfg) == str(env["ws"] / "resurrector_out")
+    assert run_cli("agent", "install", "--for", "claude,codex", "--out", "../big").exit_code == 0
+    assert out_of(cfg) == str(tmp_path / "big")
+    install(env, ["claude", "codex"], tool_timeout=1200, agents_md=True)
+    assert out_of(cfg) == str(tmp_path / "big")
+    assert str(tmp_path / "big") in toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]["args"]
+    assert f"`{tmp_path / 'big'}`" in (env["ws"] / "CLAUDE.md").read_text()
+    # The default isn't a choice: it follows a project folder that was renamed.
+    install(env, ["claude"], out=env["ws"] / "resurrector_out")
+    moved = tmp_path / "renamed"
+    env["ws"].rename(moved)
+    inst.plan_install(inst.InstallOptions(workspace=moved, hosts=["claude"])).run()
+    assert out_of(moved / ".mcp.json") == str(moved / "resurrector_out")
+    # The hint a full disk gives names it, for this entry.
+    for k, v in entry(moved / ".mcp.json")["env"].items():
+        monkeypatch.setenv(k, v)
+    ctx = tools.make_context(None, surface="mcp")
+    token = tools._current.set(ctx)
+    try:
+        hint = tools._out_hint("you can write")
+    finally:
+        tools._current.reset(token)
+    assert f"--workspace {moved} --out <dir>`" in hint and "RESURRECTOR_OUT" not in hint
+    assert inst.WORKSPACE_ENV == tools.WORKSPACE_ENV
+
+
+def test_install_works_where_no_folder_can_be_written_as_temp(env, monkeypatch):
+    """AGT-10's sibling: the default roots asked for a writable temp folder and crashed without one."""
+    def none():
+        raise FileNotFoundError("No usable temporary directory found")
+
+    monkeypatch.setattr(tempfile, "gettempdir", none)
+    monkeypatch.setenv("TMPDIR", str(env["tmp"]))
+    assert str(env["tmp"].resolve()) in inst.default_roots(env["ws"], "project")
 
 
 # ---------------------------------------------------------------- the entry really serves
@@ -967,7 +1142,7 @@ def test_written_entry_starts_a_server_with_the_pinned_roots(env, tmp_path):
             assert not ok.is_error, ok.content
             refused = await c.call_tool("bag_summary", {"bag": str(outside / "x.mcap")})
             err = json.loads(refused.content[0].text)["error"]
-            assert err["code"] == "path_not_allowed" and "agent install --allow" in err["hint"]
+            assert err["code"] == "path_not_allowed" and f"agent install --workspace {env['ws']} --allow" in err["hint"]
 
     anyio.run(go)
 
@@ -1091,7 +1266,7 @@ def test_cli_hints_name_agent_install():
     install_cmd = group.commands["agent"].commands["install"]
     opts = {o for p in install_cmd.params for o in getattr(p, "opts", [])}
     assert {"--allow", "--tool-timeout", "--for", "--user", "--command", "--decoders", "--bags",
-            "--agents-md", "--print", "--force"} <= opts
+            "--workspace", "--out", "--agents-md", "--print", "--force"} <= opts
 
 
 # ---------------------------------------------------------------- review round 1 (devil's advocate)
@@ -1183,6 +1358,22 @@ class TestCodexRewrite:
         raw = cfg.read_bytes()
         assert inst.TOML_BEGIN.encode() in raw and b"\n" not in raw.replace(b"\r\n", b"")  # no bare LF
         assert toml(cfg)["mcp_servers"]["other"] == {"command": "x"}
+        uninstall(env, ["codex"])
+        assert cfg.read_bytes() == original
+
+
+    @pytest.mark.parametrize("first", ['model = "o3"\r\n\r\n[mcp_servers.other]', "[mcp_servers.other]"])
+    def test_a_byte_order_mark_is_kept(self, env, first):
+        """Would have caught: "isn't valid TOML ... Codex can't read it either" for a file from a
+        Windows editor, which Codex reads."""
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        original = f'\ufeff{first}\r\ncommand = "x"\r\n'.encode()
+        cfg.write_bytes(original)
+        install(env, ["codex"])
+        text = cfg.read_bytes().decode()
+        assert text.startswith("\ufeff") and text.count("\ufeff") == 1
+        assert set(tomllib().loads(text[1:])["mcp_servers"]) == {"other", "resurrector"}
         uninstall(env, ["codex"])
         assert cfg.read_bytes() == original
 
@@ -1432,6 +1623,23 @@ def test_uninstall_keeps_host_folders_that_were_there_before(env):
 
 
 @pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX modes")
+def test_a_folder_it_cant_write_in_is_named(env):
+    """Would have caught: "[Errno 13] Permission denied: '.../ws/..mcp.json.cmzo19js'"."""
+    ws = env["ws"]
+    ws.chmod(0o555)
+    try:
+        r = run_cli("agent", "install", "--for", "claude")
+    finally:
+        ws.chmod(0o755)
+    said = " ".join(r.output.split())
+    assert r.exit_code == 1 and "Errno" not in said
+    assert f"in .mcp.json (Claude Code): you have no permission to write in {ws}." in said
+    (ws / ".agents").write_text("")
+    r = run_cli("agent", "install", "--for", "codex")
+    assert r.exit_code == 1 and f"{ws / '.agents'} is a file, not a folder." in " ".join(r.output.split())
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX modes")
 def test_read_only_config_is_refused_not_replaced(env):
     """DA-E2E-20: a chmod 444 .mcp.json was rewritten through the atomic rename."""
     cfg = env["ws"] / ".mcp.json"
@@ -1482,3 +1690,229 @@ def test_claude_code_skills_get_the_git_bash_command_on_windows(env, monkeypatch
     claude = (env["ws"] / ".claude" / "skills" / "resurrector-triage" / "SKILL.md").read_text()
     codex = (env["ws"] / ".agents" / "skills" / "resurrector-triage" / "SKILL.md").read_text()
     assert "--%" not in claude.split("## This install")[1] and "--%" in codex.split("## This install")[1]
+
+
+class TestChooseWorkflows:
+    def test_discover_workflows_without_a_host(self, env):
+        from resurrector.agent.server import load_skill_prompts
+
+        before = tree(env["root"])
+        prompts = load_skill_prompts()
+        r = run_cli("agent", "skills", "--json", "-")
+        assert r.exit_code == 0, r.output
+        assert json.loads(r.stdout)["skills"] == [
+            {"name": p.name, "id": p.source.parent.name, "title": p.title, "description": p.description}
+            for p in prompts]
+        r = run_cli("agent", "skills")
+        assert r.exit_code == 0 and "--skill" in r.stdout
+        assert all(p.name in r.stdout and p.title in r.stdout for p in prompts)
+        assert tree(env["root"]) == before
+
+    def test_scoped_install_then_update_and_remove(self, env):
+        ws = env["ws"]
+        args = ("agent", "install", "--for", ",".join(ALL), "--agents-md")
+        pick = ("--skill", "python,triage", "--skill", "resurrector-triage")
+        before = tree(env["root"])
+        r = run_cli(*args, *pick, "--print")
+        assert r.exit_code == 0 and "resurrector-triage" in r.stdout and "resurrector-dataset" not in r.stdout
+        assert tree(env["root"]) == before
+        r = run_cli(*args, *pick)
+        assert r.exit_code == 0, r.output
+        folders = [ws / folder / "skills" for folder in (".agents", ".github", ".claude")]
+
+        def check(*names):
+            for folder in folders:
+                files = {p.parent.name for p in folder.glob("*/SKILL.md")}
+                assert files == {"resurrector-" + name for name in names}
+            assert inst.status(ws)["problems"] == []
+
+        check("triage", "python")
+        assert run_cli(*args, "--skill", "ci-gate").exit_code == 0
+        assert run_cli(*args, "--tool-timeout", "600").exit_code == 0
+        check("triage", "python", "ci-gate")
+        server_files = [ws / f for f in (".mcp.json", ".codex/config.toml", ".cursor/mcp.json", "AGENTS.md", "CLAUDE.md")]
+        before = {p: p.read_bytes() for p in server_files}
+        remove = ("agent", "uninstall", "--skill", "triage,python")
+        r = run_cli(*remove, "--print")
+        assert r.exit_code == 0 and "resurrector-triage" in r.stdout and "resurrector-ci-gate" not in r.stdout
+        check("triage", "python", "ci-gate")
+        assert run_cli(*remove).exit_code == 0
+        check("ci-gate")
+        assert run_cli("agent", "uninstall", "--skill", "ci-gate").exit_code == 0
+        assert {p: p.read_bytes() for p in server_files} == before
+        check()
+        assert run_cli(*args).exit_code == 0
+        check()
+        assert run_cli(*args, "--skill", "all").exit_code == 0
+        check(*(k.removeprefix("resurrector-") for k in inst.skill_sources()))
+        assert run_cli("agent", "uninstall").exit_code == 0
+        assert not any(p.exists() for p in server_files)
+
+    @pytest.mark.parametrize("host", ALL)
+    @pytest.mark.parametrize("scope", ["project", "user"])
+    def test_skills_only_no_server_and_workspace_round_trip(self, env, monkeypatch, host, scope):
+        monkeypatch.chdir(env["root"])
+        ws = env["ws"]
+        user = scope == "user"
+        where = ["--user"] if user else ["--workspace", str(ws)]
+        t = inst.target(host, scope, ws)
+        t.config.parent.mkdir(parents=True, exist_ok=True)
+        t.config.write_text("# hand-written, not a valid config!\n{")
+        before = tree(t.config.parent) if scope == "project" else None
+        args = ("agent", "install", "--for", host, *where, "--skills-only", "--skill", "triage")
+        r = run_cli(*args)
+        assert r.exit_code == 0, r.output
+        assert "MCP server entry" not in r.stdout
+        assert "resurrector tool" in r.output
+        assert t.config.read_text().startswith("# hand-written")
+        assert [s.name for s in inst.managed_skills(t.skills)] == ["resurrector-triage"]
+        r = run_cli("agent", "status", "--workspace", str(ws), "--json", "-")
+        assert r.exit_code == 0, r.output
+        report = json.loads(r.stdout)
+        assert list(report["scopes"][scope]) == [host]
+        assert report["scopes"][scope][host]["entry"] is None
+        assert run_cli(*args).exit_code == 0
+        r = run_cli("agent", "uninstall", *where, "--skill", "triage")
+        assert r.exit_code == 0, r.output
+        assert t.config.read_text().startswith("# hand-written") and not t.skills.exists()
+        if before is not None:
+            assert tree(t.config.parent) == before
+
+    def test_standalone_command_and_script_in_workspace_with_spaces(self, env, monkeypatch, tmp_path):
+        import subprocess
+
+        script = write_console_script(tmp_path / "robot tools" / "bin")
+        monkeypatch.setattr(invocation, "this_executable", lambda: script)
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        ws = env["ws"]
+        r = run_cli("agent", "install", "--skills-only", "--for", "codex", "--skill", "python")
+        assert r.exit_code == 0, r.output
+        assert not (ws / ".codex").exists()
+        folder = ws / ".agents/skills/resurrector-python"
+        text = (folder / "SKILL.md").read_text()
+        launch = re.search(r"`([^`]+ tool) <name> \.\.\.`", text).group(1)
+        bag = generate_bag(ws / "run.mcap", BagConfig(duration_sec=0.5))
+        p = subprocess.run([*shlex.split(launch), "bag_summary", "--bag", str(bag)], capture_output=True, timeout=60)
+        assert p.returncode == 0 and json.loads(p.stdout)["topics"], p.stderr
+        cmd = re.search(r"`python (.+?) run\.mcap /imu/data`", text).group(1)
+        p = subprocess.run([sys.executable, *shlex.split(cmd), "run.mcap", "/imu/data"], capture_output=True, timeout=60)
+        assert p.returncode == 0 and json.loads(p.stdout)["count"] > 0, p.stderr
+
+    def test_conflict_hints_do_not_force_other_skills_or_add_a_server(self, env):
+        ws = env["ws"]
+        args = ("agent", "install", "--for", "claude", "--skills-only")
+        r = run_cli(*args, "--skill", "triage,python")
+        assert r.exit_code == 0, r.output
+        triage, other = (ws / ".claude/skills" / ("resurrector-" + name) / "SKILL.md" for name in ("triage", "python"))
+        for f in triage, other:
+            f.write_text("my notes")
+        r = run_cli(*args, "--skill", "triage")
+        assert r.exit_code == 0
+        argv = shlex.split(re.search(r"`([^`]+--force)`", r.output).group(1))
+        assert run_cli(*argv[argv.index("agent"):]).exit_code == 0
+        assert triage.read_text() != "my notes" and other.read_text() == "my notes"
+        assert not (ws / ".mcp.json").exists()
+        assert run_cli("agent", "uninstall", "--skill", "python").exit_code == 0
+        assert other.read_text() == "my notes"
+        assert run_cli("agent", "uninstall", "--skill", "python", "--force").exit_code == 0
+        assert not other.exists() and triage.exists()
+
+    @pytest.mark.parametrize("args", [
+        ("install", "--skill", "triage,unknown"), ("install", "--skill", ""), ("uninstall", "--skill", ","),
+        ("install", "--skills-only", "--out", "output"), ("install", "--skills-only", "--allow", "."),
+        ("install", "--skills-only", "--agents-md"), ("install", "--skills-only", "--bags", "."),
+        ("install", "--skills-only", "--tool-timeout", "600"), ("install", "--skills-only", "--decoders", "."),
+        ("uninstall", "--skill", "../triage"), ("uninstall", "--user", "--workspace", "."),
+    ])
+    def test_bad_choices_fail_before_changes(self, env, args):
+        install(env, ["codex"])
+        before = tree(env["ws"])
+        r = run_cli("agent", *args, "--for", "codex")
+        assert r.exit_code == 1 and ("--skill" in r.output or "--workspace" in r.output), r.output
+        assert tree(env["ws"]) == before
+
+    @pytest.mark.parametrize("marker", ["broken", "{}", '{"managed_by": "other", "package":"another"}'])
+    def test_foreign_marker_does_not_own_a_skill(self, env, marker):
+        folder = env["ws"] / ".agents/skills/my-workflow"
+        folder.mkdir(parents=True)
+        (folder / inst.MANAGED_FILE).write_text(marker)
+        (folder / "mine.py").write_text("notes")
+        before = tree(folder)
+        install(env, ["codex"])
+        assert tree(folder) == before
+        uninstall(env, ["codex"], force=True)
+        assert tree(folder) == before
+
+    def test_shared_folders_do_not_claim_another_hosts_invalid_config(self, env):
+        ws = env["ws"]
+        (ws / ".codex").mkdir()
+        cfg = ws / ".codex/config.toml"
+        cfg.write_text("{unexpected")
+        assert run_cli("agent", "install", "--for", "cursor", "--skills-only", "--skill", "dataset").exit_code == 0
+        assert inst.installed_hosts(ws, "project") == ["cursor"]
+        r = run_cli("agent", "uninstall")
+        assert r.exit_code == 0, r.output
+        assert cfg.read_text() == "{unexpected" and not (ws / ".agents/skills").exists()
+
+    @pytest.mark.parametrize("host", ALL)
+    def test_skills_only_update_keeps_legacy_server_ownership(self, env, host):
+        ws = env["ws"]
+        install(env, [host])
+        ledger = inst.resurrector_home() / inst.CREATED_FILE
+        old = json.loads(ledger.read_text())
+        old.pop("skills")  # The previous installer tracked only folders and configs.
+        ledger.write_text(json.dumps(old))
+        config = inst.target(host, "project", ws).config
+        before = config.read_bytes()
+        install(env, [host], skills_only=True, skills=["triage"])
+        assert config.read_bytes() == before
+        uninstall(env, [host])
+        assert not config.exists()
+
+    def test_skills_only_update_does_not_claim_peers_server(self, env):
+        ws = env["ws"]
+        install(env, ["claude"])
+        for skill in ("triage", "python"):
+            install(env, ["vscode"], skills_only=True, skills=[skill])
+        uninstall(env, ["claude"])
+        assert not (ws / ".mcp.json").exists()
+        assert not inst.status(ws)["problems"]
+
+    def test_standalone_and_server_share_while_in_use(self, env):
+        ws = env["ws"]
+        install(env, ["cursor"], skills_only=True, skills=["dataset"])
+        install(env, ["codex"], skills=["triage"])
+        uninstall(env, ["codex"], skills=["triage"])
+        assert len(inst.managed_skills(ws / ".agents/skills")) == 2
+        uninstall(env, ["codex"])
+        assert not (ws / ".codex/config.toml").exists()
+        assert len(inst.managed_skills(ws / ".agents/skills")) == 2
+        assert list(inst.status(ws)["scopes"]["project"]) == ["cursor"]
+        uninstall(env, ["cursor"])
+        assert not (ws / ".agents/skills").exists()
+
+    def test_scoped_updates_leave_retired_and_other_edited_skills_alone(self, env):
+        folder = env["ws"] / ".claude/skills"
+        install(env, ["claude"], skills_only=True, skills=["python", "triage"])
+        retired = folder / "resurrector-retired"
+        inst._write_skill(retired, {"SKILL.md": b"old"})
+        edited = folder / "resurrector-python/SKILL.md"
+        edited.write_text("my analysis")
+        install(env, ["claude"], skills_only=True, skills=["triage"], force=True)
+        assert edited.read_text() == "my analysis" and (retired / "SKILL.md").read_text() == "old"
+        assert not (env["ws"] / ".mcp.json").exists()
+
+    def test_missing_selected_skill_is_repaired_in_the_same_workspace(self, env, monkeypatch):
+        ws = env["ws"]
+        install(env, ["cursor"], skills_only=True, skills=["dataset", "python"])
+        folder = ws / ".agents/skills/resurrector-dataset"
+        shutil.rmtree(folder)
+        monkeypatch.chdir(env["root"])
+        r = run_cli("agent", "status", "--workspace", str(ws), "--json", "-")
+        assert r.exit_code == 1, r.output
+        [problem] = json.loads(r.stdout)["problems"]
+        fix = shlex.split(re.search(r"`([^`]+)`", problem).group(1))
+        assert "resurrector-dataset" in problem and "--skills-only" in fix
+        assert run_cli(*fix[fix.index("agent"):]).exit_code == 0
+        assert folder.is_dir() and not (ws / ".cursor").exists()
+        assert len(inst.managed_skills(folder.parent)) == 2

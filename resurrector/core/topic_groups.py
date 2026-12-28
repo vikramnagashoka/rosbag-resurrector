@@ -6,13 +6,15 @@ Perception, State, Navigation, Control, Diagnostics, etc.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from functools import lru_cache
 
-# Default topic group patterns — matched against topic names (case-insensitive)
+# Default topic group patterns, matched as whole words (see _pattern_regex).
 DEFAULT_GROUP_PATTERNS: dict[str, list[str]] = {
     "Perception": [
-        "/camera", "/image", "/rgb", "/depth", "/stereo",
-        "/lidar", "/velodyne", "/points", "/pointcloud",
+        "/camera", "/image", "/rgb", "/rgbd", "/depth", "/stereo",
+        "/lidar", "/scan", "/velodyne", "/points", "/pointcloud",
         "/radar", "/sonar", "/ultrasonic",
     ],
     "State": [
@@ -21,8 +23,9 @@ DEFAULT_GROUP_PATTERNS: dict[str, list[str]] = {
         "/battery", "/temperature", "/pressure",
     ],
     "Navigation": [
-        "/cmd_vel", "/nav", "/path", "/plan",
-        "/goal", "/costmap", "/map", "/amcl",
+        "/cmd_vel", "/nav", "/navigation", "/navigator", "/navsat", "/navsatfix",
+        "/path", "/plan", "/planner", "/planning",
+        "/goal", "/costmap", "/map", "/mapping", "/amcl",
         "/move_base", "/waypoint",
     ],
     "Control": [
@@ -47,6 +50,21 @@ class TopicGroup:
     topics: list[str]
 
 
+@lru_cache(maxsize=1024)
+def _pattern_regex(pattern: str) -> re.Pattern:
+    """``pattern`` as whole words of a topic name, in any case: "/hand" is in
+    /hand, /left/hand_state, /hand2 and /hands, not in /handheld_cam."""
+    before = "(?<![A-Za-z0-9])" if pattern[:1].isalnum() else ""
+    after = "s?(?![a-z])" if pattern[-1:].isalpha() else ""
+    return re.compile(f"{before}(?i:{re.escape(pattern)}){after}")
+
+
+def _patterns(custom: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    """Every group's patterns in matching order: custom groups first."""
+    custom = {g: [p] if isinstance(p, str) else p for g, p in (custom or {}).items()}
+    return {**custom, **{g: p for g, p in DEFAULT_GROUP_PATTERNS.items() if g not in custom}}
+
+
 def classify_topics(
     topic_names: list[str],
     custom_patterns: dict[str, list[str]] | None = None,
@@ -55,56 +73,35 @@ def classify_topics(
 
     Args:
         topic_names: List of ROS topic names (e.g., "/camera/rgb", "/imu/data").
-        custom_patterns: Optional custom patterns to override/extend defaults.
+        custom_patterns: Your own groups, each a list of patterns. They are
+            tried before the built-in groups, so a topic both match goes to
+            yours; a group named like a built-in one replaces it. A pattern
+            matches whole words of a name in any case: ``"/my_sensor"``
+            matches ``/my_sensor/imu`` and ``/robot/my_sensor_2``, not
+            ``/my_sensorhub``.
 
     Returns:
-        List of TopicGroups. Topics not matching any pattern go into "Other".
+        List of TopicGroups, custom ones first. Topics not matching any
+        pattern go into "Other".
+
+    Example::
+
+        for group in classify_topics(bf.topic_names, {"Arm": ["/joint_states", "/gripper"]}):
+            print(group.name, group.topics)
     """
-    patterns = dict(DEFAULT_GROUP_PATTERNS)
-    if custom_patterns:
-        patterns.update(custom_patterns)
-
     groups: dict[str, list[str]] = {}
-    classified = set()
-
     for topic in topic_names:
-        topic_lower = topic.lower()
-        matched = False
-        for group_name, prefixes in patterns.items():
-            for prefix in prefixes:
-                if prefix.lower() in topic_lower:
-                    groups.setdefault(group_name, []).append(topic)
-                    classified.add(topic)
-                    matched = True
-                    break
-            if matched:
-                break
-
-    # Unclassified topics go to "Other"
-    unclassified = [t for t in topic_names if t not in classified]
-    if unclassified:
-        groups["Other"] = unclassified
-
-    # Return in a stable order: known groups first, then "Other"
-    ordered_names = [g for g in patterns if g in groups]
-    if "Other" in groups:
-        ordered_names.append("Other")
-
-    return [TopicGroup(name=n, topics=sorted(groups[n])) for n in ordered_names]
+        groups.setdefault(get_topic_group(topic, custom_patterns), []).append(topic)
+    order = [g for g in _patterns(custom_patterns) if g != "Other"] + ["Other"]
+    return [TopicGroup(name=g, topics=sorted(groups[g])) for g in order if g in groups]
 
 
 def get_topic_group(
     topic_name: str,
     custom_patterns: dict[str, list[str]] | None = None,
 ) -> str:
-    """Return the group name for a single topic."""
-    patterns = dict(DEFAULT_GROUP_PATTERNS)
-    if custom_patterns:
-        patterns.update(custom_patterns)
-
-    topic_lower = topic_name.lower()
-    for group_name, prefixes in patterns.items():
-        for prefix in prefixes:
-            if prefix.lower() in topic_lower:
-                return group_name
+    """Return the group name for a single topic (see :func:`classify_topics`)."""
+    for group_name, patterns in _patterns(custom_patterns).items():
+        if any(_pattern_regex(p).search(topic_name) for p in patterns):
+            return group_name
     return "Other"

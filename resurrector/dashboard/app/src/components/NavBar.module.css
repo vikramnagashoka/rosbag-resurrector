@@ -8,8 +8,9 @@
 
 .nav {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-4);
+  gap: 0 var(--space-4);
   padding: var(--space-3) var(--space-5);
   background: var(--color-bg-card);
   border-bottom: 1px solid var(--color-border);
@@ -74,4 +75,12 @@
 
 .spacer {
   flex: 1;
+}
+
+/* On a phone the links take three rows: too much to keep on screen. */
+@media (max-width: 760px) {
+  .nav {
+    position: static;
+    padding: var(--space-3);
+  }
 }

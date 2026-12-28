@@ -3,8 +3,8 @@
   "checks": [
     {
       "name": "rate:/imu/data",
-      "current": 200.5,
-      "baseline": 200.5,
+      "current": 200.0,
+      "baseline": 200.0,
       "direction": "higher_is_better",
       "tolerance": 0.1,
       "regressed": false,
@@ -14,13 +14,13 @@
     },
     {
       "name": "health_score",
-      "current": 99.0,
-      "baseline": 84.0,
+      "current": 100.0,
+      "baseline": 86.0,
       "direction": "higher_is_better",
       "tolerance": 0.1,
       "regressed": false,
-      "delta": 15.0,
-      "delta_pct": 0.17857142857142858,
+      "delta": 14.0,
+      "delta_pct": 0.16279069767441862,
       "note": ""
     }
   ],

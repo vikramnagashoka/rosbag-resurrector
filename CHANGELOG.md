@@ -10,42 +10,57 @@ Each release has a **What's New** one-liner summary followed by feature lists gr
 
 ### Performance
 
-Syncing topics of over 1M messages takes about a quarter of the memory, at
+Syncing topics of over 1M messages takes about a fifth of the memory, at
 the same speed. Four 1 kHz topics of 1.05M messages each, MacBook Air M5,
-memory added by the call:
+Python 3.12, memory added by the call:
 
 | | v0.9.0 | Now |
 |---|---|---|
-| `iter_synchronize` | 1,400 MB | 340 MB |
-| `export(sync=True)`, Parquet | 1,480 MB | 350 MB |
-| `export(sync=True)`, HDF5 | 1,460 MB | 350 MB |
-| `export(sync=True)`, Zarr | 1,450 MB | 400 MB |
+| `iter_synchronize` | 730 MB | 130 MB |
+| `export(sync=True)`, Parquet | 810 MB | 160 MB |
+| `export(sync=True)`, HDF5 | 790 MB | 170 MB |
+| `export(sync=True)`, Zarr | 770 MB | 200 MB |
 
 - The streaming sync engine, which these topics use, works in chunks of
   10,000 rows (`SYNC_CHUNK_SIZE`, was 50,000). The rows and columns are the
   same; only the chunk boundaries move. Pass `chunk_size=` to
-  `iter_synchronize` to change it.
+  `iter_synchronize` to change it. `nearest` holds two samples of a topic
+  whatever the tolerance, so none is too wide.
+- `resurrector scan` takes 1.5 s for a 1.6 GB camera bag (6.6 s in 0.9.0).
+- A second scan of a folder reads only the bags that are new or changed.
+- `health` on a 346 MB recording without chunks (ROS 2's `fastwrite`)
+  adds 5 MB of memory (355 MB in 0.9.0).
 
 ### Coding agents
 
 Bag tools for Claude Code, Codex, Cursor and VS Code Copilot. Each
-result stays under 24 KB of JSON, and memory doesn't scale with the bag:
-8x the messages costs at most 28 MB more. A 100 s and an 800 s synthetic
-bag (100K and 800K IMU messages), MacBook Air M5:
+result stays under 24 KB of JSON, and memory stops growing once a topic
+fills a chunk of 50,000 messages. One IMU topic in a 100 s and an 800 s
+synthetic bag (100K and 800K messages), MacBook Air M5, Python 3.12:
 
 | Tool | Peak memory, 100 s to 800 s bag | Result size |
 |---|---|---|
-| `health_check` | 3 MB to 3 MB | 0.4 KB |
-| `explain_window` | 2 MB to 3 MB | 0.7 KB |
-| `topic_stats` | 105 MB to 116 MB | 1.6 KB |
-| `find_events` | 106 MB to 112 MB | 7.5 KB |
-| `read_series` | 111 MB to 121 MB | 19 KB |
-| `sync_topics` (streaming engine) | 128 MB to 156 MB | 3.1 KB |
+| `health_check` | 3 MB to 4 MB | 0.7 KB |
+| `explain_window` | 5 MB to 6 MB | 1.0 KB |
+| `topic_stats` | 118 MB to 131 MB | 2.2 KB |
+| `find_events` | 106 MB to 115 MB | 7.5 KB |
+| `read_series` | 109 MB to 129 MB | 22 KB |
+| `sync_topics` (streaming engine) | 80 MB to 112 MB | 3.9 KB |
+| `export`, Parquet | 134 MB to 178 MB | 0.9 KB |
+
+A topic with more fields takes more: `export` of joint states, 18 numbers each,
+takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 
 - `resurrector agent install` adds the tools (an MCP server) and five
   skills to the project for each host it finds, or `--for
   claude,codex,cursor,vscode`; `--user` for every project. `agent status`
   shows what's installed and `agent uninstall` removes it.
+- `agent skills` lists the workflows. Choose one with `agent install --for
+  codex --skill triage --skills-only` to leave MCP settings alone.
+  `agent uninstall --for codex --skill triage` removes just that workflow.
+  A connected MCP server still offers the complete tool and prompt catalog.
+- `tool NAME --describe` includes a JSON input schema. Use `offset` to
+  page through `find_events` when several intervals share a timestamp.
 - Also as a Claude Code plugin (`/plugin marketplace add
   vikramnagashoka/rosbag-resurrector`), skills only with `npx skills add
   vikramnagashoka/rosbag-resurrector`, and in the MCP Registry as
@@ -54,7 +69,11 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   `topic_stats`, `read_series`, `find_events`, `explain_window`,
   `get_frame`, `sync_topics`, `export`, `compare_bags`, `run_qc` and
   `load_definitions`. Big results (synced tables, exports, frames) go to
-  files; capped lists say how to get the rest.
+  files; capped lists say how to get the rest. `sync_topics` puts a
+  `result.json` with every list in full beside its table.
+- Results carry `notes`: what was rounded, left out or guessed, in a
+  sentence each. `find_bags` lists the bags it can't read and why.
+- `RESURRECTOR_AGENT_MAX_BYTES` changes the 24 KB. The least is 2,048.
 - `resurrector mcp` serves them over stdio, or streamable HTTP on
   127.0.0.1 with `--http`. Hosts that support it ask you what to do
   about a topic with no message definition; long calls report progress
@@ -67,6 +86,413 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   copy buttons that work over plain http too.
 - `examples/27_agent_tools.py` calls the tools from Python and over MCP.
 
+### Changes to know before upgrading
+
+- **Bridge**: `bridge playback` and `bridge live` listen on this machine
+  only. `--host 0.0.0.0` opens one to your network.
+- **Web pages**: the dashboard and the bridge answer only pages from this
+  machine, or from their own address once you open them with `--host`. Any
+  other web site gets a 403. PlotJuggler, curl and Python clients connect
+  as before.
+- **Dashboard scans** skip a link that leads out of the folders the dashboard
+  may read (`RESURRECTOR_ALLOWED_ROOTS`) and name it. Bags indexed from the
+  command line can be read wherever they are.
+- **Expressions** take numbers, text, operators and Polars methods on
+  columns, in the Query cell, bridge filters, `find_events` and
+  `apply_polars_expression`. Anything else, such as `map_elements` with a
+  Python function, is refused.
+- **Sync**: a tolerance you pass limits every method,
+  `sample_and_hold` and `interpolate` too. Without one, `nearest` uses 50 ms and the others have
+  no limit. `interpolate` has no value outside the time a topic was
+  recorded, and takes in text and list fields. Of several messages with one
+  time, `nearest` takes the last. Dataset versions made before
+  0.10.0 keep the rules they were made with.
+- **Topic rates** are measured from a topic's first message to its last. For
+  topics that start late or end early, make contracts and benchmark
+  baselines from 0.9.0 again.
+- **Health scores**: weighted by how much of a topic is lost, so scores
+  move. One gap is one issue; it's an error from 1 s of silence or a fifth
+  of the topic. A pause of the whole recording is told once and takes up to
+  20 points off the bag, none off its topics. An empty bag scores 0.
+  Impossible log times, and one time for every message, are errors. Rescan
+  to update the scores in your index.
+- **Exports**: an export appears whole or not at all. Exporting the same
+  recording again replaces its files, and another topic or format goes
+  beside them, in the same splits too. RLDS and LeRobot datasets need a
+  folder of their own. Another recording's export, or a file you put there
+  or changed, stops it unless you pass `--overwrite`. So does a file that
+  0.9.0 exported, the first time it is replaced: 0.9.0 left no record of
+  what it wrote.
+  Without `-o` at a terminal, a second recording goes to
+  `./export-<bag name>`. The folder holds a hidden
+  `.resurrector-export.json` that lists what was written.
+- **`publish`** stops when the folder has a `README.md` you wrote, or a card
+  you edited, where the dataset card goes. Rename it, and it is uploaded
+  beside the card. A `README.md` that 0.9.0 wrote is kept as
+  `.resurrector-README-before-0.10.0.md`, and not uploaded.
+- **Dataset and version names** that differ only in upper and lower case are
+  refused: they are one folder on macOS and Windows.
+- **LeRobot rate**: a whole number of frames per second.
+- **`contract init`, `report -o` and `bridge --record`** need `--overwrite` to
+  replace a file.
+- **Filters** without a value (`health:`, an empty `--has-topic`) and scores
+  over 100 are errors, in `list`, `search()` and the dashboard's search alike.
+- **Contracts, benchmarks and `diff`** read the whole bag, about a second per
+  GB, and fail on one with a damaged part or, as gates, on a split recording
+  with a file missing, which `diff` doesn't compare. A contract whose version
+  isn't 1, or with a rate under 0, is an error.
+- **Limits**: a time or value exactly on a limit is within it, in sync,
+  trims, health, contracts and benchmarks. NaN matches no comparison, and a
+  benchmark metric over a field with NaN in it fails.
+- **PointCloud2** tables have two more columns, `header.stamp` and
+  `is_dense`.
+- **RLDS and LeRobot**: an RLDS export is a dataset folder
+  (`dataset_info.json`, `features.json`, `.tfrecord` shards) that
+  `tensorflow_datasets` opens. Bags with different topics, fields or image
+  sizes are refused before a LeRobot export starts encoding.
+- **Dataset license**: empty unless you set one, in the dataset's metadata
+  and in `publish`.
+- **`--downsample`** keeps a topic's last message when the new rate has a row
+  for it, so row counts can grow by one.
+- **The derivative transform** has no value for a topic's first message.
+- **Exit codes**: `qc`, `benchmark`, `contract check` and `diff` fail on
+  input that's missing or can't be read. `health` and `qc` exit 1 when
+  there is no bag; `benchmark --fail-on-regression` exits 2 without a
+  usable baseline.
+- **Time windows**: the start is included and the end isn't, except that a
+  window ending where the bag ends keeps the last message. The dashboard
+  shows seconds from the bag's start everywhere.
+- **Minimum versions**: polars 1.33, duckdb 1.2.2, pyarrow 16, mcap 1.4 and
+  typer 0.18. pip updates them with the upgrade; a project that pins an older
+  one has to move the pin. PyYAML is installed too.
+- **Extras**: `[watch]` and `[vision-openai]` still install, but aren't
+  needed. `watch` works out of the box, and image search runs on your
+  machine with `[vision]`.
+- **Image search**: every camera is indexed, with many more frames of a
+  fixed one. Run `resurrector index-frames BAG --force` for bags you
+  indexed before.
+
+### Dashboard
+
+- Statistics cover every message, 64-bit integers included, and count
+  infinite values apart from missing ones. Small topics are drawn exactly
+  as recorded, and a missing value is a gap in the line. The value at the
+  cursor is the one the bag recorded there, on a topic of any length.
+- Expressions count in 128 bits, in the Query cell, bridge filters and
+  `find_events`: a sum of clock times or a 64-bit counter times 16 is exact.
+  Where 128 bits might not hold the result, as in the product of a whole
+  column or a power of 3 and more, it is a float.
+- Values have as many digits as tell them apart: a latitude of 47.3977120
+  isn't 47.40. Tables keep every digit of a 64-bit counter or a clock, rows
+  1 ms apart have different times, a rate under 1 Hz isn't 0, and a
+  recording of 40 ms isn't 0.0 s long, on the command line too.
+- Times and lengths under 0.1 s have the digits they need: 0.0030s, not 0.00s.
+- Notebooks, cells and folders are kept in the browser, and can be renamed
+  and filtered. The Share link holds the notebook, and the command bar runs
+  what you type, arguments by name too, or names the one it can't use.
+- Small print in the notebook has a contrast of 4.5:1 or better.
+- The 3D view draws clouds, markers and the robot model where the bag's
+  transforms had them, z up. A cloud or marker recorded at another time than
+  the one shown says when, and is placed where it was then; a transform with
+  NaN in it is left out, and named. Markers made of points are
+  drawn (lines, triangles, dots, cubes, spheres, arrows), up to Max points.
+  It says what it can't place or draw, and why, and names transforms on topics
+  other than `/tf` and `/tf_static`, which it doesn't read. The last of 300 clouds of
+  2 MB shows in 0.3 s, was 7.7 s. Of a cloud, marker or transform message
+  that was cut short it draws what is there, and says so.
+- Explorer has Reset zoom, a topic filter and keyboard selection, and adds
+  a bookmark at the pointer (press B) or at a time you type. Sync tables
+  show every column, exact timestamps and where a value is held.
+- An export, a trim and a dataset export say which topics have no data and
+  why, which fields a table can't hold and what to use for them, whether
+  they replaced an earlier export or went beside one, and what was rounded.
+- Message definitions loaded or corrected on the page apply to the open
+  cells at once.
+- Search shows whole pictures, and a search cell keeps its lowest
+  similarity.
+- Datasets are made, filled and exported on the page: pick bags and topics
+  for a new version, and see what each version holds.
+- A topic of text shows its messages, in the notebook and the Explorer.
+- Plot lines break where a topic was silent, and so does a line around a
+  damaged part of a bag; the rest is drawn, and the Explorer's strip of
+  messages over time marks that part. A health finding's time opens a plot
+  of that moment.
+- Every point is at the time it was recorded, in overlays and with many fields
+  too. What is drawn in part says so: 7,500 of 30,000 points of a cloud, or
+  2,000 points for 20,002 messages.
+- Charts, tables, overlays, the bridge and the agent tools count the messages
+  that didn't decode, ones that were cut short included.
+- After a reload or Back, the Library search, both Compare pages and the
+  Explorer's scene and sync table are as you left them. A bag scanned in a
+  terminal is there when you come back to the page.
+- Derived series follow the zoom and can be removed. The Explorer's address
+  keeps the topic and the zoom, and a drag on the message ribbon zooms. A
+  zoom in value stays when you add a bookmark.
+- Method, tolerance and anchor can be set wherever topics are aligned: the
+  notebook's sync cell, whose table follows the cursor, the Explorer's Sync
+  tab, the export dialogs and a dataset's new version. The notebook syncs
+  camera topics too: with one as the anchor, a row per frame. The Sync tab
+  shows rows of the settings on screen only. The memory for a synced
+  table stops growing at 300,000 messages. The Library search is on the notebook too.
+- A page that can't load says why: the file moved, another program has the
+  index open, the dashboard stopped. Pages keep answering during a long
+  scan, export or explanation.
+- A scan says which bag it's on and can be stopped, and names each bag it
+  couldn't read with the reason. Bags appear as they are read, and a scan
+  reads only new and changed ones.
+- A bag that moved, was renamed and scanned again keeps its tags, notes,
+  dataset place and notebook. One that changed since its scan, or whose
+  file is gone, is marked in lists, search results and datasets. Bags with the same file name show their folder
+  too, and long lists have a filter.
+- A page left open while its bag was recorded again shows the new recording,
+  all of it, and keeps what you had typed or opened. A notebook and the
+  Explorer offer to scan it. A bookmark made in the earlier recording is
+  listed as such and stays off the new one's chart.
+- A page left open while the index was deleted and built again says so. It
+  never shows another recording under your bag's name.
+- An export or trim asks before it replaces a file. A trim of one topic
+  goes to the file you name.
+- An empty library offers a folder scan, an upload or a demo bag. Old
+  addresses lead to the new pages, and the pages fit a phone.
+- Compare keeps bags with the same file name apart, and works out the
+  difference from the recorded messages.
+- With `RESURRECTOR_ALLOWED_ROOTS` set, "Open in Jupyter" works and the
+  suggested output folders are ones the dashboard may write. An error about a
+  folder that isn't allowed gives the value that allows it.
+- Offsets, times and limits can be typed key by key, a minus sign and a
+  decimal point included. Search says which query its results answer.
+- When the AI summary can't be written, Explain and the report say why.
+  Only the bag's file name and the findings are sent.
+- Works offline: the fonts and the bridge viewer ship with the app.
+
+### Exports and datasets
+
+- RLDS exports hold one episode per bag and keep each field's type.
+- `bf.export` takes `sync_tolerance_ms` and `sync_anchor`, for a split too.
+  `resurrector export` and `dataset add-version` have `--sync-tolerance-ms`
+  and `--sync-anchor`, and the agent's `export` tool takes all three as `sync`.
+  A tolerance can be `"no limit"` everywhere. A synced export says which
+  method, tolerance and anchor it used. Time splits, and the bags of a
+  dataset version, share one anchor, and their RLDS or LeRobot datasets the
+  same fields and types.
+- A sync without a limit says how many rows show a topic's value from after
+  its last message or before its first, and how old it is.
+- `export --start` and `--end` export part of a bag. `--task` and
+  `--action-topic` set the LeRobot and RLDS fields; at least one other topic
+  has to be the observation. An action topic with data that an action has no
+  place for (a camera, a point cloud, a trajectory, a CAN frame), or without a
+  message, is refused with the reason; `--allow-any-action` exports it anyway.
+- A LeRobot dataset skips a bag with no messages and names it, and names the
+  fields with NaN or infinity in them.
+- LeRobot export and splits by time don't take the result of
+  `concatenate_bags`, and say what to use.
+- NumPy export of `concatenate_bags` with `downsample_hz` works.
+- `export_lerobot` makes a camera that is only in `action_topics` an
+  observation, as every other way to export does.
+- LeRobot lists text fields and topics without numbers as left out, and
+  refuses a rate over 240 with a camera before it reads the bag. What it says
+  about a split or a slice names the split, in seconds from the bag's start.
+- What is logged while several splits or bags are exported, overlaid, joined
+  or indexed for search starts with the split's or bag's name, and a note on
+  a column names its table.
+- `split_manifest.json` gives each time split's range in seconds from the
+  bag's start, also when a slice was split (`--start`, `bf.time_slice`), so
+  `bf.time_slice(start_sec, end_sec)` cuts the same rows out again.
+- A dataset version without bags, with an anchor its bags don't have, with
+  nothing to export or with metadata of the wrong type is refused when it's
+  made, and what will stop its export as things are is said. RLDS datasets carry
+  the description, license and citation.
+- 16-bit colour cameras keep their colours in JPEG, video, the dashboard and
+  reports.
+- A dataset version exports from any folder, also when its bags were added
+  with relative paths or have moved since the last scan.
+- `dataset delete`, `dataset export --overwrite` and
+  `--skip-undecodable`. Topics and bags are checked when you add a version.
+  A bag whose size or first megabyte changed since is refused, and one that
+  was only modified, or put there again, gets a warning.
+- Results, the dataset README and the Hub card say which topic each file
+  holds. `export --json` counts the messages that didn't decode.
+- Topics without fields (`std_msgs/Empty`) export, sync and play back.
+  uint64 values of 2**63 and more export as they are, and a synced table,
+  which rounds them, says so.
+- Every field a table leaves out is named, covariances included. LeRobot
+  names the fields whose whole numbers float32 rounds.
+- No command writes over the recording it reads. Options that write a
+  report, log or baseline refuse a recording's name, an exported table, the
+  index and the command's own input, and write the file whole or not at all.
+- `report` without `-o` takes a free name. `search-frames --save` keeps an
+  earlier search's folder unless you pass `--overwrite`.
+- Camera presets pick topics by message type, so any camera name works.
+- `publish --dry-run` lists the files it would upload. The card has a
+  loading example for each table. Local paths in it, and in any report saved
+  beside the data, become names. The quality grade is left out when a bag
+  isn't the one the dataset was made from.
+  Publishing again removes the files an earlier publish put there that the
+  dataset no longer has, and nothing else.
+- A full disk, Ctrl-C or `kill` ends an export with a message and leaves no
+  partial files. If a file can't be moved into place, the earlier export
+  comes back, after a `kill -9` or a power cut too. A video is read back
+  before it counts as written.
+- Several exports of one recording can write to one folder at the same time.
+- Arrays you add to an exported Zarr store stay when you export again, in
+  the store's own Zarr format, and consolidated metadata is made again. If
+  the rows are other ones than you made them for, the export says so and
+  needs `--overwrite`.
+
+### Bag files
+
+- ROS 1 `.bag` files are read in full with `[ros1]` or the `mcap` tool.
+  `.db3` files and folders convert through ROS 2, split and compressed ones
+  too. Without ROS 2, the error prints the `rosbags-convert` command that
+  converts yours.
+- `--decoders` with only your workspace's `.msg` files is enough when they
+  use `std_msgs/Header` or the plain `geometry_msgs` types: Resurrector has
+  those definitions. For any other type, the message names the package to
+  add.
+- MCAP files written without chunks (ROS 2's `fastwrite`) are read in
+  bounded memory.
+- A damaged bag is reported with the seconds it affects. `scan` indexes one
+  that reads in part, `list` and the dashboard mark it, and `info` and
+  `quicklook` show its topics and counts with the error. A read of some
+  topics of an uncompressed bag checks its checksums too. A missing message
+  or a changed time is found in bags without checksums as well. Where the
+  index or a chunk's header has wrong times, or none, reads go by the
+  messages' own; wrong ones are a warning, and `health` lists it. Files
+  without an index or statistics get the same checks.
+- A `.db3` that was cut off says so, with or without ROS 2.
+- Camera topics in a video codec (H.264, H.265) are refused with the reason.
+- Trimmed MCAP files start with the latest latched messages, so `/tf_static`
+  and maps work in the clip.
+- A field that your bag's definition adds to a standard type is in tables,
+  exports and `iter_messages()`. A topic recorded with more than one type
+  has each of them in `info`, `diff`, `contract` and `qc`.
+- `scan --full-hash` covers every file of a recording folder.
+- `health` judges a topic of several nodes, such as `/tf`, or of a node that
+  sends many messages at a time, by how many messages come: it tells a silence,
+  and when one of the nodes stops. Where the times look the same for lost
+  messages and for how a topic sends (most messages missing at random, every
+  third one missing, the same ones missing in every cycle), one warning names
+  both, with the share that would be missing. It costs one point at most.
+- `health` finds a rate that rose during the recording, slower stretches of
+  topics with uneven intervals, and header stamps that stand still or are
+  missing. What a slower stretch lacks counts as missing, unless the node sends
+  whenever it is done with something. A topic that ends 10 seconds before the
+  recording is an error and costs a point per percent of it. Messages that only
+  came late aren't counted as missing. It names the topics it can't judge, and
+  why, and says when a file has no checksums to find damage with. A file
+  without an index gets the same report as one with it.
+- Messages smaller or larger than usual, such as a list that is empty for a
+  while, are a warning in `health` and cost one point at most. The health of a
+  time slice notes a topic that is a quarter or more slower there than on
+  average.
+- `contract check` fails for a topic that stopped before the end of the
+  recording, if its average up to there is too low. `contract init` names what
+  health found in the good run.
+- A bag recorded with the `noRepeatedSchemas` storage option is decoded
+  like any other, and `trim` keeps its message definitions. A definition that
+  was in a damaged part isn't guessed: the topic says which seconds held it.
+- `diff` shows both rates of each topic, in its table and its JSON. A rate or a
+  message definition that only one of the bags has is a change, and a warning
+  in a folder's `qc`.
+- A recording in several files with one of them gone names it, in every
+  command, the agent tools and what is made from it: `export --json`, an
+  export's record, a dataset's README and card, a contract. It is an error in
+  the health report and a violation in `contract check`, so `qc`, `contract
+  check` and `benchmark` fail as gates, `diff` and `report --baseline` don't
+  compare it, no baseline is written from it, and the library and `list` mark
+  it and say which file. For a `.db3` folder the error has the `ros2 bag
+  reindex` command that makes the rest readable. Files copied without their
+  `metadata.yaml` get a warning when a number is skipped.
+- `export --json` has the export's `notes`, as the agent tool does.
+- A note about a dataset version's sync names the options of
+  `dataset add-version`, where they are set.
+
+### Bridge
+
+- Works with PlotJuggler 3.16 and later through Streaming > PlotJuggler
+  Bridge. Lists of up to 128 values are streamed.
+- `--play` starts playback at once. Seek takes seconds from the bag's
+  start, and play at the end starts over.
+- `bridge playback` plays `.bag` and `.db3` files too, and says when a bag
+  has no messages.
+- `--record` keeps each topic's QoS and publish times, and starts with the
+  latched messages. `--max-rate` is off unless you set it, leaves slower
+  topics whole and reports what it skips.
+- A client that connects late, or after a seek, gets the latched topics
+  (`/tf_static`, a map). ROS 1 topics show in PlotJuggler.
+- A filter names array values as the tables do (`position.0`).
+- Long filters are fast: one with 990 conditions takes 6 ms a message, was
+  250 ms.
+
+### Command line
+
+- One-line errors with what to do next. `RESURRECTOR_DEBUG=1` shows the
+  traceback. Piped output is never cut to the terminal's width.
+- `resurrector prune` removes bags that were moved or deleted from the
+  index. `list` says how many bags there are, marks those that are gone or
+  changed since their scan, says which ones a filter can't answer for, and
+  takes `--tag` and `--limit`. A bag's name is found in upper or lower case.
+- `scan`, `health`, `index-frames` and `watch` go on past a bag or folder
+  they can't read and name it. Ctrl+C stops a scan.
+- `scan` and `watch` open the index only while they write a bag, so they
+  run beside the dashboard. A command that finds the index busy waits up to
+  2 s for it.
+- A full disk, a damaged index and one made by a newer DuckDB are each
+  named, with what to do, in the CLI, `search()`, `doctor` and the
+  dashboard. A `--db` that doesn't exist is an error where one is needed,
+  and a file that is something else is refused. An index you may read but
+  not write can still be listed and searched.
+- An output file that can't be written is refused before the work starts. An
+  option that does nothing in a run is named, and an empty path (a variable
+  that isn't set) is an error, not the current folder. Topics joined with
+  commas get a hint to give each on its own.
+- `doctor` and each feature say when an extra is installed but doesn't load,
+  and why.
+- `watch` indexes the bags already in the folder, waits until a bag stops
+  changing, and tries again once a failed one changes.
+- `health` and `qc` print one line per topic and check, worst first, and
+  take `--ignore-topic`. Over many bags they say which one they are at.
+  `qc` reports true overlaps and gaps when one bag lies inside another.
+  Issues in `health --json` have `start_sec` and `end_sec`, errors first.
+- `explain` and `report` say when a topic starts, stops or goes silent, and
+  when a gap happened.
+- Paths and commands to copy print on one line.
+- `info` and `quicklook` take `--decoders`. `diff` lists the topics that
+  changed. `demo -o` takes a folder too.
+- `demo -o`, `bridge --record` and MCAP trims ask for a name that ends in
+  `.mcap`, so what they write opens again.
+- `RESURRECTOR_HOME` moves everything Resurrector stores.
+
+### Python
+
+- `~` works in every path. A slice is a full `BagFrame` with its own
+  counts, health report and exports.
+- `topic in bf`, `for topic in bf` and `len(bf)`.
+- The low-pass and integral transforms go on after a missing value.
+- `iter_synchronize(late_columns="add")` adds a field that starts late to
+  the later chunks. The default leaves it out with a warning.
+- `sync(boundary=...)` works on both engines. Columns of topics whose names
+  look alike get `_2`, `_3`.
+- `report.issues_by_check()` groups health issues, and new `HealthConfig`
+  settings tune the gap and rate checks.
+- `HealthConfig.ignore_topics` leaves topics out of the score.
+- `scan_path()` and `scan()` take `on_error=` and go on past a file they
+  can't read.
+- A reversed time range, an unknown sync option or a negative tolerance is
+  a `ValueError`. `ExplainResult.note` says why there's no AI summary.
+- `topics=` takes any collection of names: a list, a set, a NumPy array or
+  a Polars column. An empty one is a `ValueError`; leave it out for every topic.
+- NaN or a negative number where a limit goes, a count (`chunk_size`,
+  `max_points`, `every_n`, `top_k`, `limit`) that isn't a whole number, a
+  parameter an operation doesn't take and a seek outside the bag are a
+  `ValueError` too.
+  `time_slice(-5)` says that it's the whole bag: times count from its start.
+- The overlay of several bags keeps a field called `bag_label` or
+  `relative_t_sec`, as `@bag_label` and `@relative_t_sec`.
+- `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset
+  errors live in `resurrector.core.exceptions` and still import from
+  `core.dataset`.
+
 ### Install and setup
 
 - Install hints for optional extras (doctor, dashboard banners, error
@@ -74,63 +500,45 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   installed: the venv's own pip, `uv pip`, `uv add`, a `uv tool install`
   that keeps the tool's current extras, `pipx runpip`, uvx / `pipx run` /
   `uv run --with`, `pixi add`, or a Python-package install for the
-  desktop app. `resurrector export --list-presets` shows them too.
-- Commands the dashboard hands you to copy (`index-frames`,
-  `dataset add-version`, `demo`, `dashboard --decoders`) name this install
-  by full path and keep the dashboard's index, so they run when
-  `resurrector` isn't on PATH.
-- The .deb installs the command at `/usr/bin/resurrector`. If you
-  installed an earlier .deb with `sudo -E`, run
-  `sudo chown -R "$USER" ~/.resurrector` once; `resurrector doctor`
-  checks for this.
-- `resurrector doctor` suggests removing a second copy that shadows this
-  one on PATH, rather than reordering PATH.
-
-### Fixes
-
-- `scan`, `health`, `index-frames` and `watch` go on past a bag or folder
-  they can't read and name it. The dashboard's scan lists the bag too. A
-  locked folder such as a drive's `lost+found` isn't counted as a bag.
-- `watch` indexes the bags already in the folder when it starts, waits
-  until a bag stops changing before indexing it, and tries again a bag
-  that failed once it changes, so a bag being recorded is indexed when
-  it's done.
-- `bf.sync()` and synced HDF5 and Zarr exports keep a field that starts late
-  in a topic of over 1M messages. A CSV or Parquet export can't: it now
-  exits 1 and names the field, as it does without `--sync`.
-- `export` and `dataset export` print one line for every sync error.
-- An index stays readable when the first command that creates it is
-  killed before it finishes.
-- `health --format json` writes valid JSON when piped, whatever the
-  terminal width.
-- `resurrector.scan("~/recordings")` expands `~`.
-- One-line errors from `scan`, `--log-file`, the `dataset` commands,
-  `search-frames`, `index-frames` and an index that's locked or isn't one.
-- `search-frames` checks for indexed frames before loading CLIP.
-- `dataset add-version` checks bag paths, format and sync method before
-  storing the version.
-- The dashboard's Open in Jupyter button works when `RESURRECTOR_HOME` is
-  outside your home folder. `RESURRECTOR_ALLOWED_ROOTS` expands `~`, and
-  a relative entry such as `.` never opens the whole disk when the
-  dashboard or server runs in `/`.
+  desktop app.
+- Commands the dashboard hands you to copy name this install by full path
+  and keep the dashboard's index, so they run when `resurrector` isn't on
+  PATH.
+- The macOS app and the .deb start in about a second. The .deb runs on
+  Ubuntu 22.04 and Debian 12 or later and installs the command at
+  `/usr/bin/resurrector`. If you installed an earlier .deb with `sudo -E`,
+  run `sudo chown -R "$USER" ~/.resurrector` once.
+- The macOS app needs macOS 14 or later.
+- `resurrector doctor` passes on a fresh install, fails on a damaged
+  index, and suggests removing a second copy that shadows this one on PATH.
 - `resurrector demo` bags embed whole message definitions and QoS
-  profiles, so `mcap-ros2-support` and rosbags read them too. The next run
-  replaces an earlier sample.
+  profiles, so `mcap-ros2-support` and rosbags read them too.
 
-### API
+### Dashboard API
 
-- `scan_path()` and `scan()` take `on_error=` and skip a file or folder
-  they can't read instead of raising.
-- `iter_synchronize(late_columns="add")` adds a field that starts late to
-  the later chunks. The default leaves it out with a warning.
-- `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset
-  errors (`DatasetNotFoundError`, `DatasetExistsError`,
-  `InvalidDatasetVersionError`, `UnreadableBagError`) live in
-  `resurrector.core.exceptions` and still import from `core.dataset`.
-- Dashboard API: `/api/system/paths` adds `cli_command` and `cli_shell`;
-  capabilities add `install_note` and `restart_applies`; export presets
-  add `install_fixes`. Creating a dataset version with a missing bag or an
-  unknown format, sync method or field returns 400 (was 409 or 500).
+- `GET /api/bags` returns every match, with `X-Total-Count`; `limit` and
+  `offset` page through them. Bags have `label`, `missing`, `changed`,
+  `fingerprint` and `scored_by`, and `DELETE /api/bags/{id}` takes one out of
+  the index.
+- `POST /api/jobs/scan` scans in the background, with progress, cancel and
+  the number of `unchanged` bags. An index that can't be used is a 503.
+- Exports and trims answer 409 with `kind: output_in_use` when they would
+  replace another file; `overwrite` goes ahead. They return
+  `skipped_topics`, `fields_left_out`, `replaced`, `beside` and `notes`.
+- Health issues have `start_sec` and `end_sec` from the bag's start.
+- `/api/system/paths` adds `cli_command` and `cli_shell`; capabilities add
+  `install_note` and `restart_applies`; export presets add `install_fixes`.
+- `GET /api/bags/{id}/value` is the message a topic recorded nearest to a
+  time.
+- Answers name the index they came from in `X-Index-Id`. A request that
+  sends the ID of an earlier one gets a 409 with `kind: index_rebuilt`.
+- Bad input is a 400, 404 or 422 that names the value. So is a parameter,
+  a body field or a bridge command field that doesn't exist, with the name
+  it's closest to. A body field that is null counts as not given.
+- The scene routes take `t_sec`, seconds from the bag's start, and
+  `/scene/markers` takes `max_points`. Clouds and markers come with their
+  own `t_sec` and the `transforms` of that time. Exports take `sync_method`, and
+  `/api/bridge/start` takes `topics` and `loop`.
 
 ## [0.9.0] — 2026-11-25
 

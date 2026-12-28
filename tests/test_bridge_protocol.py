@@ -1,8 +1,12 @@
-"""Tests for the PlotJuggler-compatible message protocol."""
+"""Tests for the bridge's flat JSON messages."""
+
+import json
 
 import pytest
 
-from resurrector.bridge.protocol import flatten_to_plotjuggler, encode_status_message
+from resurrector.bridge.protocol import (
+    encode_message, encode_status_message, flatten_to_plotjuggler, stream_note,
+)
 
 
 class TestFlattenToPlotjuggler:
@@ -80,3 +84,33 @@ class TestEncodeStatusMessage:
         assert msg["state"] == "playing"
         assert msg["speed"] == 2.0
         assert msg["progress"] == 0.5
+
+
+class TestEncodeMessage:
+    def test_nan_and_infinity_are_valid_json(self):
+        # Would catch: json.dumps writing NaN, which a browser's JSON.parse
+        # rejects, so one unused effort field hid a robot's every joint.
+        text = encode_message("/js", {"position": [1.5, float("nan")], "effort": float("inf")}, 1.0)
+        assert json.loads(text, parse_constant=pytest.fail) == {
+            "timestamp": 1.0, "/js/position/0": 1.5, "/js/position/1": None, "/js/effort": None,
+        }
+
+    def test_lists_up_to_128_values_are_streamed(self):
+        # Would catch: the old limit of 20, which left a 29-joint robot's
+        # /joint_states with a timestamp and nothing else (BRG-06).
+        flat = json.loads(encode_message("/js", {"position": [0.5] * 128, "ranges": [0.5] * 129}, 1.0))
+        assert "/js/position/127" in flat
+        assert not any(k.startswith("/js/ranges") for k in flat)
+
+
+class TestStreamNote:
+    def test_names_what_is_left_out(self):
+        note = stream_note({"header": {"frame_id": "f"}, "angle_min": 0.1, "ranges": [0.5] * 720})
+        assert note == "Left out: ranges (720 numbers)."
+
+    def test_says_when_nothing_is_left(self):
+        assert stream_note({"data": "hello"}).startswith("No numbers to plot.")
+        assert "decoded" in stream_note({"_unparsed": True})
+
+    def test_says_nothing_when_everything_is_streamed(self):
+        assert stream_note({"header": {"frame_id": "f"}, "x": 1.0, "position": [0.5] * 29}) == ""

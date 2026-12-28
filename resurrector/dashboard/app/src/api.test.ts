@@ -37,7 +37,7 @@ describe('ApiError message extraction', () => {
     expect(e.message).toBe('Not in playback mode')
   })
 
-  it('JSON-stringifies array details instead of producing [object Object]', () => {
+  it('names the value and what is wrong with it instead of producing [object Object]', () => {
     // This is the 422 validation-error shape that triggered the
     // original "play: [object Object]" toast bug.
     const e = new ApiError(422, {
@@ -45,8 +45,7 @@ describe('ApiError message extraction', () => {
         { type: 'missing', loc: ['query', 'request'], msg: 'Field required' },
       ],
     }, 'fallback')
-    expect(e.message).not.toBe('[object Object]')
-    expect(e.message).toContain('missing')
+    expect(e.message).toBe('request: Field required')
   })
 
   it('returns the raw string when detail is itself a string', () => {

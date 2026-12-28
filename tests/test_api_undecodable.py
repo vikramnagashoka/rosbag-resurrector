@@ -8,10 +8,12 @@ that reads fields answers 422 ``undecodable_topics`` until then.
 from __future__ import annotations
 
 import importlib
+import shutil
 
 import pytest
 from fastapi.testclient import TestClient
 
+from resurrector.core import paths
 from resurrector.ingest import custom_decoders
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
@@ -50,7 +52,7 @@ def test_lists_undecodable_topics(setup):
         "undecodable": [{
             "topic": "/gizmo",
             "message_type": "acme_msgs/msg/Gizmo",
-            "reason": "the bag has only a ros2idl definition of it",
+            "reason": "the bag has only a ros2idl definition of it", "loadable": True, "damaged": False,
         }],
         "loaded_paths": [],
     }
@@ -63,7 +65,7 @@ def test_reading_fields_is_a_422_naming_the_topic(setup):
     detail = r.json()["detail"]
     assert detail["code"] == "undecodable_topics"
     assert detail["topics"][0]["topic"] == "/gizmo"
-    assert "notice above the notebook" in detail["message"]
+    assert "at the top of the bag's notebook" in detail["message"]
     r = client.get(f"/api/bags/{bag_id}/sync", params={"topics": "/gizmo,/widget"})
     assert r.status_code == 422, r.text
     assert client.get(f"/api/bags/{bag_id}/topics/widget").status_code == 200
@@ -78,7 +80,7 @@ def test_export_422_then_skip(setup):
     r = client.post(f"/api/bags/{bag_id}/export",
                     params={"output_dir": str(out), "skip_undecodable": "true"})
     assert r.status_code == 200, r.text
-    assert sorted(p.name for p in out.iterdir()) == ["widget.parquet"]
+    assert [p.name for p in out.glob("[!.]*")] == ["widget.parquet"]
 
 
 def test_load_a_msg_folder(setup):
@@ -93,6 +95,41 @@ def test_load_a_msg_folder(setup):
     assert "x" in r.json()["columns"]
 
 
+@pytest.mark.parametrize("path, names", [
+    ("topics/gizmo?layout=series", lambda r: r["series"]),
+    ("topics/gizmo?max_points=4", lambda r: r["columns"]),
+    ("topics/gizmo", lambda r: r["columns"]),
+    ("stats?topic=/gizmo", lambda r: [f["name"] for f in r["fields"]]),
+    ("value?topic=/gizmo&t_sec=0", lambda r: r["values"]),
+    ("sync?topics=/gizmo,/widget", lambda r: [c.removeprefix("gizmo__") for c in r["columns"]]),
+], ids=["series", "points", "rows", "stats", "value", "sync"])
+def test_a_corrected_definition_is_read_with(setup, path, names):
+    """Would catch: a plot, statistics or a synced table from the .msg that was loaded before."""
+    client, bag_id, msg_dir, _ = setup
+    msg = msg_dir / "acme_msgs" / "msg" / "Gizmo.msg"
+
+    def read(field: str) -> set[str]:
+        msg.write_text(f"std_msgs/Header header\nfloat64 {field}\nint32 n\n")
+        assert client.post("/api/decoders", json={"path": str(msg_dir)}).status_code == 200
+        r = client.get(f"/api/bags/{bag_id}/{path}")
+        assert r.status_code == 200, r.text
+        return {"torque", "speed"} & set(names(r.json()))
+
+    assert read("torque") == {"torque"}
+    assert read("speed") == {"speed"}
+
+
+def test_loading_definitions_makes_a_page_read_its_bags_again(setup):
+    """Would catch: cells that kept "can't decode" after "/gizmo decodes now."."""
+    client, bag_id, msg_dir, _ = setup
+    before = client.get("/api/bags").json()[0]["file"]
+    assert client.get("/api/bags").json()[0]["file"] == before
+    client.post("/api/decoders", json={"path": str(msg_dir)})
+    after = client.get("/api/bags").json()[0]
+    assert after["file"] != before and not after["changed"]
+    assert client.get(f"/api/bags/{bag_id}/topics/gizmo?layout=series").json()["file"] == after["file"]
+
+
 @pytest.mark.parametrize("make, status, text", [
     (lambda t: t / "nowhere", 404, "No such file or folder"),
     (lambda t: (t / "empty").mkdir() or t / "empty", 400, "No .msg files"),
@@ -105,6 +142,19 @@ def test_bad_paths(setup, make, status, text):
     assert r.status_code == status, r.text
     assert text in r.json()["detail"]
     assert custom_decoders.loaded_paths() == []
+
+
+def test_definitions_installed_with_ros_need_no_permission(setup, tmp_path_factory, monkeypatch):
+    """Would catch: a 403 for /opt/ros/<distro>/share, where ROS's own packages keep theirs."""
+    client, bag_id, msg_dir, _ = setup
+    ros = tmp_path_factory.mktemp("opt") / "ros"
+    shutil.copytree(msg_dir, ros / "humble" / "share")
+    r = client.post("/api/decoders", json={"path": str(ros / "humble" / "share")})
+    assert r.status_code == 403  # outside the roots, and not where ROS is installed
+    monkeypatch.setattr(paths, "ROS_INSTALL_ROOT", ros)
+    r = client.post("/api/decoders", json={"path": str(ros / "humble" / "share")})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/bags/{bag_id}/decoders").json()["undecodable"] == []
 
 
 def test_python_file_is_never_run(setup):

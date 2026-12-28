@@ -24,27 +24,40 @@ APP_NAME="RosBag Resurrector"
 
 echo "=== Building macOS DMG: ${DMG_NAME} ==="
 
-# Check that the binary exists
-if [ ! -f "$DIST_DIR/resurrector" ]; then
-    echo "Error: $DIST_DIR/resurrector not found."
+# Check that PyInstaller's app folder exists
+BUILT="$DIST_DIR/resurrector.app"
+if [ ! -x "$BUILT/Contents/MacOS/resurrector" ]; then
+    echo "Error: $BUILT not found."
     echo "Build it first, on macOS: make -C packaging build-base (from the repo root)."
     exit 1
 fi
 
-# Create a temporary .app bundle structure
 APP_DIR="$DIST_DIR/${APP_NAME}.app"
-mkdir -p "$APP_DIR/Contents/MacOS"
-mkdir -p "$APP_DIR/Contents/Resources"
+rm -rf "$APP_DIR"
+cp -R "$BUILT" "$APP_DIR"  # -R keeps the links between Frameworks and Resources
 
-# Copy binary
-cp "$DIST_DIR/resurrector" "$APP_DIR/Contents/MacOS/resurrector"
-chmod +x "$APP_DIR/Contents/MacOS/resurrector"
+# The app can't run on a macOS older than any of its libraries was built for.
+# pip picks those (numpy's needs macOS 14 today), so read it from the files.
+MIN_MACOS="$(find "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" -type f -print0 \
+    | { xargs -0 otool -l 2>/dev/null || true; } \
+    | awk '$1 == "cmd" { cmd = $2 }
+           cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
+           cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }' \
+    | sort -t. -k1,1n -k2,2n | tail -n 1)"
+if [ -z "$MIN_MACOS" ]; then
+    echo "Error: otool found no macOS version in $APP_DIR. Install Apple's command line tools: xcode-select --install"
+    exit 1
+fi
+echo "Needs macOS $MIN_MACOS or later"
 
-# Copy Info.plist
-cp "$SCRIPT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
-# Replace version placeholder
-sed -i '' "s/__VERSION__/${VERSION}/g" "$APP_DIR/Contents/Info.plist" 2>/dev/null || \
-    sed -i "s/__VERSION__/${VERSION}/g" "$APP_DIR/Contents/Info.plist"
+sed -e "s/__VERSION__/${VERSION}/g" -e "s/__MIN_MACOS__/${MIN_MACOS}/g" \
+    "$SCRIPT_DIR/Info.plist" > "$APP_DIR/Contents/Info.plist"
+
+# Sign the finished bundle, because the new Info.plist broke the signature
+# PyInstaller made. "-" is an ad hoc signature: no certificate, and macOS
+# still asks the user to allow the app, but it isn't reported as damaged.
+codesign --force --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
 # Create DMG. create-dmg refuses to overwrite its output, so a rebuild
 # would stop here.
@@ -69,7 +82,7 @@ fi
 
 echo "=== DMG created: $DIST_DIR/${DMG_NAME}.dmg ==="
 echo ""
-echo "To code-sign (optional, requires Apple Developer ID):"
+echo "To sign it with an Apple Developer ID instead of ad hoc (optional):"
 echo "  codesign --deep --force --sign 'Developer ID Application: Your Name' \"$APP_DIR\""
 echo ""
 echo "To notarize (optional):"

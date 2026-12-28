@@ -2,7 +2,7 @@
 // install_note, then the restart line where restarting helps.
 
 import { afterEach, describe, expect, it } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { Capability } from '../api'
 import { DESKTOP_APP_NOTE, UV_TOOL_UPGRADE_NOTE } from '../exportPresetFixtures'
 import { InstallBanner, RESTART_LINE } from './InstallBanner'
@@ -56,5 +56,24 @@ describe('InstallBanner', () => {
     // tool's uv pip install still needs one.
     render(<InstallBanner capability={vision({ ...UV_TOOL_FALLBACK, restart_applies: true })} />)
     expect(linesAfterCommand(UV_TOOL_FALLBACK.install_command)).toEqual([UV_TOOL_FALLBACK.install_note, RESTART_LINE])
+  })
+
+  it('selects the command and names the keys when nothing can be copied', async () => {
+    // Would catch: the Copy button throwing over plain http from another
+    // machine, where navigator.clipboard is undefined, and staying "Copy".
+    render(<InstallBanner capability={vision({})} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    expect(await screen.findByRole('button', { name: /^Press (⌘C|Ctrl\+C)$/ })).toBeTruthy()
+    expect(window.getSelection()!.toString()).toContain('pip install')
+  })
+
+  it('shows directions as text with a link, without a Copy button', () => {
+    // Would catch: "Install ROS 2 (which provides rclpy). See https://..."
+    // offered as a command to paste into a shell.
+    render(<InstallBanner capability={vision({
+      install_command: 'Install ROS 2 (which provides rclpy). See https://docs.ros.org/en/jazzy/Installation.html',
+    })} />)
+    expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull()
+    expect(screen.getByRole('link').getAttribute('href')).toBe('https://docs.ros.org/en/jazzy/Installation.html')
   })
 })

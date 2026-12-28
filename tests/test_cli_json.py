@@ -13,6 +13,7 @@ quicklook, export, report and dataset list had no --json at all.
 from __future__ import annotations
 
 import json
+import shutil
 import os
 import re
 import subprocess
@@ -208,15 +209,45 @@ GOLDEN = Path(__file__).parent / "fixtures" / "golden_0_9_0"
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 
 
+def _same_shape(a, b) -> bool:
+    """Whether ``a`` has ``b``'s keys, in order, and types. Items of a list
+    must each look like some item of the other's; null fits anything."""
+    if a is None or b is None:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(_same_shape(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return all(any(_same_shape(x, y) for y in b) for x in a)
+    return True
+
+
 def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     """``text`` is what 0.9.0 wrote for ``name`` (tests/fixtures/golden_0_9_0/,
     captured by running the v0.9.0 CLI on the same demo bags; paths shown
     as <BAGS> and <TMP>). Byte for byte, except that the last digits of a
     float may differ by platform: then every non-number byte must still
-    match, and every number must match in type and to 1e-9."""
+    match, and every number must match in type and to 1e-9.
+
+    What 0.9.0 got wrong is corrected in the saved files. In 0.10.0: rates
+    counted one interval too many (21.1 Hz for 20.85) and were rounded twice
+    in a message (20.9), and health measured
+    gaps against the average rate, which the gaps themselves bring down, so
+    it found 12 of 18 missing camera frames, reported a gap twice (as a rate
+    drop too), didn't say that a lidar lost 8 of 20 messages, an error, and
+    said nothing of a topic without messages; health's issues had no
+    start_sec and end_sec; and diff didn't give both rates of every topic
+    (``shared_topics``). After such a fix, run with
+    RR_UPDATE_GOLDEN=1: it saves the new values, and fails if a key, the
+    order of keys or a type changed."""
     got = text.replace(str(bags["root"]), "<BAGS>").replace(str(tmp_path), "<TMP>")
     want = (GOLDEN / f"{name}.json").read_text()
     if got == want:
+        return
+    if os.environ.get("RR_UPDATE_GOLDEN"):
+        assert _same_shape(json.loads(got), json.loads(want)), f"{name}: the JSON's shape changed since 0.9.0"
+        (GOLDEN / f"{name}.json").write_text(got)
         return
     assert _NUMBER.sub("#", got) == _NUMBER.sub("#", want), f"{name}: the JSON's shape or text changed since 0.9.0"
 
@@ -265,11 +296,17 @@ def test_health_json_is_format_json_on_one_code_path(bags, tmp_path):
     assert run("health", bags["b"], "--json", via_json).exit_code == 0
     assert via_format.read_bytes() == via_json.read_bytes()
     assert run("health", bags["b"], "--format", "json").stdout == run("health", bags["b"], "--json", "-").stdout
-    rep = BagFrame(bags["b"]).health_report()
+    bf = BagFrame(bags["b"])
+    rep, t0 = bf.health_report(), bf.metadata.start_time_ns
+    assert any(i.start_time_ns for i in rep.issues)
     expected = {str(bags["b"]): {
         "score": rep.score,
         "issues": [{"check": i.check_name, "severity": i.severity.value, "message": i.message,
-                    "topic": i.topic, "start_time": i.start_time_sec} for i in rep.issues],
+                    "topic": i.topic, "start_time": i.start_time_sec,
+                    # Would catch: only epoch seconds, which no command's --start takes.
+                    "start_sec": None if i.start_time_ns is None else round((i.start_time_ns - t0) / 1e9, 9),
+                    "end_sec": None if i.end_time_ns is None else round((i.end_time_ns - t0) / 1e9, 9)}
+                   for i in rep.issues],
         "recommendations": rep.recommendations,
         "topic_scores": {k: v.score for k, v in rep.topic_scores.items()},
     }}
@@ -310,9 +347,13 @@ def test_health_json_and_output_together_is_a_usage_error(bags, tmp_path):
     assert "not both" in r.stderr
 
 
-def test_file_that_cant_be_written_is_one_line(bags, tmp_path):
-    # Would catch: a traceback for a --json path in a folder that doesn't exist.
-    r = run("info", bags["a"], "--json", tmp_path / "no" / "such" / "dir" / "x.json")
+def test_file_that_cant_be_written_is_one_line(bags, tmp_path, monkeypatch):
+    # Would catch: a traceback for a disk that is full by the time the JSON is written.
+    def full(*a, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("resurrector.cli.jsonout.write_whole", full)
+    r = run("info", bags["a"], "--json", tmp_path / "x.json")
     assert r.exit_code == 1
     assert "Traceback" not in r.output
     assert len(r.stderr.strip().splitlines()) == 1 and "Can't write" in r.stderr
@@ -449,9 +490,7 @@ def test_every_json_option_routes_stdout():
         "qc", "diff", "benchmark", "contract check",
     ]
     if "agent" in getattr(group, "commands", {}):
-        # #46's `resurrector agent status --json`, listed here so #46 doesn't
-        # edit this file (a squash merge after this one would conflict).
-        expected.append("agent status")
+        expected.extend(("agent skills", "agent status"))
     assert sorted(found) == sorted(expected)
 
 
@@ -474,6 +513,42 @@ def test_tool_null_list_flag_stays_null(bags):
     # `--topics null` is "no topics given", not a list holding null.
     r = run("tool", "health_check", "--bag", bags["a"], "--topics", "null")
     assert r.exit_code == 0, r.stdout
+
+
+def test_tool_flags_with_an_equals_sign_keep_the_value(bags, tmp_path):
+    # Would catch: `--bag=my-run.mcap` looking for my_run.mcap, and
+    # `--start=-1` refused as "not a number", because the dashes of the
+    # whole token turned into underscores.
+    bag = tmp_path / "my-run.mcap"
+    shutil.copy(bags["a"], bag)
+    r = run("tool", "bag_summary", f"--bag={bag}")
+    assert r.exit_code == 0, r.stdout
+    from resurrector.cli.main import _parse_tool_args
+    assert _parse_tool_args(["--max-points=5", "--start=-1", "--topic=/a-b"]) == {
+        "max_points": 5, "start": -1, "topic": "/a-b"}
+
+
+def test_tool_text_that_looks_like_a_number_stays_text(bags, tmp_path):
+    # Would catch: a folder named 2026 refused with "Input should be a valid string".
+    folder = tmp_path / "2026"
+    folder.mkdir()
+    shutil.copy(bags["a"], folder / "a.mcap")
+    from resurrector.agent.tools import REGISTRY
+    from resurrector.cli.main import _parse_tool_args
+    fn = REGISTRY["find_bags"].fn
+    assert _parse_tool_args(["--path", "2026", "--query", "true", "--limit", "3"], fn) == {
+        "path": "2026", "query": "true", "limit": 3}
+    assert _parse_tool_args(["--path", "null"], fn) == {"path": None}
+    r = run("tool", "read_series", "--bag", bags["a"], "--topic", "/imu/data", "--fields", "1")
+    assert "valid string" not in r.stdout
+
+
+def test_tool_name_value_without_dashes_names_the_fix(bags):
+    # Would catch: `tool bag_summary bag=run.mcap` answered with
+    # `--bag bag=run.mcap`, which fails when pasted.
+    r = run("tool", "read_series", f"bag={bags['a']}", "topic=/imu/data")
+    hint = json.loads(r.stdout)["error"]["hint"]
+    assert f"--bag={bags['a']} --topic=/imu/data" in hint
 
 
 def test_benchmark_update_baseline_still_prints_json(bags, tmp_path):
@@ -530,6 +605,21 @@ def many(tmp_path_factory):
 
 
 @pytest.mark.parametrize("name", ["info", "quicklook"])
+def test_full_reports_do_not_depend_on_disk_cache(name, many, tmp_path, monkeypatch):
+    """A writable report destination does not imply a writable cache or a reliable file change time."""
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: None)
+    monkeypatch.setattr(tools.AgentCache, "put", lambda *args: None)
+    report = tmp_path / "report.json"
+    r = run(name, many, "--json", report)
+    assert r.exit_code == 0, r.exception
+    data = json.loads(report.read_text())
+    assert len(data["topics"]) == data["topics_total"] == 240
+    assert all(t["health_score"] is not None for t in data["topics"])
+    if name == "quicklook":
+        assert len(data["issues"]) == data["issues_total"] == 240
+
+
+@pytest.mark.parametrize("name", ["info", "quicklook"])
 def test_tool_payloads_fit_the_budget_as_printed(name, many):
     # Would catch: the budget measured compact while --json - prints indent 2
     # (24-32% more), so a 240-topic quicklook printed past 24,576 bytes.
@@ -559,6 +649,27 @@ def test_small_budget_holds_and_keeps_the_real_totals(name, many, monkeypatch):
         assert trimmed["issues"] == {"total": payload["issues_total"], "kept": len(payload["issues"])}
 
 
+@pytest.mark.parametrize("name", ["info", "quicklook"])
+@pytest.mark.parametrize("length", [170, 230, 260, 290])
+def test_small_budget_holds_whatever_the_path_is_called(name, length, tmp_path_factory, monkeypatch):
+    # Would catch: a result that can't be cut further printed with indent 2
+    # past its budget (3,004 B of 3,000), which came and went with the length
+    # of the bag's path. (Past 300 characters, the path in the four commands
+    # the result names is most of an eighth of the default budget.)
+    base = tmp_path_factory.mktemp("d")
+    bag = base / ("p" * (length - len(str(base / "x" / "many.mcap")) + 1)) / "many.mcap"
+    assert len(str(bag)) == length
+    bag.parent.mkdir()
+    _many_topic_bag(bag)
+    # The commands in the hints: the same length on every machine.
+    monkeypatch.setattr("resurrector.core.invocation.self_command", lambda: ["/home/me/.venv/bin/resurrector"])
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "3000")
+    r = run(name, bag, "--json", "-")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["topics_total"] == 240
+    assert len(r.stdout.encode()) <= 3000
+
+
 def test_quicklook_issues_hint_names_bounded_follow_ups(many):
     # Would catch: the hint sending agents to `health --json -`, which prints
     # every issue (186 KB on this bag), and the hint itself cut at 200 chars.
@@ -567,6 +678,25 @@ def test_quicklook_issues_hint_names_bounded_follow_ups(many):
     hint = payload["issues_hint"]
     assert "tool health_check --bag" in hint and "--topics TOPIC" in hint
     assert "--json health.json" in hint and "--json -" not in hint and not hint.endswith("...")
+
+
+def test_hints_name_a_file_that_starts_with_a_dash_in_full(many, bags, tmp_path, monkeypatch):
+    # Would catch: "No such option '-m'" from the command that a hint gave; and a hint that
+    # sends you to the report file for the baseline's topics, of which it lists 30 too.
+    from resurrector.core.invocation import command_line
+
+    monkeypatch.chdir(tmp_path)
+    here = tmp_path / "-many.mcap"
+    here.write_bytes(many.read_bytes())
+    quicklook = json.loads(run("quicklook", "./-many.mcap", "--json", "-").stdout)
+    report = json.loads(run("report", "./-many.mcap", "--baseline", bags["a"], "-o", "r.html", "--json", "-").stdout)
+    one_topic = command_line("tool", "health_check", "--bag", str(here), "--topics", "TOPIC")
+    assert one_topic in quicklook["issues_hint"] and one_topic in report["health_issues_hint"]
+    assert command_line("health", str(here), "--json", "health.json") in quicklook["issues_hint"]
+    assert report["diff"]["topics_added_total"] == 240
+    assert command_line("diff", str(bags["a"]), str(here), "--json", "diff.json") in report["diff"]["topics_added_hint"]
+    said = run("diff", bags["a"], here, "--json", "diff.json")
+    assert said.exit_code == 0 and len(json.loads((tmp_path / "diff.json").read_text())["topics_added"]) == 240
 
 
 def test_report_json_is_capped_with_totals(many, tmp_path):
@@ -580,11 +710,16 @@ def test_report_json_is_capped_with_totals(many, tmp_path):
     assert len(r.stdout.encode()) <= budget.DEFAULT_MAX_BYTES
     p = json.loads(r.stdout)
     assert p["topics_total"] == 240 and len(p["topics"]) == REPORT_JSON_CAP and "topics_hint" in p
-    assert p["health_issues_total"] == 480 and len(p["health_issues"]) == REPORT_JSON_CAP
+    assert p["health_issues_total"] == 240 and len(p["health_issues"]) == REPORT_JSON_CAP  # one gap per topic
     assert p["health_issues"][0]["severity"] == "error" and "tool health_check" in p["health_issues_hint"]
     assert p["probable_cause_reasons_total"] == 240 and len(p["probable_cause_reasons"]) == REPORT_JSON_CAP
     # The report file keeps everything.
     assert (tmp_path / "r.html").read_text().count("time_gaps") >= 240
+    # Would catch: "probable_cause": "known", which names no cause (AGT-26).
+    assert "ap of " in p["probable_cause"] and p["probable_cause_certainty"] == "known"
+    said = " ".join(r.stderr.split()) if "probable cause" in r.stderr else " ".join(
+        run("report", many, "-o", tmp_path / "r.html").stdout.split())
+    assert "probable cause: /" in said and "(certainty: known)" in said
 
 
 @pytest.mark.parametrize("flags,says", [
@@ -615,6 +750,38 @@ def test_report_and_explain_window_refuse_an_empty_window(bags, tmp_path):
         assert err["code"] == "invalid_arguments" and says in err["message"]
 
 
+@pytest.mark.parametrize("filename", [
+    "train/imu_data.parquet", "split_manifest.json", ".resurrector-export.json",
+])
+def test_export_refuses_a_summary_over_its_own_files(filename, bags, tmp_path):
+    out = tmp_path / "tables"
+    result = run("export", bags["a"], "-t", "/imu/data", "-o", out, "--split", "train=1",
+                 "--json", out / filename, "--overwrite")
+    assert result.exit_code != 0 and "conflicts with the export" in result.output
+    assert not out.exists() or not list(out.iterdir())
+
+
+@pytest.mark.parametrize("target", ["table", "hardlink", "source"])
+def test_export_refuses_a_summary_over_an_earlier_table(bags, tmp_path, target):
+    out = tmp_path / "tables"
+    assert run("export", bags["a"], "-t", "/imu/data", "-o", out).exit_code == 0
+    imu = out / "imu_data.parquet"
+    before = imu.read_bytes()
+    source = Path(bags["a"])
+    original = source.read_bytes()
+    dest = imu
+    if target == "hardlink":
+        dest = tmp_path / "alias.json"
+        dest.hardlink_to(imu)
+    elif target == "source":
+        dest = source
+    result = run("export", bags["a"], "-t", "/joint_states", "-o", out, "--json", dest)
+    reason = {"source": "is a recording", "table": "is a file of an export", "hardlink": "holds data, not text"}[target]
+    assert result.exit_code != 0 and reason in result.output
+    assert source.read_bytes() == original
+    assert imu.read_bytes() == before and not (out / "joint_states.parquet").exists()
+
+
 def test_export_json_lists_only_this_runs_files(bags, tmp_path):
     # Would catch: the summary listing (and summing) everything already in
     # the output folder: other files, and earlier runs into ./export.
@@ -625,5 +792,8 @@ def test_export_json_lists_only_this_runs_files(bags, tmp_path):
     first = json.loads(run("export", bags["a"], "-t", "/imu/data", "-o", out, "--json", "-").stdout)
     assert [f["file"] for f in first["files"]] == ["imu_data.parquet"] and first["files_total"] == 1
     assert first["bytes"] == (out / "imu_data.parquet").stat().st_size
-    second = json.loads(run("export", bags["a"], "-t", "/joint_states", "-o", out, "--json", "-").stdout)
+    second = json.loads(run("export", bags["a"], "-t", "/joint_states", "-o", out, "--overwrite",
+                            "--json", "-").stdout)
     assert [f["file"] for f in second["files"]] == ["joint_states.parquet"]
+    assert sorted(p.name for p in out.iterdir() if p.name[0] != ".") == [
+        "imu_data.parquet", "joint_states.parquet", "notes.txt", "old"]

@@ -16,17 +16,89 @@ clutters the response shape.
 """
 from __future__ import annotations
 
+import importlib
+import os
 import platform
 import shutil
 from dataclasses import dataclass
+from importlib.util import find_spec
+from types import ModuleType
 from typing import Any
 
+from resurrector.core.exceptions import MissingExtraError
+from resurrector.core.paths import ROS_INSTALL_ROOT
 
-ROS2_INSTALL = (
-    "Install ROS 2 (which provides rclpy). See "
-    "https://docs.ros.org/en/jazzy/Installation.html"
-)
+ROS2_INSTALL_DOCS = "https://docs.ros.org/en/jazzy/Installation.html"
+ROS2_INSTALL = f"Install ROS 2 (which provides rclpy). See {ROS2_INSTALL_DOCS}"
 MCAP_RELEASES = "https://github.com/foxglove/mcap/releases"
+
+
+def import_problem(name: str) -> str | None:
+    """Why the package ``name`` can't be imported, or None if it can. One that
+    is there may still fail, with any exception: a system library it needs is
+    missing, or it was built for another Python. Installing it again won't help."""
+    try:
+        importlib.import_module(name)
+    except ModuleNotFoundError as e:
+        if e.name == name:
+            return f"{name} not installed"
+        why = e
+    except Exception as e:
+        why = e
+    else:
+        return None
+    return f"{name} is installed, but fails to load: {(str(why).splitlines() or [type(why).__name__])[0]}"
+
+
+def load_extra(name: str, extra: str, feature: str, needs: str = "") -> ModuleType:
+    """The package ``name`` of the extra ``extra``.
+
+    Raises:
+        MissingExtraError: It isn't installed.
+        ImportError: It is, and fails to load.
+    """
+    if problem := import_problem(name):
+        if problem.endswith("not installed"):
+            raise MissingExtraError(extra, feature, needs)
+        raise ImportError(f"{feature} can't run: {problem}")
+    return importlib.import_module(name)
+
+
+def sourced_ros_distro() -> str | None:
+    """The ROS 2 this shell has sourced, e.g. "humble", or None. ROS_DISTRO
+    alone doesn't tell: the ros:* Docker images set it without sourcing."""
+    return os.environ.get("ROS_DISTRO") if os.environ.get("AMENT_PREFIX_PATH") else None
+
+
+def ros2_setup_script() -> str | None:
+    """The ``setup.bash`` to source for live mode: of the newest ROS 2 under
+    /opt/ros, or None when there is none or this shell has ROS sourced."""
+    if sourced_ros_distro():
+        return None
+    found = sorted(ROS_INSTALL_ROOT.glob("*/share/rclpy"))
+    return str(found[-1].parent.parent / "setup.bash") if found else None
+
+
+# A frozen copy holds its own Python, which a sourced ROS 2 doesn't reach.
+FROZEN_ROS2_FIX = (
+    "{name} can't load ROS 2's Python packages. In a shell with ROS 2 sourced, run "
+    "`python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-resurrector`, "
+    "then use ~/resurrector-venv/bin/resurrector for live mode."
+)
+
+
+def ros2_fix() -> dict[str, Any]:
+    """How to get rclpy here: source an installed ROS 2, else install it.
+    Not the [bridge-live] extra: pip can't install rclpy."""
+    from resurrector.core import invocation
+    if invocation.install_kind() == "frozen":
+        return {"install_command": FROZEN_ROS2_FIX.format(name=invocation.frozen_name()), "restart_applies": False}
+    setup = ros2_setup_script()
+    if setup is None:
+        return {"install_command": ROS2_INSTALL}
+    return {"install_command": f"source {setup}",
+            "install_note": "ROS 2 is installed but not sourced. Run this, then start Resurrector again "
+                            "from the same shell."}
 
 
 @dataclass(frozen=True)
@@ -62,25 +134,16 @@ class Capability:
 
 
 def _vision_available() -> bool:
-    """True if either the local CLIP backend or the OpenAI backend is importable."""
-    try:
-        import sentence_transformers  # noqa: F401
-        return True
-    except ImportError:
-        pass
-    try:
-        import openai  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    """CLIP search needs sentence-transformers.
+
+    Presence-only: importing it pulls in torch, several seconds in which the
+    dashboard would answer nothing, and every page load asks.
+    """
+    return find_spec("sentence_transformers") is not None
 
 
 def _bridge_live_available() -> bool:
-    try:
-        import rclpy  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return import_problem("rclpy") is None
 
 
 def _all_exports_available() -> bool:
@@ -112,17 +175,24 @@ def _all_exports_description() -> str:
 
 
 def _ros1_convert_available() -> bool:
-    """Converting ROS 1 ``.bag`` to MCAP needs the ``mcap`` CLI binary."""
-    return shutil.which("mcap") is not None
+    """Converting ROS 1 ``.bag`` to MCAP needs the ``mcap`` CLI binary, or
+    ``rosbags`` from the ``[ros1]`` extra."""
+    return shutil.which("mcap") is not None or find_spec("rosbags") is not None
 
 
-def _ros1_convert_install() -> dict[str, str]:
-    """Homebrew on macOS (or wherever brew is); elsewhere the release
-    download, which has no one-line command.
+def ros1_convert_install() -> dict[str, Any]:
+    """How to get a ``.bag`` converter: the ``[ros1]`` extra, except in the
+    desktop app, which can't load extras.
+
+    There it's the ``mcap`` CLI: Homebrew on macOS (or wherever brew is);
+    elsewhere the release download, which has no one-line command.
 
     No ``# macOS`` after the command: interactive zsh passes ``#`` and what
     follows to brew as formula names.
     """
+    from resurrector.core import invocation
+    if invocation.install_kind() != "frozen":
+        return _extra("ros1")
     if platform.system() == "Darwin" or shutil.which("brew"):
         return {"install_command": "brew install mcap",
                 "install_note": f"Or download the mcap CLI from {MCAP_RELEASES}"}
@@ -131,20 +201,12 @@ def _ros1_convert_install() -> dict[str, str]:
 
 def _publish_available() -> bool:
     """Publishing to the HuggingFace Hub needs huggingface_hub."""
-    try:
-        import huggingface_hub  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return find_spec("huggingface_hub") is not None
 
 
 def _copilot_available() -> bool:
     """The 'Ask your bag' copilot needs the anthropic SDK."""
-    try:
-        import anthropic  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return find_spec("anthropic") is not None
 
 
 def _lerobot_available() -> bool:
@@ -194,15 +256,14 @@ def get_capabilities() -> dict[str, Capability]:
         Capability(
             name="bridge_live",
             available=_bridge_live_available(),
-            # Not the [bridge-live] extra: pip can't install a working rclpy.
-            install_command=ROS2_INSTALL,
             description="Record / relay topics from a running ROS 2 system in real time",
+            **ros2_fix(),
         ),
         Capability(
             name="ros1_convert",
             available=_ros1_convert_available(),
-            description="Auto-convert ROS 1 .bag files to MCAP during scan",
-            **_ros1_convert_install(),
+            description="Open ROS 1 .bag files (converted to MCAP on first use)",
+            **ros1_convert_install(),
         ),
         Capability(
             name="all_exports",

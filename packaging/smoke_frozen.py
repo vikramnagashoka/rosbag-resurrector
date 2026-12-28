@@ -1,6 +1,6 @@
 """Smoke-test a built resurrector executable (the DMG / .deb binary) as an agent host uses it.
 
-    python packaging/smoke_frozen.py dist/macos/resurrector
+    python packaging/smoke_frozen.py dist/ubuntu/resurrector/resurrector
 
 1. Starts ``<exe> mcp`` and speaks raw JSON-RPC over its stdio, the way a
    host does: ``initialize``, ``tools/list``, ``prompts/list`` and a
@@ -8,8 +8,8 @@
 2. Runs ``<exe> agent install --print --for claude`` in an empty folder: it
    must name every shipped skill and write nothing.
 
-Prints the time to the ``initialize`` reply (a onefile binary unpacks itself
-first, so this is the cold start a host's startup timeout has to cover).
+Prints the time to the ``initialize`` reply, which a host's startup timeout
+has to cover.
 Needs a Python with resurrector installed, only to write the sample bag.
 Exit status 1 on any failure.
 """

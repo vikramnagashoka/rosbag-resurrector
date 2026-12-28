@@ -14,6 +14,7 @@ What the MCP path adds on top of ``tools.call``::
            client can't elicit              -> run the tool; it returns undecodable_topics
                                                with the three choices and the call behind each
            selected topics all decodable    -> run the tool
+           none of the choices can help     -> run the tool; it says what is wrong
            otherwise                        -> ask the user: load_definitions / health_only / stop
       -> wrapper (async)
            per-call context: progress hook + cancel flag
@@ -35,6 +36,7 @@ import base64
 import contextlib
 import contextvars
 import dataclasses
+import errno
 import functools
 import inspect
 import json
@@ -47,12 +49,13 @@ import time
 import traceback
 import unicodedata
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, Field
 
 from resurrector.agent import budget, tools
-from resurrector.core.paths import ALLOWED_ROOTS_ENV
+from resurrector.core.exceptions import COPY_AGAIN
+from resurrector.core.paths import resolve_allowed_roots
 
 logger = logging.getLogger("resurrector.agent.server")
 
@@ -60,10 +63,12 @@ INSTRUCTIONS = """\
 Resurrector reads ROS 2 bags (MCAP): summaries, health checks, statistics, \
 event search, time-aligned tables, camera frames and ML exports.
 - Start with find_bags (to locate bags) or bag_summary (one bag).
-- Outputs are bounded in size. When a result says truncated, narrow the time \
-window or the field list, or use export to get everything in a file.
+- Outputs are bounded in size. A list x that was cut has x_total, \
+x_truncated and x_hint, which names the argument that gets the rest. export \
+writes everything to a file. notes says what was rounded, skipped or left out.
 - Times are seconds from the bag's first message (start_utc in bag_summary \
-gives the wall-clock start).
+gives the wall-clock start). A window holds the messages from start up to, but \
+not at, end; one that ends at the bag's end keeps the last message.
 - If a tool reports undecodable_topics, find the folder of .msg definitions \
 (in the workspace, or ask the user) and call load_definitions, or make the \
 call in follow_up.health_only.
@@ -93,6 +98,7 @@ IMAGE_ATTACH_MAX_BYTES = 256 * 1024
 GET_FRAME_MCP_NOTE = ("Over MCP the frame is also attached to this result as an image, so there is no "
                       "need to open the file.")
 
+HTTP_PATH = "/mcp"  # where `resurrector mcp --http` serves
 SKILLS_DIR = Path(__file__).with_name("skills")
 SKILL_PREFIX = "resurrector-"
 _PROMPT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -124,7 +130,7 @@ class DecoderChoice(BaseModel):
 
     choice: Literal["load_definitions", "health_only", "stop"] = Field(
         description="load_definitions: read the .msg files in path and go on. health_only: go on "
-                    "without these topics (the health checks still cover them). stop: end the call.",
+                    "without these topics. stop: end the call.",
     )
     path: str | None = Field(
         default=None,
@@ -136,17 +142,28 @@ def _undecodable_for(name: str, args: dict[str, Any], ctx: tools.AgentContext):
     """``(undecodable topics among the call's selection, bag path, the selection)``.
 
     Mirrors the tool's own check, so the question is asked exactly when the
-    tool would refuse. export's selection defaults to every topic. Raises
-    whatever opening the bag raises; callers leave those errors to the tool
-    body.
+    tool would refuse. export's selection defaults to every topic, or every
+    one its preset takes. Raises whatever opening the bag raises; callers
+    leave those errors to the tool body.
     """
+    from resurrector.core.exceptions import UndecodableTopicError
+
     tools.refresh_decoders(ctx)
     bf = tools._open_bag(args["bag"])
-    selected = [args["topic"]] if DECODER_TOOLS[name] == "topic" else list(args.get("topics") or bf.topic_names)
-    if name == "export" and args.get("skip_undecodable"):
-        return [], bf.path, selected
-    if not set(selected) <= set(bf.topic_names):
-        return [], bf.path, selected  # the tool reports not_found
+    if DECODER_TOOLS[name] == "topic":
+        selected = [args["topic"]]
+        tools._topic_info(bf, args["topic"])
+    elif name == "sync_topics":
+        selected, _ = tools._sync_inputs(bf, args["topics"], args["method"], args["tolerance_ms"], args["anchor"])
+        if args["anchor"] is not None and args["anchor"] not in selected:
+            return [], bf.path, selected  # the tool reports the anchor error
+    else:
+        if args["skip_undecodable"] or args["topics"] == []:
+            return [], bf.path, []
+        try:
+            _, selected, _ = tools._export_inputs(bf, args["topics"], args["format"], args["preset"], args["sync"])
+        except UndecodableTopicError as e:  # the anchor alone prevents a sync
+            return e.topics, bf.path, [t.topic for t in e.topics]
     return bf.undecodable_topics(selected), bf.path, selected
 
 
@@ -192,8 +209,9 @@ def _one_line(text: Any) -> str:
     return budget.clip_strings("".join(out))
 
 
-def _question(name: str, bag: Path, und: list) -> str:
-    """The 0.9.0 dashboard wording, for an elicitation form. Same text every round."""
+def _question(name: str, bag: Path, und: list, follow_up: dict[str, Any]) -> str:
+    """The 0.9.0 dashboard wording, for an elicitation form. Same text every round.
+    ``follow_up`` is the error's: the call behind each choice."""
     n = len(und)
     it, its = ("it", "its") if n == 1 else ("them", "their")
     clip = _one_line
@@ -201,17 +219,27 @@ def _question(name: str, bag: Path, und: list) -> str:
     lines += [f"  {clip(u.topic)}  {clip(u.message_type)}: {clip(u.reason)}" for u in und[:QUESTION_TOPIC_CAP]]
     if n > QUESTION_TOPIC_CAP:
         lines.append(f"  and {n - QUESTION_TOPIC_CAP} more")
-    lines.append(
-        f"Resurrector has no decoder for {'this message type' if n == 1 else 'these message types'}, so {name} "
-        f"can't read {its} fields. Point it at a folder of .msg files under your home folder (your ROS "
-        f"workspace's src/, e.g. ~/ros2_ws/src; a folder elsewhere must first be added to "
-        f"{ALLOWED_ROOTS_ENV}) to decode {it}, or keep going with health only: the health checks still "
-        f"cover {it}."
-    )
-    health_only = {"export": f"export the other topics without {it}",
-                   "sync_topics": f"sync the other topics without {it}"}.get(name, f"skip {name}; get {its} health check")
-    lines.append(f"load_definitions: load the folder in path, then go on. health_only: {health_only}. "
-                 f"stop: end this call.")
+    loadable, damaged = any(u.loadable for u in und), any(u.damaged for u in und)
+    if damaged:
+        lines.append(COPY_AGAIN)
+    if loadable:
+        lines.append(
+            f"Resurrector has no decoder for {'this message type' if n == 1 else 'these message types'}, so {name} "
+            f"can't read {its} fields. Point it at a folder of .msg files (your ROS workspace's src/, e.g. "
+            f"~/ros2_ws/src) to decode {it}"
+            f"{'' if damaged else f', or keep going with health only: the health checks still cover {it}'}."
+        )
+        folders = ", ".join(dict.fromkeys(clip(str(r)) for r in resolve_allowed_roots())) or "none"
+        lines.append(f"The folder has to be in one this server may read: {folders}. For another: {tools._allow_hint()}")
+    else:
+        lines.append(f"{name} can't read {its} fields, and no definitions can help with that.")
+    choices = ["load_definitions: load the folder in path, then go on."] if loadable else []
+    if instead := follow_up.get("health_only"):
+        checked = "the health check of the others" if damaged else f"{its} health check"
+        choices.append({"export": f"health_only: export the other topics without {it}.",
+                        "sync_topics": f"health_only: sync the other topics without {it}."}.get(
+                            instead["tool"], f"health_only: skip {name}; get {checked}."))
+    lines.append(" ".join([*choices, "stop: end this call."]))
     return "\n".join(lines)
 
 
@@ -229,22 +257,26 @@ def _decoder_resolver(name: str, ctx: tools.AgentContext):
     from mcp.server.mcpserver import Context
     from mcp.server.mcpserver.resolve import Elicit
 
-    arg_names = ["bag", DECODER_TOOLS[name]] + (["skip_undecodable"] if name == "export" else [])
+    # The follow-up depends on the anchor too (nested in sync for export).
+    arg_names = inspect.signature(tools.REGISTRY[name].fn).parameters
 
     def check_decoders(mcp_context, **args):
         if not _can_elicit(mcp_context):
             return None
         try:
-            und, bag, _ = _undecodable_for(name, args, ctx)
+            und, bag, selected = _undecodable_for(name, args, ctx)
         except Exception as e:  # noqa: BLE001 - path, bag and topic errors are the tool's to report
             logger.debug("%s: decoder check skipped: %s", name, e)
             return None
         if not und:
             return None
+        about = tools._undecodable_error(und, call=(name, args), selected=selected).data
+        if about["choices"] == ["stop"]:
+            return None
         state = _CALL_STATE.get(None)
         if state is not None:
             state["asked"] = True
-        return Elicit(_question(name, bag, und), DecoderChoice)
+        return Elicit(_question(name, bag, und, about["follow_up"]), DecoderChoice)
 
     params = [inspect.Parameter("mcp_context", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Context)]
     params += [inspect.Parameter(a, inspect.Parameter.KEYWORD_ONLY) for a in arg_names]
@@ -259,10 +291,8 @@ def _decoder_resolver(name: str, ctx: tools.AgentContext):
 # own without showing the question, so the error can't say the user saw it.
 NO_ANSWER_HINT = (
     "Hosts that can't show a question (headless runs such as claude -p or codex exec) answer cancel or "
-    "decline on their own, so this may not be the user's answer. Go on as if no one was asked: find the "
-    ".msg files in the workspace (<package>/msg/<Type>.msg; ask the user if there are none) and call "
-    "follow_up.load_definitions with their folder, then retry; or call follow_up.health_only to go on "
-    "without these topics. If the user did turn the question down, tell them which topics can't be "
+    "decline on their own, so this may not be the user's answer. Go on as if no one was asked. {hint} "
+    "If the user did turn the question down, tell them which topics can't be "
     "decoded instead."
 )
 
@@ -275,15 +305,15 @@ def _refusal(name: str, args: dict, ctx: tools.AgentContext, choice: str | None,
     came back with no pick.
     """
     try:
-        und, _, _ = _undecodable_for(name, args, ctx)
+        und, _, selected = _undecodable_for(name, args, ctx)
     except Exception:  # noqa: BLE001
-        und = []
-    err = tools._undecodable_error(und, call=(name, args)).to_dict() if und else {
+        und, selected = [], []
+    err = tools._undecodable_error(und, call=(name, args), selected=selected).to_dict() if und else {
         "error": {"code": "undecodable_topics", "choices": list(tools.UNDECODABLE_CHOICES)}}
     body = err["error"]
     body["message"] = message
     if hint:
-        body["hint"] = hint
+        body["hint"] = hint.replace("{hint}", body.get("hint", ""))
     if choice is not None:
         body["user_choice"] = choice
     body.update(extra)
@@ -294,16 +324,18 @@ def _health_summary(bag: str, topics: list[str], ctx: tools.AgentContext) -> dic
     h = tools.call("health_check", {"bag": bag, "topics": topics[:tools.UNDECODABLE_CAP]}, ctx)
     if "error" in h:
         return {"error": h["error"]}
-    return {"score": h["score"], "topic_scores": h["topic_scores"], "issues": h["issues"][:10],
-            "issues_total": h["issues_total"]}
+    out = {"score": h["score"], "topic_scores": h["topic_scores"]}
+    budget.put_list(out, "issues", h["issues"], 10, "Call health_check(topics=[...]) for all of them.")
+    out["issues_total"] = h["issues_total"]
+    return out
 
 
-def _with_note(result: dict[str, Any], **fields: Any) -> dict[str, Any]:
-    """Add MCP-side fields to a finished result and keep it inside the budget."""
+def _with_note(name: str, result: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """Add MCP-side fields to tool ``name``'s finished result and keep it inside the budget."""
     if "error" in result:
         result["error"].update(fields)
         return result
-    return budget.finalize({**result, **fields})
+    return budget.finalize({**result, **fields}, hint=tools.REGISTRY[name].trim_hint)
 
 
 def typed_path(text: str) -> str:
@@ -341,15 +373,17 @@ def _load_then_call(name: str, args: dict, ctx: tools.AgentContext, path: str | 
                                       f"{loaded['error']['message']}")
         loaded["error"]["user_choice"] = "load_definitions"
         return loaded
-    info = {"path": loaded["path"], "loaded_total": loaded["loaded_total"]}
+    info = {"path": loaded["path"], "loaded_types_total": loaded["loaded_types_total"]}
     result = tools.call(name, args, ctx)
     err = result.get("error")
     if err and err.get("code") == "undecodable_topics":
-        still = ", ".join(t["topic"] for t in err.get("topics", [])[:10])
-        err["message"] = (f"Loaded {loaded['loaded_total']} message type(s) from {loaded['path']}, but {still} "
+        named = [t["topic"] for t in err.get("topics", [])[:10]]
+        more = err.get("topics_total", len(err.get("topics", []))) - len(named)
+        still = ", ".join(named) + (f" and {more} more" if more else "")
+        err["message"] = (f"Loaded {loaded['loaded_types_total']} message type(s) from {loaded['path']}, but {still} "
                           f"still can't be decoded: the folder has no definition for their types.")
-        return _with_note(result, user_choice="load_definitions", definitions_loaded=info)
-    return _with_note(result, definitions_loaded=info)
+        return _with_note(name, result, user_choice="load_definitions", definitions_loaded=info)
+    return _with_note(name, result, definitions_loaded=info)
 
 
 def _health_only(name: str, args: dict, ctx: tools.AgentContext) -> dict[str, Any]:
@@ -359,37 +393,35 @@ def _health_only(name: str, args: dict, ctx: tools.AgentContext) -> dict[str, An
         und, selected = [], []
     if not und:
         return tools.call(name, args, ctx)
-    names = [u.topic for u in und]
+    names, checked = [u.topic for u in und], [u.topic for u in und if not u.damaged]
     shown = ", ".join(budget.clip_strings(names[:10])) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
-    skipped = {"skipped_undecodable": budget.clip_strings(names[:tools.UNDECODABLE_CAP])}
-    if len(names) > tools.UNDECODABLE_CAP:
-        skipped["skipped_undecodable_total"] = len(names)
+    skipped: dict[str, Any] = {}
+    budget.put_list(skipped, "skipped_undecodable", budget.clip_strings(names), tools.UNDECODABLE_CAP,
+                    "bag_summary(offset=...) marks every such topic with decodable: false.")
     note = "Left out the topics in skipped_undecodable: no message definition, and the user chose health only."
-    # export's selection defaults to every topic; with nothing decodable in it,
-    # there is nothing to export: same answer as a single-topic tool.
-    if name == "export" and not set(selected) <= set(names):
-        return _with_note(tools.call(name, {**args, "skip_undecodable": True}, ctx), **skipped, note=note)
+    # Execute the same follow-up the question described and a headless client gets.
+    follow = tools._undecodable_follow_up(name, args, und, selected).get("health_only")
+    if follow and follow["tool"] in ("export", "sync_topics"):
+        return _with_note(name, tools.call(name, follow["args"], ctx), **skipped, note=note)
+    anchor = tools.anchor_of(args)
+    if anchor in names:
+        return _refusal(name, args, ctx, "health_only",
+                        f"The user chose health only, but the anchor {_one_line(anchor)} is one of the topics "
+                        f"that can't be decoded, so it can't set the rows; {name} didn't run.",
+                        hint=f"Call {name} again with a decodable anchor, or none (the topic with the most messages).",
+                        health=_health_summary(args["bag"], checked, ctx))
     if name == "sync_topics":
-        anchor = args.get("anchor")
-        rest = [t for t in selected if t not in set(names)]
-        if anchor in names:
-            return _refusal(name, args, ctx, "health_only",
-                            f"The user chose health only, but the anchor {_one_line(anchor)} is one of the topics "
-                            f"that can't be decoded, so it can't set the rows; {name} didn't run.",
-                            hint="Call sync_topics again with a decodable anchor, or none (the fastest topic).")
-        if len(rest) < 2:
-            return _refusal(name, args, ctx, "health_only",
-                            f"The user chose health only, which leaves {len(rest)} decodable topic(s); "
-                            f"sync_topics needs two, so it didn't run.",
-                            health=_health_summary(args["bag"], names, ctx))
-        return _with_note(tools.call(name, {**args, "topics": rest}, ctx), **skipped, note=note)
+        return _refusal(name, args, ctx, "health_only",
+                        f"The user chose health only, which leaves {len(set(selected) - set(names))} decodable topic(s); "
+                        f"sync_topics needs two, so it didn't run.",
+                        health=_health_summary(args["bag"], checked, ctx))
     what = ("nothing it would export can be decoded, so it exported nothing" if name == "export"
             else f"{name} didn't read {'it' if len(names) == 1 else 'them'}")
     return _refusal(name, args, ctx, "health_only",
                     f"{shown} can't be decoded and the user chose health only; {what}. The health check is "
                     f"in health.",
                     hint="Report the health check, or ask the user for .msg definitions later.",
-                    health=_health_summary(args["bag"], names, ctx))
+                    health=_health_summary(args["bag"], checked, ctx))
 
 
 def _run_tool(name: str, args: dict, ctx: tools.AgentContext, choice) -> dict[str, Any]:
@@ -527,7 +559,8 @@ def _wrapper(spec: tools.ToolSpec, ctx: tools.AgentContext):
         except anyio.get_cancelled_exc_class():
             call_ctx.cancel.set()  # the worker stops at its next tick, and logs the cancel
             raise
-        return _tool_result(result, image)
+        # Image and decoder notes can push a finished tool result over its limit.
+        return _tool_result(budget.enforce(result, wrote=not spec.read_only), image)
 
     params = list(inspect.signature(spec.fn).parameters.values())
     params.append(inspect.Parameter("mcp_context", inspect.Parameter.KEYWORD_ONLY, annotation=Context))
@@ -572,6 +605,11 @@ def _server_class():
                 return _error_result("invalid_arguments",
                                      "; ".join(f"{k}: Unexpected keyword argument" for k in unexpected),
                                      f"{name} takes {params}. Its input schema lists them.")
+            if spec is not None:
+                try:
+                    arguments = tools.given(spec, arguments)
+                except tools.ToolError as e:
+                    return _error_result(e.code, e.message, f"The {name} tool's input schema lists its arguments.")
             state = {"asked": False, "started": False}
             token = _CALL_STATE.set(state)
             started = time.monotonic()
@@ -638,7 +676,8 @@ def _server_class():
                        "(the answer time counts against the host's tool timeout); it didn't run")
             logger.warning("%s", text)
             err = tools.ToolError("cancelled", "Cancelled by the agent host while the question about "
-                                               "undecodable topics was waiting for the user's answer.").to_dict()
+                                               "undecodable topics was waiting for the user's answer.",
+                                  hint="Make the call again if it is still needed.").to_dict()
             tools._log_call(self.agent_ctx, name, dict(arguments), err, seconds, 0, 0, cancelled=True,
                             fix_timeout_sec=fix)
 
@@ -670,8 +709,7 @@ def parse_skill(text: str) -> tuple[dict[str, Any], str]:
 
     Reads the YAML subset skills use: ``key: value`` (plain or quoted),
     block scalars (``>``, ``|``, with ``-``), and one level of nested keys
-    (``metadata:``). PyYAML isn't a dependency. Raises ``ValueError``
-    without frontmatter.
+    (``metadata:``). Raises ``ValueError`` without frontmatter.
     """
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -818,9 +856,24 @@ def _shell_instructions(out_dir) -> str:
 
 def build_server(out_dir: str | None = None, skills_dir: Path = SKILLS_DIR):
     """Build the MCPServer: every registered tool, and a prompt per skill."""
+    from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
     from mcp_types import ToolAnnotations
 
     from resurrector import __version__
+
+    class ToolMetadata(FuncMetadata):
+        def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+            # Keep support for hosts that stringify arrays and objects. Never
+            # turn a string into null (e.g. run_qc would skip a contract named
+            # "null"), or reinterpret a valid text argument as a container.
+            parsed = super().pre_parse_json(data)
+            for key, value in data.items():
+                if not isinstance(value, str):
+                    continue
+                annotation = self.arg_model.model_fields[key].annotation
+                if parsed[key] is None or annotation is str or str in get_args(annotation):
+                    parsed[key] = value
+            return parsed
 
     ctx = tools.make_context(out_dir, surface="mcp")
     server = _server_class()(
@@ -846,7 +899,9 @@ def build_server(out_dir: str | None = None, skills_dir: Path = SKILLS_DIR):
             ),
         )
         # call_tool refuses other keys; say so in the schema hosts show the model.
-        server._tool_manager.get_tool(spec.name).parameters["additionalProperties"] = False
+        registered = server._tool_manager.get_tool(spec.name)
+        registered.parameters["additionalProperties"] = False
+        registered.fn_metadata = ToolMetadata(**registered.fn_metadata.model_dump())
     for skill in load_skill_prompts(skills_dir):
         server.add_prompt(_prompt(skill))
     return server
@@ -909,8 +964,42 @@ def _on_sigint(signum, frame) -> None:
     threading.Thread(target=finish, name="resurrector-sigint", daemon=True).start()
 
 
+def _can_listen(port: int) -> OSError | None:
+    """None when 127.0.0.1:``port`` is free, else what binding it raised."""
+    import socket
+
+    # Not only a bind: with SO_REUSEADDR macOS lets 127.0.0.1:8765 be bound next to another program's 0.0.0.0:8765.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            return OSError(errno.EADDRINUSE, "Address already in use")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if os.name != "nt":  # as the server binds: a port that only just closed is free (Windows means share it)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError as e:
+            return e
+    return None
+
+
+def port_problem(port: int) -> str | None:
+    """Why ``mcp --http`` can't listen on ``port``, with a port that is free; None when it can."""
+    e = _can_listen(port)
+    if e is None:
+        return None
+    what = "is in use" if e.errno == errno.EADDRINUSE else f"can't be opened ({e.strerror or e})"
+    free = next((p for p in range(max(port, 1023) + 1, min(max(port, 1023) + 101, 65536)) if _can_listen(p) is None),
+                None)
+    return f"Port {port} {what}. Try --port {free}." if free else f"Port {port} {what}. Pass another --port."
+
+
 def run(out_dir: str | None = None, http: bool = False, port: int = 8765) -> None:
-    """Serve over stdio, or over streamable HTTP on 127.0.0.1 with Host/Origin checks."""
+    """Serve over stdio, or over streamable HTTP on 127.0.0.1 with Host/Origin checks.
+
+    HTTP prints its address (which ends in ``/mcp``) to stderr. Callers
+    check :func:`port_problem` first.
+    """
     with quiet_stdout():
         server = build_server(out_dir)
     if not http:
@@ -931,6 +1020,8 @@ def run(out_dir: str | None = None, http: bool = False, port: int = 8765) -> Non
         allowed_hosts=hosts,
         allowed_origins=[f"http://{h}" for h in hosts],
     )
+    print(f"MCP endpoint: http://127.0.0.1:{port}{HTTP_PATH}", file=sys.stderr, flush=True)
     anyio.run(functools.partial(
-        server.run_streamable_http_async, host="127.0.0.1", port=port, transport_security=security,
+        server.run_streamable_http_async, host="127.0.0.1", port=port, streamable_http_path=HTTP_PATH,
+        transport_security=security,
     ))

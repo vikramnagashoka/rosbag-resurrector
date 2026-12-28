@@ -303,7 +303,10 @@ def test_vision_install_hint_comes_from_capabilities(client, monkeypatch):
     status = client.get("/api/search/index-status").json()
     assert (status["install_command"], status["install_note"]) == (cap.install_command, cap.install_note)
 
-    monkeypatch.setitem(sys.modules, "resurrector.core.vision", None)
+    from resurrector.ingest.indexer import BagIndex
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    monkeypatch.setattr(BagIndex, "count_frame_embeddings", lambda self, *args: 3)
     r = client.get("/api/search/frames", params={"q": "a robot arm"})
     assert r.status_code == 503, r.text
     detail = r.json()["detail"]

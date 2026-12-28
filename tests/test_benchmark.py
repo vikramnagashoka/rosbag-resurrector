@@ -24,10 +24,12 @@ from resurrector.core.benchmark import (
     UnknownMetricError,
     capture_baseline,
     compute_metrics,
+    load_baseline,
     load_specs,
     run_benchmark,
     _evaluate,
 )
+from resurrector.core.exceptions import BenchmarkFileError
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 
 
@@ -79,6 +81,15 @@ class TestComputeMetrics:
         with pytest.raises(UnknownMetricError):
             compute_metrics(bag, ["mean:/imu/data:not_a_column"])
 
+    def test_the_columns_there_are_end_with_how_many_more(self, tmp_path):
+        """Would catch: 12 of 20 columns listed as if they were all."""
+        from tests.fixtures.typed_bag import write_typed_bag
+        names = [f"f{i:02d}" for i in range(20)]
+        wide = write_typed_bag(tmp_path / "w.mcap", {"/w": ("robot_msgs/msg/W", "".join(f"float64 {n}\n" for n in names))},
+                               [(i, "/w", dict.fromkeys(names, 1.0)) for i in range(3)])
+        with pytest.raises(UnknownMetricError, match=r"Available: timestamp_ns, f00.* and 9 more"):
+            compute_metrics(wide, ["mean:/w:nope"])
+
     def test_malformed_metric_id_raises(self, bag):
         with pytest.raises(UnknownMetricError):
             compute_metrics(bag, ["frobnicate"])
@@ -90,6 +101,22 @@ class TestComputeMetrics:
 
 
 class TestEvaluate:
+    @pytest.mark.parametrize("direction,sign", [("lower_is_better", 1), ("higher_is_better", -1), ("stable", -1)])
+    def test_one_tick_past_the_limit(self, direction, sign):
+        from resurrector.cli.main import _regression
+
+        spec = MetricSpec("max:/arm:ticks", tolerance=0.1, direction=direction)
+        before = 10**18
+        limit = before + sign * (before // 10)
+        assert not _evaluate(spec, limit, before).regressed
+        result = _evaluate(spec, limit + sign, before)
+        assert result.regressed
+        assert (">+10%" if sign > 0 else "<-10%") in _regression(result)
+
+    def test_an_old_float_baseline_cannot_round_the_next_tick(self):
+        result = _evaluate(MetricSpec("max:/arm:ticks", tolerance=0), 2**53 + 1, float(2**53))
+        assert result.regressed and result.delta == 1
+
     def test_lower_is_better_regresses_when_up(self):
         spec = MetricSpec("latency", "lower_is_better", 0.1)
         check = _evaluate(spec, current=120.0, baseline=100.0)  # +20%
@@ -110,6 +137,14 @@ class TestEvaluate:
         assert _evaluate(spec, 120.0, 100.0).regressed
         assert _evaluate(spec, 80.0, 100.0).regressed
         assert not _evaluate(spec, 105.0, 100.0).regressed  # within 10%
+
+    def test_a_report_is_json_whatever_the_tolerance(self):
+        """Would catch: Infinity, which only Python reads as JSON."""
+        check = _evaluate(MetricSpec("duration", tolerance=float("inf")), 2.0, 1.0).to_dict()
+        assert check["tolerance"] == "no limit" and json.dumps(check, allow_nan=False)
+        ticks = _evaluate(MetricSpec("max:/arm:ticks", tolerance=float("inf")), 2**63 + 1, 2**63)
+        assert not ticks.regressed and ticks.delta == 1
+        assert json.loads(json.dumps(ticks.to_dict(), allow_nan=False))["tolerance"] == "no limit"
 
     def test_tolerance_boundary(self):
         spec = MetricSpec("x", "lower_is_better", 0.10)
@@ -190,3 +225,114 @@ class TestLoadSpecs:
         p.write_text(json.dumps([{"name": "x", "direction": "sideways"}]))
         with pytest.raises(ValueError):
             load_specs(p)
+
+    @pytest.mark.parametrize("text,says", [
+        ("", "not valid JSON"),
+        ("[]", "it lists no metrics, so nothing would be checked"),
+        ('{"health_score": 1}', "must be a JSON list"),
+        ('["health_score"]', 'each metric needs a "name"'),
+        ('[{"metric": "health_score"}]', 'each metric needs a "name"'),
+        ('[{"name": "health_score", "tolerance": "10%"}]', "tolerance '10%' isn't a fraction"),
+        ('[{"name": "health_score", "tolerance": -1}]', "tolerance -1 isn't a fraction"),
+        ('[{"name": "health_score", "tolerance": NaN}]', "tolerance nan isn't a fraction"),
+    ])
+    def test_a_spec_that_cant_be_used_names_the_problem(self, tmp_dir, text, says):
+        # Would catch: KeyError and TypeError tracebacks, a NaN tolerance no
+        # change exceeds, and a list with no metrics passing every bag.
+        p = tmp_dir / "m.json"
+        p.write_text(text)
+        with pytest.raises(BenchmarkFileError) as e:
+            load_specs(p)
+        assert says in str(e.value) and str(p) in str(e.value)
+
+    @pytest.mark.parametrize("text", ["[1]", '{"duration": "10"}', '{"duration": NaN}', '{"duration": true}', "{"])
+    def test_a_baseline_that_cant_be_used(self, tmp_dir, text):
+        # Would catch: a NaN baseline, which nothing regresses from.
+        p = tmp_dir / "b.json"
+        p.write_text(text)
+        with pytest.raises(BenchmarkFileError):
+            load_baseline(p)
+
+
+class TestValuesThatDontCompare:
+    def test_nan_is_a_regression(self):
+        # Would catch: a metric that is NaN in the candidate (a column of
+        # NaNs) passing, because NaN > tolerance is false.
+        assert _evaluate(MetricSpec("x", "stable", 0.1), float("nan"), 1.0).regressed
+
+    @pytest.mark.parametrize("direction,better,worse", [("higher_is_better", 5.0, -5.0), ("lower_is_better", -5.0, 5.0)])
+    def test_baseline_zero_keeps_the_direction(self, direction, better, worse):
+        # Would catch: 0 -> 5 failing a higher_is_better metric.
+        spec = MetricSpec("x", direction, 0.1)
+        assert not _evaluate(spec, better, 0.0).regressed
+        assert _evaluate(spec, worse, 0.0).regressed
+
+
+class TestCommand:
+    """`resurrector benchmark` as a CI step."""
+
+    @pytest.fixture
+    def run(self, bag, tmp_dir):
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
+        (tmp_dir / "m.json").write_text(
+            '[{"name": "message_count"}, {"name": "rate:/imu/data", "direction": "higher_is_better"}]')
+
+        def run(*args):
+            return CliRunner().invoke(app, ["benchmark", str(bag), "--metrics", str(tmp_dir / "m.json"),
+                                            *[str(a) for a in args]])
+        return run
+
+    def test_the_gate_needs_its_baseline(self, run, tmp_dir):
+        # Would catch: --fail-on-regression passing with no --baseline, and
+        # with one whose path is mistyped: it wrote the file and exited 0.
+        r = run("--fail-on-regression")
+        assert r.exit_code == 2 and "needs --baseline FILE" in r.stderr
+        r = run("--baseline", tmp_dir / "typo.json", "--fail-on-regression")
+        assert r.exit_code == 2 and "Baseline not found" in r.stderr
+        assert not (tmp_dir / "typo.json").exists()
+
+    def test_the_gate_needs_every_metric_in_the_baseline(self, run, tmp_dir):
+        # Would catch: a metric added to the spec but not the baseline
+        # showing as "ok" and never compared.
+        (tmp_dir / "b.json").write_text('{"message_count": 1}')
+        r = run("--baseline", tmp_dir / "b.json", "--fail-on-regression")
+        assert r.exit_code == 2 and "has no value for rate:/imu/data" in r.stderr
+
+    def test_a_baseline_that_isnt_there_is_written_and_said(self, run, tmp_dir):
+        # Would catch: "No regressions" after a run that compared nothing.
+        base = tmp_dir / "b.json"
+        r = run("--baseline", base)
+        assert r.exit_code == 0 and base.exists()
+        assert "Nothing was compared" in r.stdout and "No regressions" not in r.stdout
+        r = run("--baseline", base, "--fail-on-regression")
+        assert r.exit_code == 0 and "No regressions" in r.stdout
+
+    def test_update_baseline_and_the_gate_exclude_each_other(self, run, tmp_dir):
+        # Would catch: both flags together overwriting the baseline and passing.
+        base = tmp_dir / "b.json"
+        base.write_text('{"message_count": 1, "rate:/imu/data": 1}')
+        r = run("--baseline", base, "--update-baseline", "--fail-on-regression")
+        assert r.exit_code == 2 and "not both" in r.stderr
+        assert json.loads(base.read_text())["message_count"] == 1
+
+    def test_a_regression_reads_as_numbers(self, run, tmp_dir):
+        # Would catch: message counts as 7e+03, and a failed gate that with
+        # --json FILE says only "saved to".
+        base = tmp_dir / "b.json"
+        base.write_text('{"message_count": 7000, "rate:/imu/data": 200}')
+        r = run("--baseline", base, "--fail-on-regression")
+        assert r.exit_code == 1 and "7,000" in r.stdout and "REGRESSED" in r.stdout
+        r = run("--baseline", base, "--fail-on-regression", "--json", tmp_dir / "r.json")
+        assert r.exit_code == 1
+        assert "FAIL b.mcap: rate:/imu/data is 100, was 200 (-50.0%, allowed 10%)" in r.stderr.splitlines()
+
+    @pytest.mark.parametrize("which", ["m.json", "b.json"])
+    def test_a_broken_file_is_one_line_and_exit_2(self, run, tmp_dir, which):
+        # Would catch: a traceback, and exit 1, which means "regressed".
+        (tmp_dir / "b.json").write_text('{"message_count": 1}')
+        (tmp_dir / which).write_text("{nope")
+        r = run("--baseline", tmp_dir / "b.json")
+        assert r.exit_code == 2 and len(r.stderr.strip().splitlines()) == 1 and which in r.stderr

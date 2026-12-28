@@ -7,7 +7,8 @@
 #   make macos            Build the executable and the DMG (macOS only)
 #   make ubuntu           Build the executable and the .deb (Linux only)
 #   make macos-release    Same as macos (the name CI runs)
-#   make ubuntu-release   Same as ubuntu (the name CI runs)
+#   make ubuntu-release   Build the .deb in an Ubuntu 22.04 container, as CI does (needs Docker)
+#   make test-deb         Install and start that .deb on every release the README names (needs Docker)
 #   make smoke-frozen     MCP handshake + agent install --print on the built executable
 #   make obfuscate        Run Pyarmor obfuscation only
 #   make clean            Remove build artifacts
@@ -17,10 +18,10 @@
 #   The dashboard build, from the repo root:
 #     (cd resurrector/dashboard/app && npm ci && npm run build)
 #   macOS: brew install create-dmg
-#   Ubuntu: sudo gem install fpm
+#   Linux: sudo apt install python3-venv libpython3-dev binutils ruby && sudo gem install fpm
 
 .PHONY: all build-base macos ubuntu macos-release ubuntu-release obfuscate clean \
-	check-platform check-macos check-linux smoke-frozen
+	check-platform check-macos check-linux check-dashboard smoke-frozen test-deb
 
 # The repo root, from this file's path, computed in the shell so a path with
 # spaces stays one string. make's dir/abspath split on spaces, which pointed
@@ -67,14 +68,28 @@ obfuscate:
 # skills. mcp, mcp_types and cryptography are found by import analysis today;
 # naming them keeps `resurrector mcp` working if an import moves behind
 # importlib. `make smoke-frozen` checks the result.
+#
+# --onedir, because a onefile executable unpacks its libraries (400 MB) into
+# the temp folder on every start: 2 to 5 s per command on Linux, and 11 to 21 s
+# on macOS, which also scans each new copy. --windowed is what makes
+# PyInstaller lay the folder out as an .app codesign accepts (libraries in
+# Contents/Frameworks, data in Contents/Resources); the command still uses
+# the terminal.
+LAYOUT_macos := --onedir --noconfirm --windowed
+LAYOUT_ubuntu := --onedir --noconfirm
+EXE_macos := $(DIST)/macos/resurrector.app/Contents/MacOS/resurrector
+EXE_ubuntu := $(DIST)/ubuntu/resurrector/resurrector
+
+check-dashboard:
+	@test -f "$(SRC)/dashboard/static/index.html" || { \
+		echo "Error: no dashboard build in $(SRC)/dashboard/static." >&2; \
+		echo "Build it: (cd \"$(SRC)/dashboard/app\" && npm ci && npm run build)" >&2; \
+		exit 1; }
+
 define build_binary
-@test -f "$(SRC)/dashboard/static/index.html" || { \
-	echo "Error: no dashboard build in $(SRC)/dashboard/static." >&2; \
-	echo "Build it: (cd \"$(SRC)/dashboard/app\" && npm ci && npm run build)" >&2; \
-	exit 1; }
 @echo "=== Building dist/$(1)/resurrector with PyInstaller ==="
 cd "$(ROOT)" && pyinstaller \
-	--onefile \
+	$(LAYOUT_$(1)) \
 	--name resurrector \
 	--distpath "$(DIST)/$(1)" \
 	--workpath "$(DIST)/build" \
@@ -103,35 +118,52 @@ cd "$(ROOT)" && pyinstaller \
 	resurrector/cli/main.py
 endef
 
-build-base: check-platform
+build-base: check-platform check-dashboard
 	$(call build_binary,$(PLATFORM))
 
 # A stdio MCP handshake (tools, prompts, one call) and `agent install
 # --print` against the built executable. Needs a Python with resurrector
 # installed, for the sample bag.
 smoke-frozen: check-platform
-	cd "$(ROOT)" && python packaging/smoke_frozen.py "$(DIST)/$(PLATFORM)/resurrector"
+	cd "$(ROOT)" && python packaging/smoke_frozen.py "$(EXE_$(PLATFORM))"
 
 # --- Packages ---
 #
 # PyInstaller builds for the OS it runs on, so each package builds only on
 # its own OS: a .deb built on macOS would carry a macOS executable.
 
-macos: check-macos
+macos: check-macos check-dashboard
 	$(call build_binary,macos)
 	bash "$(PKG)"/macos/create_dmg.sh $(VERSION)
 
-ubuntu: check-linux
+ubuntu: check-linux check-dashboard
 	$(call build_binary,ubuntu)
 	bash "$(PKG)"/ubuntu/build_deb.sh $(VERSION)
 
-# The release targets once added Pyarmor obfuscation. The project is MIT
-# open source, so obfuscation protected nothing and cost Pyarmor license
-# fees past the free tier (v0.3.1); they are now the same builds under the
-# names .github/workflows/build-packages.yml runs.
+# What .github/workflows/build-packages.yml runs. (These once added Pyarmor
+# obfuscation; the project is MIT open source, so it protected nothing.)
 macos-release: macos
 
-ubuntu-release: ubuntu
+# An executable needs the glibc of the machine it was built on, or a newer
+# one: built on Ubuntu 24.04 it doesn't start on 22.04 or Debian 12. So the
+# release .deb is built in a container of the oldest release it supports, and
+# test-deb installs and starts it on each. DOCKER_RUN takes more options, e.g.
+# DOCKER_RUN="docker run --rm --platform linux/amd64".
+DOCKER_RUN ?= docker run --rm
+DEB_BUILD_IMAGE := ubuntu:22.04
+DEB_TEST_IMAGES := ubuntu:22.04 ubuntu:24.04 debian:12
+
+ubuntu-release: check-dashboard
+	mkdir -p "$(DIST)/ubuntu"
+	$(DOCKER_RUN) -v "$(ROOT):/src:ro" -v "$(DIST)/ubuntu:/out" $(DEB_BUILD_IMAGE) \
+		bash /src/packaging/ubuntu/build_in_container.sh $(VERSION)
+
+test-deb:
+	for image in $(DEB_TEST_IMAGES); do \
+		echo "=== $$image ==="; \
+		$(DOCKER_RUN) -v "$(PKG)/ubuntu:/packaging:ro" -v "$(DIST)/ubuntu:/deb:ro" $$image \
+			sh /packaging/test_deb.sh $(VERSION) || exit 1; \
+	done
 
 check-platform:
 	@test -n "$(PLATFORM)" || { echo "Error: unsupported platform $(UNAME). Build on macOS or Linux." >&2; exit 1; }

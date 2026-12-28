@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import json
 import tempfile
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
 import pytest
 from typer.testing import CliRunner
 
@@ -61,6 +64,25 @@ class TestValidateSplitRatios:
         ratios = {f"s{i}": 0.1 for i in range(10)}
         validate_split_ratios(ratios)  # should not raise
 
+    def test_names_that_are_one_folder_on_macos(self):
+        """Would catch: "part of that path is a file" half-way through, or test data in the train folder."""
+        with pytest.raises(ValueError, match="'Train' and 'train' would be one folder"):
+            validate_split_ratios({"Train": 0.8, "train": 0.2})
+
+    def test_nan(self):
+        """Would catch: NaN passing every check here, then an error about times."""
+        with pytest.raises(ValueError, match="out of range"):
+            validate_split_ratios({"train": float("nan")})
+
+    def test_any_real_number_is_a_ratio(self):
+        """Would catch: ratios out of a NumPy array refused, as float32 and Fraction were."""
+        for make in (float, np.float32, np.float64, Fraction, Decimal):
+            assert validate_split_ratios({"a": make(0.75), "b": make(0.25)}) == {"a": 0.75, "b": 0.25}
+        assert validate_split_ratios({"all": np.int64(1)}) == {"all": 1.0}
+        for wrong in (True, np.True_, "1", None):
+            with pytest.raises(ValueError, match="must be numeric"):
+                validate_split_ratios({"all": wrong})
+
     def test_empty_dict_raises(self):
         with pytest.raises(ValueError, match="non-empty"):
             validate_split_ratios({})
@@ -82,7 +104,7 @@ class TestValidateSplitRatios:
             validate_split_ratios({"train": 0.0, "val": 1.0})
 
     def test_non_string_key_raises(self):
-        with pytest.raises(ValueError, match="non-empty strings"):
+        with pytest.raises(ValueError, match="None can't be a split name"):
             validate_split_ratios({None: 1.0})  # type: ignore
 
     def test_non_numeric_value_raises(self):
@@ -376,7 +398,7 @@ class TestRandomSplitHonorsExportSettings:
         from resurrector.core.bag_frame import BagFrame
         monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
         out = tmp_dir / "lr"
-        with pytest.raises(ValueError, match="random split can't write LeRobot"):
+        with pytest.raises(ValueError, match="random split can't write LeRobot.*split_strategy=\"time\" \\(--split-strategy time\\)"):
             split_export(bag_frame=BagFrame(synth_bag), topics=["/camera/rgb"], output=out,
                          split={"a": 0.5, "b": 0.5}, strategy="random", format="lerobot")
         assert not out.exists()
@@ -402,7 +424,8 @@ class TestTimeSplitEmptyWindow:
         split_export(bag_frame=bf, topics=["/camera/compressed"], output=out,
                      split={"head": 0.4, "gap": tiny, "rest": 0.6 - tiny},
                      strategy="time", format="parquet")
-        assert sorted(p.name for p in out.iterdir()) == ["head", "rest", "split_manifest.json"]
+        assert sorted(p.name for p in out.iterdir()) == [
+            ".resurrector-export.json", "head", "rest", "split_manifest.json"]
         assert "Split 'gap'" in caplog.text
 
     def test_every_split_empty_raises(self, synth_bag, tmp_dir):
@@ -418,6 +441,46 @@ class TestTimeSplitEmptyWindow:
 # ---------------------------------------------------------------------------
 # Stratified — should raise NotImplementedError
 # ---------------------------------------------------------------------------
+
+class TestSplitTimes:
+    """A split's times are the recording's, also when a slice of it is split,
+    so what the manifest and the log say cuts the same rows out again."""
+
+    WITH_A_GAP = "/gap"  # nothing from 6 to 10 s: the second split of the slices is empty
+
+    @pytest.fixture
+    def bag(self, tmp_dir):
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        zero = 123_456_789
+        return write_typed_bag(tmp_dir / "gap.mcap", {self.WITH_A_GAP: ("pkg/msg/X", "float64 x")}, [
+            (zero + i * 50_000_000, self.WITH_A_GAP, {"x": float(i)}) for i in range(400) if not 120 <= i < 200])
+
+    @pytest.mark.parametrize("cut", ["whole", "slice", "slice of a slice", "terminal"])
+    def test_cut_the_same_rows_again(self, bag, tmp_dir, caplog, cut):
+        import polars as pl
+        from resurrector.core.bag_frame import BagFrame
+
+        bf, out = BagFrame(bag), tmp_dir / "out"
+        split = dict.fromkeys("abcd", 0.25)
+        if cut == "terminal":
+            args = ["export", str(bag), "-t", self.WITH_A_GAP, "--start", "2", "--end", "18", "-o", str(out)]
+            result = CliRunner().invoke(app, args + [a for n, r in split.items() for a in ("--split", f"{n}={r}")])
+            assert result.exit_code == 0, result.output
+        else:
+            part = {"whole": bf, "slice": bf.time_slice(2, 18), "slice of a slice": bf.time_slice(1, 19).time_slice(1, 17)}[cut]
+            part.export([self.WITH_A_GAP], format="parquet", output=str(out), split=split)
+        splits = json.loads((out / "split_manifest.json").read_text())["splits"]
+        ends = [splits[n]["end_sec"] for n in split]
+        assert [splits[n]["start_sec"] for n in split][1:] == ends[:-1]
+        assert (splits["a"]["start_sec"], ends[-1]) == ((0.0, bf.duration_sec) if cut == "whole" else (2.0, 18.0))
+        for name, at in splits.items():
+            rows = bf.time_slice(at["start_sec"], at["end_sec"])[self.WITH_A_GAP].to_polars()
+            file = out / name / "gap.parquet"
+            assert rows["timestamp_ns"].to_list() == (pl.read_parquet(file)["timestamp_ns"].to_list() if file.exists() else []), name
+        if cut != "whole":
+            assert "Split 'b' (6.000s to 10.000s) has no messages" in caplog.text
+
 
 class TestSplitExportStratified:
     def test_stratified_raises(self, synth_bag, tmp_dir):
@@ -497,6 +560,12 @@ class TestBagFrameExportSplit:
 # ---------------------------------------------------------------------------
 
 class TestCLISplit:
+    def test_a_split_given_twice(self, synth_bag, tmp_dir):
+        """Would catch: train=0.8 and train=0.2 "don't sum to 1"."""
+        r = CliRunner().invoke(app, ["export", str(synth_bag), "--split", "train=0.8", "--split", "train=0.2",
+                                     "-o", str(tmp_dir / "o")])
+        assert r.exit_code == 2 and "--split train is given twice" in r.output
+
     def test_cli_split_runs(self, synth_bag, tmp_dir):
         runner = CliRunner()
         result = runner.invoke(app, [

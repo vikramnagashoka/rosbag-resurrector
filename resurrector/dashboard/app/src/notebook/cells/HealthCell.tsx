@@ -1,22 +1,18 @@
 import React, { useEffect, useState } from 'react'
 import { api, HealthReport } from '../../api'
+import FirstFew from '../../components/FirstFew'
+import { useBagFile } from '../../lib/bagFile'
+import { count, fmtSec, issueSec, issueText, issueWindow, noun } from '../../lib/format'
 import { tierForScore } from '../types'
 
 // `health` cell body — the conic-gradient score ring + issues list,
 // wired to the existing /api/bags/:id/health endpoint.
 
-const TIER_COLOR: Record<string, string> = {
-  good: '#2f8f5f', warn: '#bf8a2c', bad: '#c75c4b',
-}
 const SEV_COLOR: Record<string, string> = {
-  error: '#c75c4b', warning: '#bf8a2c', info: '#3f6fb0',
+  error: 'var(--nb-health-bad)', warning: 'var(--nb-health-warn)', info: '#3f6fb0',
 }
 
-function scoreColor(score: number): string {
-  if (score >= 90) return '#2f8f5f'
-  if (score >= 80) return '#bf8a2c'
-  return '#c75c4b'
-}
+const scoreColor = (score: number) => `var(--nb-health-${tierForScore(score)})`
 
 // "message_rate_stability" -> "Rate stability"
 function prettyCheck(name: string): string {
@@ -25,10 +21,16 @@ function prettyCheck(name: string): string {
 }
 
 export default function HealthCell({
-  bagId, onRuntime,
-}: { bagId?: number; onRuntime?: (ms: number) => void }) {
+  bagId, plottable = [], onRuntime, onPlot,
+}: {
+  bagId?: number
+  plottable?: string[]   // the topics a finding's time can be plotted on
+  onRuntime?: (ms: number) => void
+  onPlot?: (topic: string, window: [number, number]) => void
+}) {
   const [report, setReport] = useState<HealthReport | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const file = useBagFile()
 
   useEffect(() => {
     if (bagId == null) return
@@ -38,6 +40,7 @@ export default function HealthCell({
       .then(r => {
         if (cancelled) return
         setReport(r)
+        setError(null)
         onRuntime?.(performance.now() - t0)
       })
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
@@ -45,21 +48,22 @@ export default function HealthCell({
     // onRuntime intentionally omitted — a fresh closure each render would
     // otherwise re-fire the fetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId])
+  }, [bagId, file])
 
   if (bagId == null) return <div className="nb-cell-loading">No bag bound to this notebook.</div>
-  if (error) return <div className="nb-cell-loading">{error}</div>
+  if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
   if (!report) return <div className="nb-cell-loading">Running health report…</div>
 
-  const color = TIER_COLOR[tierForScore(report.score)]
-  const deg = Math.round((report.score / 100) * 360)
+  // A bag without messages has nothing to score, so its 0 isn't a bad mark.
+  const empty = Object.values(report.topic_scores).every(t => t.empty)
+  const color = scoreColor(report.score)
+  const deg = empty ? 0 : Math.round((report.score / 100) * 360)
   const summary = report.summary
   const checks = report.checks ?? []
   // Worst topics first — surface the problem children, not the healthy ones.
   const worstTopics = Object.entries(report.topic_scores)
+    .filter(([, v]) => !v.empty && tierForScore(v.score) !== 'good')
     .sort((a, b) => a[1].score - b[1].score)
-    .slice(0, 6)
-    .filter(([, v]) => v.score < 100)
 
   return (
     <div>
@@ -68,27 +72,39 @@ export default function HealthCell({
           className="nb-ring"
           style={{ background: `conic-gradient(${color} ${deg}deg, #ece6da 0)` }}
           role="img"
-          aria-label={`Health score ${report.score} of 100`}
+          aria-label={empty ? 'Not scored: this bag has no messages' : `Health score ${report.score} of 100`}
         >
-          <div className="nb-ring-inner">{report.score}</div>
+          <div className="nb-ring-inner">{empty ? '—' : report.score}</div>
         </div>
         <div className="nb-issues">
           {report.issues.length === 0 ? (
             <div className="nb-issue-none">No issues found — clean recording.</div>
           ) : (
-            report.issues.slice(0, 8).map((iss, i) => (
-              <div className="nb-issue" key={i}>
-                <span
-                  className="nb-issue-dot"
-                  style={{ background: SEV_COLOR[iss.severity] ?? '#bf8a2c' }}
-                />
-                <span>
-                  {iss.topic && <strong>{iss.topic}</strong>}
-                  {iss.topic ? ' — ' : ''}
-                  {iss.message}
-                </span>
-              </div>
-            ))
+            <FirstFew items={report.issues} count={8} what="issues">
+              {(iss, i) => {
+                const { topic } = iss, sec = issueSec(iss)
+                return (
+                  <div className="nb-issue" key={i}>
+                    <span
+                      className="nb-issue-dot"
+                      style={{ background: SEV_COLOR[iss.severity] ?? SEV_COLOR.warning }}
+                    />
+                    <span>
+                      {topic && <strong>{topic}</strong>}
+                      {topic ? ' — ' : ''}
+                      {sec !== null && onPlot && topic && plottable.includes(topic) ? (
+                        <>
+                          {iss.message}, at{' '}
+                          <button className="nb-decoder-link" title={`Plot ${topic} around ${fmtSec(sec)}`} onClick={() => onPlot(topic, issueWindow(iss))}>
+                            {fmtSec(sec)}
+                          </button>
+                        </>
+                      ) : issueText(iss)}
+                    </span>
+                  </div>
+                )
+              }}
+            </FirstFew>
           )}
         </div>
       </div>
@@ -96,9 +112,9 @@ export default function HealthCell({
       {/* Aggregate summary */}
       {summary && (
         <div className="nb-health-summary">
-          <span><b style={{ color: '#c75c4b' }}>{summary.errors}</b> errors</span>
-          <span><b style={{ color: '#bf8a2c' }}>{summary.warnings}</b> warnings</span>
-          <span><b>{summary.topics_checked}</b> topics checked</span>
+          <span><b style={{ color: SEV_COLOR.error }}>{summary.errors}</b> {noun(summary.errors, 'error')}</span>
+          <span><b style={{ color: SEV_COLOR.warning }}>{summary.warnings}</b> {noun(summary.warnings, 'warning')}</span>
+          <span><b>{summary.topics_checked}</b> {noun(summary.topics_checked, 'topic')} checked</span>
         </div>
       )}
 
@@ -108,7 +124,7 @@ export default function HealthCell({
           <div className="nb-health-section-label">CHECKS</div>
           <div className="nb-checks">
             {checks.map(c => (
-              <span className="nb-check" key={c.check} title={`${c.issue_count} issue(s)`}>
+              <span className="nb-check" key={c.check} title={count(c.issue_count, 'issue')}>
                 <span className="nb-check-name">{prettyCheck(c.check)}</span>
                 <span className="nb-check-score" style={{ color: scoreColor(c.score) }}>
                   {c.score}
@@ -124,11 +140,13 @@ export default function HealthCell({
         <>
           <div className="nb-health-section-label">TOPICS NEEDING ATTENTION</div>
           <div className="nb-topic-scores">
-            {worstTopics.map(([topic, v]) => (
-              <span className="nb-topic-score" key={topic}>
-                {topic} <span style={{ color: scoreColor(v.score) }}>{v.score}</span>
-              </span>
-            ))}
+            <FirstFew items={worstTopics} count={6} what="topics">
+              {([topic, v]) => (
+                <span className="nb-topic-score" key={topic}>
+                  {topic} <span style={{ color: scoreColor(v.score) }}>{v.score}</span>
+                </span>
+              )}
+            </FirstFew>
           </div>
         </>
       )}

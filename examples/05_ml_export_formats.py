@@ -7,8 +7,8 @@ Run:
 
 What you'll see: the same IMU + joint-state slice exported into 5
 formats. Each is the on-disk layout a different ML pipeline expects.
-LeRobot and RLDS in particular let you drop the output directly into
-RT-2 / OpenX / LeRobot training code.
+LeRobot opens with ``LeRobotDataset``, RLDS with
+``tfds.builder_from_directory``.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ def main() -> None:
     for p in sorted(pq_dir.glob("*.parquet")):
         print(f"    {p.name}  ({p.stat().st_size // 1024} KB)")
 
-    section("HDF5 — mixed numeric/image, MATLAB compatibility")
+    section("HDF5 — one array per column, MATLAB compatibility")
     h5_dir = out / "ml_hdf5"
     bf.export(topics=topics, format="hdf5", output=str(h5_dir))
     for p in sorted(h5_dir.glob("*.h5")):
@@ -50,7 +50,7 @@ def main() -> None:
     try:
         import shutil
         lerobot_dir = out / "ml_lerobot"
-        shutil.rmtree(lerobot_dir, ignore_errors=True)  # LeRobot won't overwrite
+        shutil.rmtree(lerobot_dir, ignore_errors=True)  # needs a folder of its own
         bf.export(topics=topics, format="lerobot", output=str(lerobot_dir),
                   task="explore sample bag")
         files = sorted(lerobot_dir.rglob("*"))

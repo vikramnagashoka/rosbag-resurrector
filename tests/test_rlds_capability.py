@@ -226,6 +226,25 @@ class TestAllExportsExtra:
             assert bool(applicable) == expected, (minor, system, machine)
             assert len(applicable) <= 1, (minor, system, machine)  # never two ranges at once
 
+    def test_tensorflow_numpy_guard_only_applies_to_the_affected_extra(self):
+        """TF 2.22.1 cannot decorate numpy.issubdtype in NumPy 2.6.
+        A Zarr-only installation must still be free to use that NumPy.
+        """
+        from packaging.markers import default_environment
+
+        requirements = _all_exports_requirements()
+        for minor, (system, machine) in itertools.product(range(10, 15), [
+            ("Linux", "x86_64"), ("Linux", "aarch64"), ("Darwin", "arm64"), ("Darwin", "x86_64"),
+            ("Windows", "AMD64"), ("Windows", "x86_64"), ("Windows", "ARM64"), ("Linux", "ppc64le"),
+        ]):
+            env = default_environment() | dict(python_version=f"3.{minor}", python_full_version=f"3.{minor}.0",
+                                               platform_system=system, platform_machine=machine)
+            active = [r for r in requirements if r.marker is None or r.marker.evaluate(env)]
+            modern_tf = any(r.name == "tensorflow" and "2.22.1" in r.specifier for r in active)
+            constraints = [r.specifier for r in active if r.name == "numpy"]
+            assert all("2.5.5" in spec for spec in constraints)
+            assert any("2.6.0" not in spec for spec in constraints) == modern_tf, (minor, system, machine)
+
     def test_no_prerelease_only_python_is_admitted(self):
         """tensorflow 2.21 (latest stable) ships cp310-cp313. On 3.14 pip
         would silently fall back to a release candidate, so 3.14 stays out
@@ -781,7 +800,7 @@ class TestLeRobotPreflight:
 
 
 class TestRldsWriterImportError:
-    """``_stream_rlds`` raises its own ImportError. Exporter.export's
+    """``RldsWriter`` raises its own ImportError. Exporter.export's
     pre-flight normally fires first, so without calling the writer directly
     a regression in its message survives every other test."""
 
@@ -789,12 +808,12 @@ class TestRldsWriterImportError:
         """Would catch: the writer reverting to the 0.8.4 text ("the
         [all-exports] extra does not install [tensorflow]. Install with: pip
         install tensorflow"), wrong now that the extra carries it."""
-        from resurrector.core.export import _stream_rlds
+        from resurrector.core.rlds_export import RldsWriter
         deps(missing=("tensorflow",))
         tf_platform(True)
         out = tmp_dir / "rlds_out"
         with pytest.raises(ImportError) as ei:
-            _stream_rlds(iter(()), out, "episode")
+            RldsWriter(out)
         assert str(ei.value) == (
             f"RLDS export needs tensorflow, which isn't installed. Install with: {EXTRA_CMD}"
         )
@@ -803,11 +822,11 @@ class TestRldsWriterImportError:
     def test_broken_install_reports_the_import_failure(self, deps, tmp_dir):
         """find_spec sees tensorflow, so there's no packaging reason to give;
         the writer must pass the real import error through instead of None."""
-        from resurrector.core.export import _stream_rlds
+        from resurrector.core.rlds_export import RldsWriter
         deps(broken=("tensorflow",))
         out = tmp_dir / "rlds_out"
         with pytest.raises(ImportError) as ei:
-            _stream_rlds(iter(()), out, "episode")
+            RldsWriter(out)
         assert str(ei.value) == f"RLDS export needs tensorflow, which failed to import: {BROKEN_TF}"
         assert str(ei.value.__cause__) == BROKEN_TF
         assert not out.exists()

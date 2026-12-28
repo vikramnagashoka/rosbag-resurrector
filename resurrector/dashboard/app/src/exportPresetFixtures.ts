@@ -9,7 +9,19 @@
 // Shared by exportOptions.test.ts, exportDialogs.test.tsx and
 // e2e/interactions.spec.ts.
 
-import type { Capability, ExportPreset } from './api'
+import type { Capability, ExportLeftovers, ExportPreset } from './api'
+
+// What export, trim and dataset export add to their answer
+// (_export_leftovers in api.py): when nothing is missing, and for a topic
+// with no messages and a camera in a table.
+export const NOTHING_LEFT_OUT: ExportLeftovers = { skipped_topics: [], fields_left_out: [] }
+export const PIXELS_NOTE =
+  '1 field is not in the export: data (the pixels). The lerobot format stores the pictures as video; ' +
+  'to write them as image files: /venv/bin/resurrector export-frames /data/run.mcap -t /front'
+export const LEFT_OUT: ExportLeftovers = {
+  skipped_topics: [{ topic: '/tf', reason: 'no messages' }],
+  fields_left_out: [{ topic: '/front', fields: ['data'], note: PIXELS_NOTE }],
+}
 
 const VENV_PYTHON = '/venv/bin/python'
 // extra_install(): the command that adds the extra to this install. It is
@@ -101,7 +113,7 @@ export function exportPresetsFor(env: ExportEnv): ExportPreset[] {
     }),
     preset({
       name: 'rlds', format: 'rlds', downsample_hz: 10,
-      description: 'RLDS / TFRecord for RT-2 / OpenX-style training pipelines. Time-synced, 10 Hz.',
+      description: 'RLDS dataset for RT-2 / OpenX-style training, opened with tensorflow_datasets. Time-synced, 10 Hz, numbers and text only (no pixels).',
       extras_required: ['all-exports'], ...gate(rldsReason, env === 'tensorflow-missing'),
     }),
     preset({
@@ -110,11 +122,11 @@ export function exportPresetsFor(env: ExportEnv): ExportPreset[] {
     }),
     preset({
       name: 'camera-only', format: 'hdf5', sync: false, topic_filter: 'images',
-      description: 'Image topics only, native rates. HDF5 for CV training data prep.',
+      description: "Image topics only: each frame's time, size and encoding at native rate, in HDF5. No pixels: `export-frames` writes those.",
     }),
     preset({
       name: 'multimodal', format: 'zarr',
-      description: 'All topics, time-synced, Zarr for chunked multimodal datasets.',
+      description: 'All topics, time-synced, in chunked Zarr. Numbers and text only (no pixels).',
       extras_required: ['all-exports'], ...gate(zarrReason, true),
     }),
   ]

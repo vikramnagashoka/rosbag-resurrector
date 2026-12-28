@@ -1,53 +1,36 @@
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, Bag, ApiError } from '../../api'
+import { bagLabel } from '../../api'
+import ScanErrors from '../../components/ScanErrors'
+import ScanProgress from '../../components/ScanProgress'
+import { count, fmtDuration } from '../../lib/format'
+import { useLibrary } from '../../lib/useBags'
+import { useRemoveBag } from '../../lib/useRemoveBag'
+import { useScan } from '../../lib/useScan'
+import AddBag from '../AddBag'
 import NotebookPageShell from '../NotebookPageShell'
+import { bagHealth } from '../types'
 
 // Warm-themed bag browser — the notebook-native Library. Scan a folder,
 // browse indexed bags as cards, click one to open it in the notebook
 // workspace (/n/nb-bag-<id>). Replaces the classic dark Library for /n users.
 
-function basename(p: string): string { return p.split(/[/\\]/).pop() || p }
 function fmtSize(bytes: number): string {
   const u = ['B', 'KB', 'MB', 'GB', 'TB']; let s = bytes
   for (const unit of u) { if (s < 1024) return `${s.toFixed(1)} ${unit}`; s /= 1024 }
   return `${s.toFixed(1)} PB`
 }
-function fmtDur(sec: number): string {
-  if (sec < 60) return `${sec.toFixed(1)}s`
-  const m = Math.floor(sec / 60); return `${m}m ${String(Math.round(sec % 60)).padStart(2, '0')}s`
-}
-function tier(score: number | null): 'good' | 'warn' | 'bad' {
-  const s = score ?? 0; return s >= 90 ? 'good' : s >= 80 ? 'warn' : 'bad'
-}
 
 export default function LibraryPage() {
-  const [bags, setBags] = useState<Bag[]>([])
-  const [loading, setLoading] = useState(true)
+  const { bags, searched, asked, loading, problem, search, setSearch, find, showAll, refresh } = useLibrary()
   const [scanPath, setScanPath] = useState('')
-  const [scanBusy, setScanBusy] = useState(false)
-  const [scanMsg, setScanMsg] = useState<string | null>(null)
   const nav = useNavigate()
+  const { scan, stop, job, stopping, scanning, line, errors, damaged } = useScan(showAll, refresh)
+  const removeBag = useRemoveBag(refresh)
 
-  async function refresh() {
-    try { setBags(await api.listBags()) } catch { /* leave empty */ } finally { setLoading(false) }
-  }
-  useEffect(() => { refresh() }, [])
-
-  async function runScan(e: React.FormEvent) {
+  function runScan(e: React.FormEvent) {
     e.preventDefault()
-    const path = scanPath.trim()
-    if (!path || scanBusy) return
-    setScanBusy(true); setScanMsg(null)
-    try {
-      const res = await api.triggerScan(path)
-      await refresh()
-      const failed = res.errors.length ? `, ${res.errors.length} failed` : ''
-      setScanMsg(`Indexed ${res.indexed} of ${res.scanned} bag(s)${failed}.`)
-      if (res.indexed > 0) setScanPath('')
-    } catch (err) {
-      setScanMsg(err instanceof ApiError ? err.message : `Scan failed: ${String(err)}`)
-    } finally { setScanBusy(false) }
+    if (scanPath.trim() && !scanning) scan(scanPath.trim())
   }
 
   return (
@@ -63,28 +46,72 @@ export default function LibraryPage() {
           placeholder="/path/to/bags — scan a folder to import"
           spellCheck={false}
         />
-        <button className="nb-btn nb-btn-accent" type="submit" disabled={scanBusy || !scanPath.trim()}>
-          {scanBusy ? 'Scanning…' : 'Scan folder'}
+        <button className="nb-btn nb-btn-accent" type="submit" disabled={scanning || !scanPath.trim()}>
+          {scanning ? 'Scanning…' : 'Scan folder'}
         </button>
-        {scanMsg && <span className="nb-lib-scan-msg">{scanMsg}</span>}
+        <ScanProgress job={job} stopping={stopping} onStop={stop} buttonClass="nb-btn nb-btn-sm" />
+        {line && <span className="nb-lib-scan-msg" role="status">{line}</span>}
+        <ScanErrors errors={errors} damaged={damaged} className="nb-scan-errors nb-lib-scan-errors" />
       </form>
 
-      {loading ? (
+      {(bags.length > 0 || asked) && (
+        <form className="nb-lib-scan" role="search" onSubmit={e => { e.preventDefault(); find() }}>
+          <input
+            className="nb-scan-input nb-lib-scan-input"
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            placeholder="topic:/imu/data health:>=80 after:2026-01"
+            aria-label="Search bags"
+            spellCheck={false}
+          />
+          <button className="nb-btn" type="submit">Search</button>
+          {asked && <button className="nb-btn" type="button" onClick={showAll}>Show all</button>}
+          <span className="nb-lib-scan-msg" role="status">
+            {bags.length > 0 ? count(bags.length, 'bag') : searched && 'No bags'}
+            {searched && ` match${bags.length === 1 ? 'es' : ''} “${searched}”`}
+          </span>
+        </form>
+      )}
+
+      {problem && <div className="nb-export-error nb-ds-export-error" role="alert">{problem}</div>}
+      {bags.length === 0 ? (loading ? (
         <div className="nb-panel nb-panel-empty">Loading…</div>
-      ) : bags.length === 0 ? (
-        <div className="nb-panel nb-panel-empty">No indexed bags yet. Scan a folder above to import some.</div>
+      ) : problem || asked ? null : scanning ? (
+        <div className="nb-panel nb-panel-empty">Your bags appear here as they are read.</div>
+      ) :
+        <div className="nb-panel nb-panel-empty">
+          <p style={{ margin: '0 0 12px' }}>
+            No indexed bags yet. Scan a folder above, or start with one of these:
+          </p>
+          <AddBag onAdded={showAll} />
+        </div>
       ) : (
         <div className="nb-lib-grid">
           {bags.map(b => {
-            const t = tier(b.health_score)
+            if (b.missing) {
+              return (
+                <div key={b.id} className="nb-lib-card is-missing" title={b.path}>
+                  <div className="nb-lib-card-head">
+                    <span className="nb-lib-name">{bagLabel(b)}</span>
+                    <span className="nb-lib-badge none">File missing</span>
+                  </div>
+                  <div className="nb-lib-meta">It isn’t at {b.path} any more. If you moved it, scan the folder it’s in now.</div>
+                  <button
+                    className="nb-btn nb-btn-sm" aria-label={`Remove ${bagLabel(b)} from the library`}
+                    onClick={() => removeBag(b)}
+                  >Remove</button>
+                </div>
+              )
+            }
+            const health = bagHealth(b)
             return (
-              <button key={b.id} className="nb-lib-card" onClick={() => nav(`/n/nb-bag-${b.id}`)}>
+              <button key={b.id} className="nb-lib-card" title={b.path} onClick={() => nav(`/n/nb-bag-${b.id}`)}>
                 <div className="nb-lib-card-head">
-                  <span className="nb-lib-name">{basename(b.path)}</span>
-                  <span className={`nb-lib-badge ${t}`}>{b.health_score ?? '—'}</span>
+                  <span className="nb-lib-name">{bagLabel(b)}</span>
+                  <span className={`nb-lib-badge ${health.tier}`} title={health.title}>{health.label}</span>
                 </div>
                 <div className="nb-lib-meta">
-                  {fmtDur(b.duration_sec)} · {b.topics.length} topics · {b.message_count.toLocaleString()} msgs
+                  {fmtDuration(b.duration_sec)} · {count(b.topics.length, 'topic')} · {count(b.message_count, 'msg')}
                 </div>
                 <div className="nb-lib-sub">{fmtSize(b.size_bytes)}</div>
               </button>

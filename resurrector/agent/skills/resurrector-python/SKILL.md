@@ -21,16 +21,17 @@ MCP server connected, call them by name; without it, run them in a shell,
 which prints the same JSON. [references/tools.md](references/tools.md)
 lists every tool's arguments.
 
-**Version.** These steps need resurrector 0.10.0 or newer. If
-`resurrector tool --list` fails, or `resurrector --version` prints an
-older version, tell the user to upgrade Resurrector the way they
-installed it, and stop: retrying won't help.
+**Version.** Released packages need resurrector 0.10.0 or newer.
+For an unreleased source build, the version number can lag. Check that
+`resurrector tool --list` includes the tools you need before continuing.
+If the command or tools are missing, stop and ask the user to upgrade.
 
 **The library.** Code imports `resurrector` from the project's Python, which
 is not where the `resurrector` command lives when it came from uv tool,
 pipx, uvx or the desktop app (the desktop app ships no Python library).
 Check with `python -c "import resurrector"` in the project's environment.
-If that fails, install the same version there:
+If that fails for a source build, install the same commit or its wheel
+in the project environment. For a release, use
 `pip install "rosbag-resurrector==<version>"` with the version
 `resurrector --version` prints (or `uv add` the same requirement in a uv
 project).
@@ -58,24 +59,27 @@ project).
    Polars DataFrames with `timestamp_ns` and one column per field. Fold each
    chunk into running totals and drop it.
    [scripts/chunked_template.py](scripts/chunked_template.py) is a working
-   example (per-field count, min, max, mean, std; the same numbers as
-   `topic_stats`); copy it and change what it folds. Run it as
-   `python scripts/chunked_template.py run.mcap /imu/data`.
+   example of count, min, max, mean and std for numeric fields. Run it as
+   `python scripts/chunked_template.py run.mcap /imu/data`. Copy it and
+   adapt the calculation. For a list field such as `velocity.0` that first
+   appears after your window, `topic_stats` can distinguish an empty window
+   for that field from a misspelled name.
 4. **Query with Polars, bounded.** `view.materialize_ipc_cache()` streams
    the topic to a temporary Arrow file; filter and aggregate lazily, and
-   collect only the small result:
+   preview the first 100 matching rows:
 
    ```python
    import polars as pl
 
    with view.materialize_ipc_cache() as cache:
        fast = cache.scan().filter(pl.col("linear_acceleration.x").abs() > 2.0).select(
-           "timestamp_ns", "linear_acceleration.x").collect()
+           "timestamp_ns", "linear_acceleration.x").limit(100).collect()
    ```
 
 5. **Restrict to a window.** `bf.time_slice("10s", "30s")` (seconds from the
    bag's first message, or strings like `"500ms"`, `"2min"`) returns a view
    whose topics read only that range: `bf.time_slice(10, 30)["/imu/data"]`.
+   A message at exactly 30 s is excluded unless the bag ends there.
 6. **Sync without holding the result.** `bf.sync(topics)` returns one
    DataFrame with a row per anchor message; on long bags write it in chunks
    instead:
@@ -101,7 +105,8 @@ project).
    `sync_topics` and `export` tools (`resurrector tool export --bag run.mcap --format parquet`)
    do the same without code.
 8. **Health in code.** `bf.health_report()` is one streaming pass; read
-   `.score`, `.issues` and `.topic_scores`.
+   `.score`, `.issues` and `.topic_scores`. For other thresholds pass
+   `config=HealthConfig(...)` (from `resurrector.ingest.health_check`).
 
 ## Pitfalls
 

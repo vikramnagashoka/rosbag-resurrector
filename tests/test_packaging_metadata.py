@@ -59,10 +59,28 @@ def test_typer_requirement_needs_no_extra(pyproject):
     )
     # 0.11.1 is the last release with the extra; rich/shellingham lived only there.
     assert not typer.specifier.contains("0.11.1")
-    # 0.12.1 - 0.15.3 declare click>=8.0 with no cap but break on click 8.2
-    # (`--help` raises in make_metavar); 0.16.0 is the first compatible release.
-    assert not typer.specifier.contains("0.15.3")
-    assert typer.specifier.contains("0.16.0")
+
+
+@pytest.mark.parametrize("name, too_old, oldest, breaks", [
+    ("polars", "1.32.3", "1.33.0", "find_events can't compare a mode with a list of texts"),
+    ("duckdb", "1.2.1", "1.2.2", "scanning a bag again fails on its primary key"),
+    ("mcap", "1.3.1", "1.4.0", "a file whose chunks have no message index reads as empty"),
+    ("typer", "0.17.0", "0.18.0", "--help runs its examples together"),
+    ("pyarrow", "15.0.2", "16.0.0", "a text column whose type changes can't be written"),
+])
+def test_minimums_are_versions_that_work(pyproject, name, too_old, oldest, breaks):
+    """Would have caught: minimums nobody had installed. pip keeps an older
+    release that satisfies them, and 446 tests failed on the oldest set."""
+    requirement = _requirement(pyproject["project"]["dependencies"], name)
+    assert not requirement.specifier.contains(too_old), breaks
+    assert requirement.specifier.contains(oldest)
+
+
+def test_yaml_contracts_need_no_extra_and_watch_still_installs(pyproject):
+    """Would have caught: `contract init`, which writes YAML by default, failing on a plain install;
+    and `pip install 'rosbag-resurrector[watch]'` pulling in a package nothing imports."""
+    _requirement(pyproject["project"]["dependencies"], "pyyaml")
+    assert pyproject["project"]["optional-dependencies"]["watch"] == []
 
 
 def test_dunder_version_matches_pyproject(pyproject):
@@ -147,6 +165,13 @@ def test_cli_help_renders_with_rich_markdown_mode():
     assert "[all-exports]" in plain
 
 
+def test_readme_names_the_pythons_the_package_is_tested_on(pyproject):
+    """Would have caught: "Requires Python 3.10+", read on a Python too new for h5py's wheels."""
+    minors = [int(c.rpartition("3.")[2]) for c in pyproject["project"]["classifiers"] if "Python :: 3." in c]
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"Requires Python 3.{min(minors)} to 3.{max(minors)} " in readme
+
+
 def test_readme_example_count_matches_examples_dir():
     text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     claims = [
@@ -185,6 +210,14 @@ def test_deb_license_matches_pyproject(pyproject):
     script = (REPO_ROOT / "packaging" / "ubuntu" / "build_deb.sh").read_text()
     licenses = re.findall(r"--license\s+[\"']?([^\"'\s]+)", script)
     assert licenses == [pyproject["project"]["license"]]
+
+
+def test_deb_description_names_what_it_leaves_out():
+    """The build has no torch and no LeRobot, and `apt show` promised semantic search."""
+    text = re.search(r'--description "(.+)"', (REPO_ROOT / "packaging/ubuntu/build_deb.sh").read_text())[1].lower()
+    has, _, needs_pip = text.rpartition(". ")
+    assert "semantic" not in has and "frame search" not in has and "lerobot" not in has
+    assert needs_pip.startswith("the optional extras (frame search") and needs_pip.endswith("need the pip install.")
 
 
 def _run_in_scratch_checkout(tmp_path: Path, script: str, *args: str) -> str:

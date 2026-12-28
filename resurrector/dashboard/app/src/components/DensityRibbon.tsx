@@ -8,10 +8,12 @@
 // Renders as a Plotly heatmap with one trace, since we already pull
 // plotly.js-cartesian-dist-min for the main chart.
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
-import { api, DensityResponse } from '../api'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import { api } from '../api'
+import { count, fmtTimes, plotText, shortNames } from '../lib/format'
+import { useBagFile } from '../lib/bagFile'
+import { useLatest } from '../lib/useLatest'
 
 interface Props {
   bagId: number
@@ -25,30 +27,26 @@ interface Props {
   // Click-to-jump callback. Receives a relative-seconds value derived
   // from where the user clicked on the ribbon.
   onJumpToTimestampSec?: (relativeSec: number) => void
+  // A drag along the ribbon zooms the chart to that window. The ribbon
+  // itself always shows the whole bag.
+  onZoom?: (startSec: number, endSec: number) => void
+  // The page says what's wrong with the bag, or is about to: not here too.
+  quiet?: boolean
 }
 
 const RIBBON_BINS = 200
+const ROW_PX = 18
 
 export default function DensityRibbon({
   bagId,
   highlightTopic,
   zoomRangeSec,
   onJumpToTimestampSec,
+  onZoom,
+  quiet = false,
 }: Props) {
-  const toast = useErrorToast()
-  const [data, setData] = useState<DensityResponse | null>(null)
-  const [loading, setLoading] = useState(true)
-
-  useEffect(() => {
-    setLoading(true)
-    runWithToast(toast, () => api.getDensity(bagId, { bins: RIBBON_BINS })).then(
-      r => {
-        if (r) setData(r)
-        setLoading(false)
-      },
-    )
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId])
+  const [, setDrags] = useState(0)
+  const { data, problem } = useLatest(() => api.getDensity(bagId, { bins: RIBBON_BINS }), [bagId, useBagFile()])
 
   const { topics, durationSec, z, hover } = useMemo(() => {
     if (!data)
@@ -71,6 +69,10 @@ export default function DensityRibbon({
     // z is a 2D array — one row per topic, RIBBON_BINS columns.
     const z2d: number[][] = []
     const hoverTexts: string[][] = []
+    // The middle of each bin, no two of them written the same.
+    const middle = sample?.bins.map((_, i, all) => ((i + 0.5) / all.length) * dur) ?? []
+    const at = fmtTimes(middle, 2)
+    const lost = middle.map(sec => data.damaged.some(d => sec >= d.start_sec && sec < d.end_sec))
     for (const t of allTopics) {
       const info = data.density[t]
       const row = info.bins
@@ -79,18 +81,21 @@ export default function DensityRibbon({
       const max = Math.max(1, ...row)
       z2d.push(row.map(c => c / max))
       hoverTexts.push(
-        row.map(
-          (c, i) =>
-            `${t}<br>${(((i + 0.5) / row.length) * dur).toFixed(2)}s<br>${c} msgs`,
-        ),
+        row.map((c, i) => `${plotText(t)}<br>${at[i]}<br>${lost[i] && !c ? 'damaged, can’t be read' : count(c, 'msg')}`),
       )
     }
     return { topics: allTopics, durationSec: dur, z: z2d, hover: hoverTexts }
   }, [data, highlightTopic])
 
   const shapes = useMemo(() => {
-    if (!zoomRangeSec || !data) return []
+    const damaged = (data?.damaged ?? []).map(d => ({
+      type: 'rect' as const, xref: 'x' as const, yref: 'paper' as const,
+      x0: d.start_sec, x1: d.end_sec, y0: 0, y1: 1,
+      line: { width: 0 }, fillcolor: 'rgba(248, 81, 73, 0.35)',
+    }))
+    if (!zoomRangeSec || !data) return damaged
     return [
+      ...damaged,
       {
         type: 'rect' as const,
         xref: 'x' as const,
@@ -105,9 +110,11 @@ export default function DensityRibbon({
     ]
   }, [zoomRangeSec, data])
 
-  if (loading || !data || topics.length === 0) {
+  if (problem && quiet) return null
+  if (!data || topics.length === 0) {
     return (
       <div
+        role={problem ? 'alert' : undefined}
         style={{
           background: '#161b22',
           border: '1px solid #30363d',
@@ -118,7 +125,7 @@ export default function DensityRibbon({
           marginBottom: 8,
         }}
       >
-        {loading ? 'Loading density…' : 'No density data available.'}
+        {problem ? `No message density. ${problem}` : data ? 'No density data available.' : 'Loading density…'}
       </div>
     )
   }
@@ -133,6 +140,10 @@ export default function DensityRibbon({
         marginBottom: 8,
       }}
     >
+      <div
+        style={{ maxHeight: 156, overflowY: 'auto' }}
+        tabIndex={0} role="region" aria-label="Messages over time, per topic"
+      >
       <Plot
         data={[
           {
@@ -162,22 +173,32 @@ export default function DensityRibbon({
         ]}
         layout={{
           autosize: true,
-          height: Math.min(220, 12 + topics.length * 18),
-          margin: { l: 140, r: 8, t: 4, b: 24 },
+          // Every row keeps its height and the box scrolls: squeezed into a
+          // fixed height, a few hundred rows were all gap.
+          height: 26 + topics.length * ROW_PX,
+          margin: { l: 140, r: 14, t: 22, b: 4 },
           paper_bgcolor: '#161b22',
           plot_bgcolor: '#0d1117',
           font: { color: '#8b949e', size: 10 },
           xaxis: {
-            title: { text: 'seconds from start', font: { size: 10 } },
+            // On top, where it stays in view with the plotted topic's row.
+            side: 'top',
+            ticksuffix: 's',
             color: '#8b949e',
             gridcolor: '#30363d',
             zeroline: false,
             range: [0, durationSec],
           },
+          dragmode: 'zoom',
           yaxis: {
+            autorange: 'reversed',   // the first topic is the top row
+            // Every row labelled, and the bars get most of the width.
+            tickvals: topics,
+            ticktext: shortNames(topics, 30).map(plotText),
             color: '#8b949e',
             tickfont: { size: 10 },
             automargin: true,
+            fixedrange: true,        // a drag picks a time, never topics
           },
           shapes,
         }}
@@ -187,6 +208,13 @@ export default function DensityRibbon({
           displaylogo: false,
           responsive: true,
           displayModeBar: false,
+          doubleClick: false,
+        }}
+        onRelayout={(event: any) => {
+          const [from, to] = [Number(event['xaxis.range[0]']), Number(event['xaxis.range[1]'])]
+          if (!isFinite(from) || !isFinite(to)) return
+          setDrags(n => n + 1)   // a fresh layout: the whole bag again
+          onZoom?.(Math.min(from, to), Math.max(from, to))
         }}
         onClick={(event: any) => {
           if (!event?.points?.length || !onJumpToTimestampSec) return
@@ -194,6 +222,7 @@ export default function DensityRibbon({
           if (isFinite(x)) onJumpToTimestampSec(x)
         }}
       />
+      </div>
     </div>
   )
 }

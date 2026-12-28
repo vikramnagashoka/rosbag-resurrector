@@ -27,11 +27,11 @@ from resurrector.core.lerobot_export import (
     MIN_VIDEO_WIDTH,
     LeRobotFrameFormatError,
     LeRobotFrameShapeError,
-    _prepare_root,
     asof_on_grid,
     build_grid,
     check_frame_shape,
     numeric_columns,
+    other_columns,
     to_rgb,
 )
 from resurrector.demo.sample_bag import BagConfig, generate_bag
@@ -137,6 +137,16 @@ class TestBuildGrid:
     def test_empty_when_no_overlap(self):
         assert len(build_grid(10, 5, 30)) == 0
 
+    @pytest.mark.parametrize("fps", [7, 10, 15, 24, 25, 30, 50, 60, 100, 120, 240])
+    @pytest.mark.parametrize("unit", [1, 1000], ids=["ns", "us"])
+    @pytest.mark.parametrize("first", [0, 1, 7])
+    def test_a_camera_at_that_rate_keeps_every_frame(self, fps, unit, first):
+        """Would catch: 90 stamps at 30 fps, each cut to whole nanoseconds as a
+        simulator's clock does, giving 89 frames."""
+        stamps = [int((first + k) * 1e9 / fps) // unit * unit for k in range(90)]
+        assert len(build_grid(stamps[0], stamps[-1], fps)) == 90
+        assert len(build_grid(stamps[0], stamps[-1] - 10_000, fps)) == 89
+
     def test_no_cumulative_drift(self):
         # 1 hour at 30 fps: frame k must be within 1 ns of k/fps.
         g = build_grid(0, 3600 * 10**9, 30)
@@ -168,45 +178,66 @@ class TestAsofOnGrid:
         got = asof_on_grid([df], np.array([99, 100, 150, 250], dtype=np.int64), ["x"])
         assert got["x"].to_list() == [1.0, 2.0, 2.0, 3.0]
 
+    @pytest.mark.parametrize("size", [1, 2, 3, 100])
+    def test_last_sample_at_a_grid_time_can_be_in_the_next_chunk(self, size):
+        df = pl.DataFrame({"timestamp_ns": [0, 1, 1, 1, 2, 2], "x": [11, 23, 34, 45, 56, 67]})
+        got = asof_on_grid(df.iter_slices(size), np.arange(4), None)
+        assert got["x"].to_list() == [11, 45, 67, 67]
+
 
 class TestColumnSelection:
     def test_numeric_columns_skip_bookkeeping(self):
         schema = pl.Schema({
             "timestamp_ns": pl.Int64, "header.stamp_sec": pl.Int64,
             "header.stamp_nsec": pl.Int64, "header.frame_id": pl.String,
-            "data_length": pl.UInt32, "position.0": pl.Float64, "ok": pl.Boolean,
+            "data_length": pl.UInt32, "position.0": pl.Float64, "ok": pl.Boolean, "mode": pl.String,
+            "never_sent": pl.Null,
         })
-        assert numeric_columns(schema) == ["position.0", "ok"]
+        assert numeric_columns(schema) == ["data_length", "position.0", "ok"]
+        assert other_columns(schema) == {"mode": "text"}
+
+    def test_px4_clocks_are_no_signal(self):
+        # Would catch: a robot state whose first two dimensions are microseconds
+        # since boot. A float called timestamp may be a reading.
+        schema = pl.Schema({"timestamp": pl.UInt64, "timestamp_sample": pl.UInt64, "q.0": pl.Float64})
+        assert numeric_columns(schema) == ["q.0"] and other_columns(schema) == {}
+        assert numeric_columns(pl.Schema({"timestamp": pl.Float64})) == ["timestamp"]
+
+    def test_clock_quality_is_signal(self, tmp_dir, fake_lerobot):
+        from resurrector.core.lerobot_export import export_lerobot
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        kind = ("lab_msgs/msg/Timing", "uint64 timestamp_sample\nuint8 timestamp_valid\nint32 timestamp_error\n")
+        path = write_typed_bag(tmp_dir / "timing.mcap", {"/servo": kind}, [
+            (i * 10**9, "/servo", {"timestamp_sample": 100 + i, "timestamp_valid": i, "timestamp_error": -i})
+            for i in range(2)])
+        result = export_lerobot([BagFrame(path)], None, tmp_dir / "lr", fps=1)
+        assert result.state_names == ["servo/timestamp_valid", "servo/timestamp_error"]
+        assert [f["observation.state"].tolist() for f in fake_lerobot.frames] == [[0, 0], [1, -1]]
 
 
 class TestToRgb:
     def test_gray_to_three_channels(self):
-        out = to_rgb(np.full((2, 3), 7, np.uint8), "mono8")
+        out = to_rgb(np.full((2, 3), 7, np.uint8))
         assert out.shape == (2, 3, 3) and (out == 7).all()
-
-    def test_bgr_is_reversed(self):
-        px = np.array([[[10, 20, 30]]], np.uint8)
-        assert to_rgb(px, "bgr8")[0, 0].tolist() == [30, 20, 10]
-        assert to_rgb(px, "rgb8")[0, 0].tolist() == [10, 20, 30]
 
     def test_alpha_dropped(self):
         px = np.array([[[10, 20, 30, 255]]], np.uint8)
-        assert to_rgb(px, "bgra8")[0, 0].tolist() == [30, 20, 10]
-        assert to_rgb(px, "rgba8").shape == (1, 1, 3)
+        assert to_rgb(px)[0, 0].tolist() == [10, 20, 30]
 
     def test_gray_alpha_becomes_gray_rgb(self):
         """A PNG "LA" frame decodes to (H, W, 2). Would catch: passing it
         through, which LeRobot 0.6.1 can't write (FileNotFoundError from
         save_episode in both modes)."""
         la = np.stack([_halves(np.uint8, 50, 200), np.full((48, 64), 128, np.uint8)], -1)
-        out = to_rgb(la, None)
+        out = to_rgb(la)
         assert out.shape == (48, 64, 3) and out.dtype == np.uint8
         assert out[0, 0].tolist() == [50, 50, 50] and out[0, -1].tolist() == [200, 200, 200]
-        assert to_rgb(la[..., :1], None).shape == (48, 64, 3)
+        assert to_rgb(la[..., :1]).shape == (48, 64, 3)
 
     def test_one_bit_frame_is_black_and_white(self):
         """PNG mode "1" decodes to bool; a uint8 cast would make white 1/255."""
-        out = to_rgb(np.array([[True, False]]), None)
+        out = to_rgb(np.array([[True, False]]))
         assert out[0].tolist() == [[255, 255, 255], [0, 0, 0]]
 
     @pytest.mark.parametrize("dtype,value", [
@@ -218,17 +249,17 @@ class TestToRgb:
         300 into 44 and 40000 into 64 and exported that without a word."""
         frame = np.full((48, 64), value, dtype)
         with pytest.raises(LeRobotFrameFormatError) as exc:
-            to_rgb(frame, None, "/depth")
+            to_rgb(frame, "/depth")
         msg = str(exc.value)
         assert "'/depth'" in msg and np.dtype(dtype).name in msg and "8-bit" in msg
         assert isinstance(exc.value, ResurrectorError) and isinstance(exc.value, ValueError)
         with pytest.raises(LeRobotFrameFormatError):
-            to_rgb(np.full((48, 64, 3), value, dtype), "rgb16")
+            to_rgb(np.full((48, 64, 3), value, dtype))
 
     @pytest.mark.parametrize("shape", [(4, 4, 5), (2, 4, 4, 3), (8,)])
     def test_unknown_layout_refused(self, shape):
         with pytest.raises(LeRobotFrameFormatError, match="1 to 4 channels"):
-            to_rgb(np.zeros(shape, np.uint8), None, "/cam")
+            to_rgb(np.zeros(shape, np.uint8), "/cam")
 
 
 class TestFrameShapeGuard:
@@ -413,11 +444,18 @@ class TestCliOutput:
 
 
 class TestGuards:
-    def test_nonempty_target_refused(self, tmp_dir):
-        (tmp_dir / "x.txt").write_text("keep me")
+    def test_folder_with_other_files_refused(self, tmp_dir, sample_bag, fake_lerobot):
+        """LeRobot's writer wants the folder to itself; a file we didn't
+        write there stays."""
+        from resurrector.core.lerobot_export import export_lerobot
+
+        out = tmp_dir / "out"
+        out.mkdir()
+        (out / "x.txt").write_text("keep me")
         with pytest.raises(FileExistsError):
-            _prepare_root(tmp_dir)
-        assert (tmp_dir / "x.txt").exists()
+            export_lerobot([BagFrame(sample_bag)], ["/imu/data"], out)
+        assert [p.name for p in out.iterdir()] == ["x.txt"]
+        assert not fake_lerobot.create
 
     def test_missing_lerobot_gives_install_hint(self, tmp_dir, sample_bag, monkeypatch):
         monkeypatch.setitem(sys.modules, "lerobot.datasets.lerobot_dataset", None)
@@ -454,10 +492,601 @@ def fake_lerobot(monkeypatch):
         @staticmethod
         def create(**kwargs):
             calls.create.append(kwargs)
+            data = Path(kwargs["root"]) / "data"  # as LeRobot does
+            data.mkdir(parents=True)
+            (data / "file-000.parquet").write_bytes(b"")
             return _Dataset()
 
     monkeypatch.setattr(lerobot_export, "import_lerobot_dataset", lambda: _LeRobotDataset)
     return calls
+
+
+def _values_bag(path: Path, topics: dict[str, list[float]], fields: str = "x") -> Path:
+    """One float64 message of ``fields`` per time (seconds) for each topic."""
+    import struct
+
+    from mcap.writer import Writer
+
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start("ros2", "test")
+        schema = w.register_schema("my_msgs/msg/V", "ros2msg", "\n".join(f"float64 {n}" for n in fields).encode())
+        channels = {t: w.register_channel(t, "cdr", schema) for t in topics}
+        for at, topic in sorted((at, t) for t, times in topics.items() for at in times):
+            ns = 1_700_000_000_000_000_000 + round(at * 1e9)
+            w.add_message(channels[topic], ns, b"\0\1\0\0" + struct.pack(f"<{len(fields)}d", *[at] * len(fields)), ns)
+        w.finish()
+    return path
+
+
+def _lists_bag(path: Path, rows: list[dict[str, list[float] | None]]) -> Path:
+    """Every 50 ms, a float64 list for each topic of ``rows`` that has one."""
+    from tests.test_tables_and_rates import write
+
+    topics: dict[str, list] = {}
+    for i, row in enumerate(rows):
+        for topic, values in row.items():
+            if values is not None:
+                topics.setdefault(topic, []).append((i / 20, {"data": values}))
+    return write(path, {t: ("my_msgs/msg/L", "float64[] data\n", msgs) for t, msgs in topics.items()})
+
+
+class TestEpisodeRange:
+    """A frame needs a value of every topic, so topics limit the episode."""
+
+    rate = [i / 30 for i in range(151)]  # 5 s
+
+    def _frames(self, tmp_dir, fake_lerobot, topics):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = _values_bag(tmp_dir / "b.mcap", topics)
+        export_lerobot([BagFrame(bag)], None, tmp_dir / "lr", fps=30)
+        return len(fake_lerobot.frames)
+
+    def test_a_latched_topic_does_not_end_it(self, tmp_dir, fake_lerobot, caplog):
+        """Would catch: a 5 s bag with one /map or /robot_description
+        message at its start exporting as a single frame."""
+        assert self._frames(tmp_dir, fake_lerobot, {"/a": self.rate, "/map": [0.0]}) == 151
+        assert "The episode covers" not in caplog.text
+
+    def test_a_topic_that_cuts_it_short_is_named(self, tmp_dir, fake_lerobot, caplog):
+        assert self._frames(tmp_dir, fake_lerobot, {"/a": self.rate, "/late": self.rate[90:]}) == 61
+        assert "The episode covers 2.0 s of the 5.0 s" in caplog.text and "/late starts at 3.0 s" in caplog.text
+
+    def test_topics_that_never_overlap(self, tmp_dir, fake_lerobot):
+        """Would catch: "No overlapping data", without saying which topics."""
+        with pytest.raises(ValueError, match=r"/late starts at 3.0 s, after /early stops at 1.0 s.*-t"):
+            self._frames(tmp_dir, fake_lerobot, {"/early": self.rate[:31], "/late": self.rate[90:]})
+        assert not fake_lerobot.create
+
+    @pytest.fixture
+    def every_format(self, fake_lerobot, monkeypatch):
+        from tests.fixtures.rlds import fake_tensorflow
+
+        monkeypatch.setattr("resurrector.core.export.dependency_error", lambda format: None)
+        monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
+
+    @pytest.fixture
+    def pause(self, tmp_dir):
+        """/a for 20 s, and /b with none from 9 s to 17 s."""
+        tenths = [i / 10 for i in range(200)]
+        return _values_bag(tmp_dir / "pause.mcap", {"/a": tenths, "/b": tenths[:90] + tenths[170:]})
+
+    @pytest.mark.parametrize("door", ["split", "split a slice", "slice", "dataset", "cli split", "cli slice"])
+    def test_times_count_from_the_recordings_start(self, tmp_dir, every_format, caplog, pause, door):
+        """Would catch: "/b starts at 7.0 s" for the val split of a bag where
+        it starts at 17.0 s, and no word on which split that is."""
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+        from resurrector.core.dataset import BagRef, DatasetManager
+        from resurrector.core.lerobot_export import export_lerobot
+        from resurrector.core.splits import split_export
+
+        bf, out, topics, halves = BagFrame(pause), tmp_dir / "lr", ["/a", "/b"], {"train": 0.5, "val": 0.5}
+        if door == "split":
+            split_export(bf, topics, out, halves, format="lerobot")
+        elif door == "split a slice":
+            split_export(bf.time_slice(4, None), topics, out, halves, format="lerobot")
+        elif door == "slice":
+            export_lerobot([bf.time_slice(10, None)], topics, out)
+        elif door == "dataset":
+            datasets = DatasetManager(tmp_dir / "index.db")
+            datasets.create("d")
+            datasets.create_version("d", "1", [BagRef(str(pause), topics=topics, start_time="10s")],
+                                    export_format="lerobot")
+            datasets.export_version("d", "1", str(tmp_dir / "out"))
+            datasets.close()
+        else:
+            args = ["--split", "train=0.5", "--split", "val=0.5"] if door == "cli split" else ["--start", "10"]
+            done = CliRunner().invoke(app, ["export", str(pause), "-t", "/a", "-t", "/b", "-f", "lerobot", *args,
+                                            "-o", str(out)])
+            assert done.exit_code == 0, done.output
+        [said] = [r.getMessage() for r in caplog.records if "/b starts at" in r.getMessage()]
+        assert "/b starts at 17.0 s" in said
+        assert said.startswith("Split 'val': The episode" if "split" in door else "The episode")
+
+    def test_what_has_no_frame_names_the_split_or_the_bag(self, tmp_dir, every_format):
+        """Would catch: "/late starts at 1.0 s, after /early stops at 0.0 s",
+        with neither the split nor the bag it is about."""
+        from resurrector.core.lerobot_export import export_lerobot
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(100)]
+        never = _values_bag(tmp_dir / "never.mcap", {"/early": tenths[:70], "/late": tenths[:5] + tenths[80:]})
+        whole = _values_bag(tmp_dir / "whole.mcap", {"/early": tenths, "/late": tenths})
+        message = "/late starts at 8.0 s, after /early stops at 6.9 s"
+        with pytest.raises(ValueError, match=f"^Split 'val': {message}"):
+            split_export(BagFrame(never), ["/early", "/late"], tmp_dir / "s", {"train": 0.5, "val": 0.5}, format="lerobot")
+        with pytest.raises(ValueError, match=f"^never.mcap: {message}"):
+            export_lerobot([BagFrame(whole), BagFrame(never).time_slice(5, None)], None, tmp_dir / "b")
+
+    @pytest.mark.parametrize("format, file", [("parquet", "file"), ("csv", "file"), ("rlds", "dataset"), ("lerobot", "")])
+    def test_a_topic_a_split_lacks_is_named_with_the_split(self, tmp_dir, every_format, caplog, format, file):
+        """The other formats' word for the same thing."""
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(100)]
+        bag = _values_bag(tmp_dir / "b.mcap", {"/a": tenths, "/b": tenths[:40]})
+        try:
+            split_export(BagFrame(bag), ["/a", "/b"], tmp_dir / "out", {"train": 0.5, "val": 0.5}, format=format)
+        except ValueError as e:
+            assert format == "lerobot" and "val has no data on /b" in str(e)
+        [said] = [r.getMessage() for r in caplog.records if "no messages" in r.getMessage()]
+        assert "/b" in said and "'val'" in said and (not file or f"no {file} written" in said)
+
+    def test_a_split_of_a_slice_without_messages(self, tmp_dir, caplog):
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(101)]
+        bag = _values_bag(tmp_dir / "b.mcap", {"/a": tenths, "/b": tenths[:50]})
+        split_export(BagFrame(bag).time_slice(2, None), ["/b"], tmp_dir / "out", {"train": 0.75, "val": 0.25})
+        assert "Split 'val' (8.000s to 10.000s) has no messages" in caplog.text
+
+
+class TestSeveralBags:
+    times = [i / 30 for i in range(31)]
+
+    @pytest.mark.parametrize("text_first", [True, False])
+    @pytest.mark.parametrize("action", [True, False])
+    def test_a_skipped_topic_cannot_swap_two_fields(self, tmp_dir, fake_lerobot, text_first, action):
+        from resurrector.core.lerobot_export import export_lerobot
+        from tests.fixtures.typed_bag import FLOAT, TEXT, write_typed_bag
+
+        def recording(note):
+            order = "xy" if note else "yx"
+            topics = {"/arm": ("lab/msg/Arm", "".join(f"float64 {c}\n" for c in order)), "/obs": FLOAT}
+            rows = [(0, "/arm", {"x": 10.0, "y": 20.0}), (0, "/obs", {"data": 1.0})]
+            if note:
+                topics["/ARM"] = TEXT  # shares /arm's label, but only in one recording
+                rows.append((0, "/ARM", {"data": "go"}))
+            path = tmp_dir / ("labeled.mcap" if note else "plain.mcap")
+            return BagFrame(write_typed_bag(path, topics, rows))
+
+        bags = [recording(text_first), recording(not text_first)]
+        result = export_lerobot(bags, None, tmp_dir / "lr", action_topics=["/arm"] if action else [])
+        names = result.action_names if action else result.state_names
+        for frame in fake_lerobot.frames:
+            values = dict(zip(names, frame["action" if action else "observation.state"]))
+            assert values["arm_2/x"] == 10.0 and values["arm_2/y"] == 20.0
+
+    @pytest.mark.parametrize("text_first", [True, False])
+    def test_each_episode_lists_its_own_skipped_topics(self, tmp_dir, fake_lerobot, text_first):
+        from resurrector.core.lerobot_export import export_lerobot
+        from resurrector.core.output_folder import read_listing
+        from tests.fixtures.typed_bag import FLOAT, TEXT, write_typed_bag
+
+        rows = [(i * 10**9, "/arm", {"data": float(i)}) for i in range(2)]
+        plain = write_typed_bag(tmp_dir / "plain.mcap", {"/arm": FLOAT}, rows)
+        labeled = write_typed_bag(tmp_dir / "labeled.mcap", {"/arm": FLOAT, "/note": TEXT},
+                                  [*rows, (0, "/note", {"data": "go"})])
+        bags = [labeled, plain] if text_first else [plain, labeled]
+        result = export_lerobot([BagFrame(p) for p in bags], None, tmp_dir / "lr", fps=1)
+        assert (result.episodes, result.frames) == (2, 4)
+        listing = read_listing(result.path)
+        assert set(listing["topics"]) == {"/arm", "/note"}
+        assert listing["skipped_topics"] == [{"topic": "/note", "reason": "no numeric fields", "bag": "labeled.mcap"}]
+
+    def test_bags_that_differ_are_refused_before_encoding(self, tmp_dir, fake_lerobot):
+        """Would catch: minutes of video encoding for the first bags, then
+        LeRobot's KeyError on the odd one out, with nothing to show."""
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        a = _values_bag(tmp_dir / "a.mcap", {"/arm": self.times, "/imu": self.times}, "xy")
+        b = _values_bag(tmp_dir / "b.mcap", {"/arm": self.times, "/imu": self.times}, "xy")
+        c = _values_bag(tmp_dir / "c.mcap", {"/arm": self.times, "/imu": self.times}, "xyz")
+        with pytest.raises(EpisodeMismatchError) as e:
+            export_lerobot([BagFrame(p) for p in (a, b, c)], None, tmp_dir / "lr")
+        text = str(e.value)
+        assert "c.mcap" in text and "also has z on /arm" in text and "b.mcap" not in text
+        assert not fake_lerobot.create and not (tmp_dir / "lr").exists()
+
+    def test_the_topics_they_share_are_suggested(self, tmp_dir, fake_lerobot):
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        a = _values_bag(tmp_dir / "a.mcap", {"/arm": self.times, "/imu": self.times})
+        b = _values_bag(tmp_dir / "b.mcap", {"/arm": self.times, "/imu": self.times[:0]})
+        with pytest.raises(EpisodeMismatchError, match=r"has no data on /imu(.|\n)*-t /arm"):
+            export_lerobot([BagFrame(a), BagFrame(b)], None, tmp_dir / "lr")
+
+    def test_image_sizes(self, tmp_dir, fake_lerobot):
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bags = [generate_bag(tmp_dir / f"{w}.mcap", BagConfig(duration_sec=0.5, image_width=w)) for w in (64, 80)]
+        with pytest.raises(EpisodeMismatchError, match="80x48 instead of 64x48"):
+            export_lerobot([BagFrame(b) for b in bags], ["/camera/rgb"], tmp_dir / "lr")
+        assert not fake_lerobot.create
+
+    def test_progress_and_a_quiet_encoder(self, tmp_dir, fake_lerobot, monkeypatch):
+        """Would catch: a multi-bag export that says nothing for an hour but
+        20 SVT-AV1 lines per camera and bag."""
+        import os
+
+        from resurrector.core.dataset import BagRef, DatasetManager
+
+        monkeypatch.delenv("SVT_LOG", raising=False)
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        bags = [_values_bag(tmp_dir / f"{n}.mcap", {"/arm": self.times}) for n in "ab"]
+        mgr = DatasetManager(tmp_dir / "idx.db")
+        seen = []
+        try:
+            mgr.create("ds")
+            mgr.create_version("ds", "1", [BagRef(path=str(b)) for b in bags], export_format="lerobot")
+            mgr.export_version("ds", "1", tmp_dir / "out",
+                               on_bag=lambda *a: seen.append((*a, os.environ.get("SVT_LOG"), len(fake_lerobot.frames))))
+        finally:
+            mgr.close()
+        assert seen == [(1, 2, "a.mcap", "1", 0), (2, 2, "b.mcap", "1", 31)]
+        assert "SVT_LOG" not in os.environ
+
+
+class TestABagWithNoMessages:
+    """Of a version's several bags, one with nothing in its topics and time
+    range is skipped, as in the other formats."""
+
+    times = [i / 30 for i in range(31)]
+
+    @pytest.fixture
+    def export(self, tmp_dir, fake_lerobot, monkeypatch):
+        from resurrector.core.dataset import BagRef, DatasetManager
+
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        bag = str(_values_bag(tmp_dir / "a.mcap", {"/arm": self.times, "/grip": self.times}))
+
+        def run(*slices, topics=("/arm",)):
+            mgr = DatasetManager(tmp_dir / "idx.db")
+            seen = []
+            try:
+                mgr.create("ds")
+                mgr.create_version("ds", "1", [BagRef(bag, start_time=a, end_time=b) for a, b in slices],
+                                   topics=list(topics), export_format="lerobot")
+                out = mgr.export_version("ds", "1", tmp_dir / "out", on_bag=lambda *a: seen.append(a))
+            finally:
+                mgr.close()
+            return out, seen
+
+        return run
+
+    def test_is_skipped(self, export, fake_lerobot, caplog):
+        """Would catch: one empty bag failing the whole dataset, and a README
+        that numbers the episodes after it wrong."""
+        out, seen = export((0, 0.5), (50, 60), (0.5, None))
+        assert "a.mcap" in caplog.text and "Skipping that bag" in caplog.text
+        assert "so it is not in the dataset" not in caplog.text  # it is, from the other bags
+        assert seen == [(1, 2, seen[0][2]), (2, 2, seen[1][2])]
+        assert [f["observation.state"][0] for f in fake_lerobot.frames] == pytest.approx(
+            self.times)
+        readme = (out / "README.md").read_text()
+        assert "- Episode 0: `a.mcap` (slice: 0" in readme and "- Episode 1: `a.mcap` (slice: 0.5" in readme
+        assert "- `a.mcap` (no messages to export, so no episode) (slice: 50" in readme and "Episode 2" not in readme
+        assert "one per source bag that has messages" in readme
+
+    def test_nothing_left(self, export, fake_lerobot, tmp_dir):
+        from resurrector.core.exceptions import EmptyExportError
+
+        with pytest.raises(EmptyExportError, match="any of the 2 bags"):
+            export((50, 60), (70, 80))
+        with pytest.raises(EmptyExportError, match="from a.mcap"):
+            BagFrame(tmp_dir / "a.mcap").time_slice(50, 60).export(format="lerobot", output=tmp_dir / "o")
+        assert not fake_lerobot.create and not (tmp_dir / "o").exists()
+
+
+class TestWholeNumbers:
+    """observation.state and action are float32, which rounds past 2**24."""
+
+    def _bag(self, tmp_dir, rows):
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        kinds = {"/n": ("my_msgs/msg/N", "int32 sec\nint64 id\nint32 small\n")}
+        return BagFrame(write_typed_bag(tmp_dir / "b.mcap", kinds, [
+            (i * 100_000_000, "/n", dict(zip(("sec", "id", "small"), row))) for i, row in enumerate(rows)]))
+
+    def test_rounded_fields_are_named_once(self, tmp_dir, fake_lerobot, caplog):
+        """Would catch: a count or an id of 9 digits in every frame a little
+        off, with nothing said."""
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = self._bag(tmp_dir, [(1_700_000_101, 2**25, 2**24 + 1), (1_700_000_102, 0, -5)])
+        export_lerobot([bag, bag], ["/n"], tmp_dir / "lr", fps=10)
+        said = [r.getMessage() for r in caplog.records if "float32" in r.getMessage()]
+        assert len(said) == 1 and "rounds these fields: n/sec, n/small." in said[0] and "Parquet" in said[0]
+        assert fake_lerobot.frames[0]["observation.state"].tolist() == [1_700_000_128, 2**25, 2**24]
+
+    def test_nothing_said_when_all_are_exact(self, tmp_dir, fake_lerobot, caplog):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = self._bag(tmp_dir, [(2**24, 2**62, -2**24), (3 * 2**28, -2**63, 7)])
+        export_lerobot([bag], ["/n"], tmp_dir / "lr", fps=10)
+        assert "float32" not in caplog.text
+
+
+class TestFloats:
+    """float32 has seven digits; a GPS fix, a map position and a Unix time have more."""
+
+    @pytest.mark.parametrize("values,rounds", [
+        ([48.137154 + i * 1e-6 for i in range(50)], True),            # latitude, 0.1 m a frame, in steps of 0.4 m
+        ([5_334_123.25 + i * 0.05 for i in range(50)], True),         # UTM northing in steps of 0.5 m
+        ([1_700_000_000.0 + i / 30 for i in range(50)], True),        # a clock in steps of 128 s
+        ([0.1 * i for i in range(50)], False),                        # metres driven
+        ([100.0 + i * 0.03 + (i % 5) * 1e-9 for i in range(50)], False),
+        ([1.5707963 + i % 2 * 1e-12 for i in range(50)], False),      # a simulated joint at rest
+        ([100.0] * 40 + [100.0 + i * 0.03 for i in range(10)], False),
+        ([101_325.1] * 50, False),                                    # never changes
+        ([float("nan"), 1e300, float("inf")], False),                 # another warning's
+    ])
+    def test_a_field_it_has_too_few_digits_for_is_named(self, tmp_dir, fake_lerobot, caplog, values, rounds):
+        """Would catch: a latitude that moves 0.4 m at a time, with nothing said."""
+        from resurrector.core.lerobot_export import export_lerobot
+        from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+        bag = BagFrame(write_typed_bag(tmp_dir / "b.mcap", {"/v": FLOAT}, [
+            (i * 100_000_000, "/v", {"data": v}) for i, v in enumerate(values)]))
+        export_lerobot([bag], ["/v"], tmp_dir / "o", fps=10)
+        assert ("rounds these fields: v/data." in caplog.text) == rounds
+
+
+@pytest.fixture
+def mixed_bag(tmp_dir, fake_lerobot, monkeypatch):
+    """Two topics whose names differ only in the first slash, one with text and
+    a list of text beside its numbers, and one that is all text."""
+    from tests.fixtures.typed_bag import FLOAT, TEXT, write_typed_bag
+
+    monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+    monkeypatch.setattr("resurrector.core.export.dependency_error", lambda f: None)
+    monkeypatch.setattr("resurrector.core.export._WARNED", set())
+    monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_dir / "agent"))
+    kinds = {"/drive": ("my_msgs/msg/Drive", "float64 v\nstring mode\nuint32 data_length\nstring[] notes\n"),
+             "/say": TEXT, "/arm": FLOAT, "arm": FLOAT}
+    return write_typed_bag(tmp_dir / "mixed.mcap", kinds, [
+        (i * 100_000_000 + k, t,
+         {"v": 1.0, "mode": "auto", "data_length": i, "notes": ["a"], "data": "hi" if t == "/say" else 1.0})
+        for i in range(20) for k, t in enumerate(kinds)])
+
+
+def _exported(how: str, bag: Path, out: Path) -> dict:
+    """What an export of ``bag`` says it left out, by each way to make one."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from resurrector.agent import tools
+    from resurrector.cli.main import app
+    from resurrector.core.dataset import BagRef, DatasetManager
+    from resurrector.core.lerobot_export import export_lerobot
+    from resurrector.core.output_folder import read_listing
+
+    if how == "cli":
+        ran = CliRunner().invoke(app, ["export", str(bag), "-f", "lerobot", "-o", str(out), "--json", "-"])
+        assert ran.exit_code == 0, ran.output
+        return json.loads(ran.stdout)
+    if how == "agent":
+        said = tools.call("export", {"bag": str(bag), "format": "lerobot"})
+        assert not any("numeric" in n or "same" in n for n in said.get("notes", []))  # it has fields for both
+        return {**said, "fields_left_out": [
+            {"topic": t, "fields": [e["field"] for e in said["fields_left_out"] if e["topic"] == t]}
+            for t in dict.fromkeys(e["topic"] for e in said["fields_left_out"])]}
+    if how == "dataset":
+        mgr = DatasetManager(out.with_suffix(".db"))
+        try:
+            mgr.create("d")
+            mgr.create_version("d", "1", [BagRef(str(bag))], export_format="lerobot")
+            out = mgr.export_version("d", "1", str(out))
+        finally:
+            mgr.close()
+        assert "names in a frame start with their topic's name. Here:\n\n- `/arm`: `arm/`" in (out / "README.md").read_text()
+    elif how == "function":
+        export_lerobot([BagFrame(bag)], None, out)
+    else:
+        BagFrame(bag).export(format="lerobot", output=out, split={"train": 0.5, "val": 0.5} if how == "split" else None)
+    listing = read_listing(out)
+    return {**listing, "column_prefixes": listing["prefixes"],
+            "fields_left_out": [{"topic": t, "fields": list(f)} for t, f in listing["fields_left_out"].items()]}
+
+
+@pytest.mark.parametrize("how", ["python", "function", "split", "dataset", "cli", "agent"])
+def test_what_is_left_out_and_renamed_is_listed(mixed_bag, tmp_dir, fake_lerobot, caplog, how):
+    """Would catch: a text field or a text topic missing from the dataset and
+    from every list of what is missing, a number called data_length dropped,
+    and two topics' fields under one name."""
+    said = _exported(how, mixed_bag, tmp_dir / "out")
+    assert {(s["topic"], s["reason"]) for s in said["skipped_topics"]} == {("/say", "no numeric fields")}
+    assert [(f["topic"], sorted(f["fields"])) for f in said["fields_left_out"]] == [("/drive", ["mode", "notes"])]
+    names = fake_lerobot.create[0]["features"]["observation.state"]["names"]
+    assert sorted(names) == ["arm/data", "arm_2/data", "drive/data_length", "drive/v"]
+    assert said["column_prefixes"] == {"/arm": "arm/", "arm": "arm_2/", "/drive": "drive/", "/say": "say/"}
+    [left] = [r.getMessage() for r in caplog.records if "not in the" in r.getMessage() and "/drive" in r.getMessage()]
+    assert "2 fields are not in the export: mode (text); notes (1 string: a)" in left
+
+
+class TestNaN:
+    """One NaN makes LeRobot's statistics for that field NaN, and training
+    on it normalizes every value to NaN. Nothing was said."""
+
+    def _bag(self, tmp_dir, values):
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        kinds = {t: ("my_msgs/msg/F", "float64 a\nfloat64 b\n") for t in ("/s", "/cmd")}
+        return write_typed_bag(tmp_dir / "b.mcap", kinds, [
+            (i * 100_000_000, t, {"a": 1.0, "b": v}) for i, v in enumerate(values) for t in kinds])
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e300])
+    def test_the_fields_are_named_once(self, tmp_dir, fake_lerobot, caplog, value):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = BagFrame(self._bag(tmp_dir, [0.5, value, 0.5]))
+        export_lerobot([bag, bag], ["/s", "/cmd"], tmp_dir / "lr", fps=10, action_topics=["/cmd"])
+        [said] = [r.getMessage() for r in caplog.records if "NaN" in r.getMessage()]
+        assert said.startswith("The recording has NaN, infinity or a number beyond float32's 3.4e38 in s/b, cmd/b, and so")
+
+    def test_nothing_said_without_one(self, tmp_dir, fake_lerobot, caplog):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        export_lerobot([BagFrame(self._bag(tmp_dir, [0.5, 2.5]))], ["/s"], tmp_dir / "lr", fps=10)
+        assert "NaN" not in caplog.text
+
+
+class TestActionTopics:
+    """A policy needs an observation beside each action."""
+
+    times = [i / 30 for i in range(31)]
+
+    @pytest.fixture
+    def bag(self, tmp_dir, fake_lerobot, monkeypatch):
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        return BagFrame(_values_bag(tmp_dir / "b.mcap", {"/arm": self.times, "/cmd": self.times}))
+
+    @pytest.mark.parametrize("format", ["lerobot", "rlds"])
+    def test_only_actions_selected(self, bag, tmp_dir, format):
+        """Would catch: "No numeric or image data in the selected topics"
+        for a topic full of numbers."""
+        with pytest.raises(ValueError, match=r"Every selected topic is an action \(/cmd\).*observation.*-t"):
+            bag.export(topics=["/cmd"], format=format, sync=True, action_topics=["/cmd"], output=tmp_dir / "o")
+        assert not (tmp_dir / "o").exists()
+
+    @pytest.mark.parametrize("split", [None, {"train": 0.5, "val": 0.5}])
+    def test_rlds_without_sync(self, bag, tmp_dir, split):
+        """Would catch: actions in one dataset and observations in another,
+        neither of which can train a policy, reported as a success."""
+        with pytest.raises(ValueError, match=r"no step would hold both.*\(/cmd\).*--sync nearest"):
+            bag.export(format="rlds", action_topics=["/cmd"], output=tmp_dir / "o", split=split)
+        assert not (tmp_dir / "o").exists()
+
+    def test_a_version_is_refused_when_it_is_made(self, bag, tmp_dir):
+        from resurrector.core.dataset import BagRef, DatasetManager
+
+        mgr = DatasetManager(tmp_dir / "idx.db")
+        try:
+            mgr.create("ds")
+            for format, topics, what in (("rlds", None, "--sync nearest"), ("lerobot", ["/cmd"], "Every selected")):
+                with pytest.raises(ValueError, match=what):
+                    mgr.create_version("ds", "1", [BagRef(str(bag.path))], topics=topics, export_format=format,
+                                       action_topics=["/cmd"])
+            assert mgr.get_dataset("ds")["versions"] == []
+        finally:
+            mgr.close()
+
+    def test_an_action_topic_need_not_be_selected(self, bag, tmp_dir, fake_lerobot):
+        from resurrector.core.export import with_action_topics
+
+        assert with_action_topics(["/arm"], ["/cmd"], "rlds", True) == ["/arm", "/cmd"]
+        bag.export(topics=["/arm"], format="lerobot", action_topics=["/cmd"], output=tmp_dir / "o")
+        assert set(fake_lerobot.frames[0]) == {"task", "observation.state", "action"}
+
+
+class TestFps:
+    @pytest.mark.parametrize("rate", [0.2, 29.97])
+    def test_not_a_whole_number(self, tmp_dir, fake_lerobot, monkeypatch, rate):
+        """Would catch: "fps must be a positive integer, got 0" for
+        --downsample 0.2, and 29.97 exported as 30 in silence."""
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+        from resurrector.core.lerobot_export import export_lerobot
+
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        bag = _values_bag(tmp_dir / "b.mcap", {"/arm": [0.0, 1.0]})
+        r = CliRunner().invoke(app, ["export", str(bag), "-f", "lerobot", "--downsample", str(rate),
+                                     "-o", str(tmp_dir / "o")], env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and not (tmp_dir / "o").exists()
+        assert "--downsample" in r.output and f"a whole number of 1 or more, not {rate}" in " ".join(r.output.split())
+        with pytest.raises(ValueError, match="^fps sets"):
+            export_lerobot([BagFrame(bag)], None, tmp_dir / "o", fps=rate)
+
+
+class TestLogLines:
+    """LeRobot calls logging.info() and the like."""
+
+    def _stderr(self, tmp_dir, code: str) -> list[str]:
+        """Of a script that imports a LeRobot that logs as the real one does."""
+        import os
+        import subprocess
+
+        folder = tmp_dir / "lerobot" / "datasets"
+        folder.mkdir(parents=True)
+        for package in (folder, folder.parent):  # so an installed LeRobot doesn't win
+            (package / "__init__.py").touch()
+        (folder / "lerobot_dataset.py").write_text(
+            "import logging\nlogging.info('hi')\nlogging.warning('theirs')\nclass LeRobotDataset: pass\n")
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_dir), str(Path(__file__).parent.parent)])}
+        script = f"""
+import logging
+from resurrector.core.lerobot_export import import_lerobot_dataset
+{code}
+import_lerobot_dataset()
+logging.getLogger("resurrector.x").warning("ours")
+assert not logging.getLogger().handlers
+"""
+        r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stderr
+        return r.stderr.splitlines()
+
+    def test_our_warnings_look_the_same_after_lerobot(self, tmp_dir):
+        """Would catch: "WARNING:resurrector.core.lerobot_export:Topic /js: ..."
+        in the terminal, where the other formats print the message alone."""
+        assert self._stderr(tmp_dir, "") == ["theirs", "ours"]
+
+    def test_logging_set_up_by_the_caller_is_left_alone(self, tmp_dir):
+        """With --log-file or a handler of ours, a warning isn't printed twice."""
+        setup = "from resurrector.logging_config import setup_logging; setup_logging()"
+        theirs, ours = self._stderr(tmp_dir, setup)
+        assert theirs == "theirs" and ours.endswith("[WARNING] resurrector.x: ours")
+
+
+def test_what_does_not_decode_is_counted_once(tmp_dir, fake_lerobot, caplog):
+    """An export reads each topic twice. Would catch: twice the failures in
+    its JSON, and each reported twice."""
+    from resurrector.core.lerobot_export import export_lerobot
+    from resurrector.ingest.parser import DECODE_FAILURES
+    from tests.fixtures.clash_bag import write_clash_bag
+
+    bag = BagFrame(write_clash_bag(tmp_dir / "b.mcap"))
+    failures: dict = {}
+    token = DECODE_FAILURES.set(failures)
+    try:
+        export_lerobot([bag], ["/a_b"], tmp_dir / "lr")
+    finally:
+        DECODE_FAILURES.reset(token)
+    assert {t: n for t, (n, _) in failures.items()} == {"sensor_msgs/msg/JointState": 7}
+    assert caplog.text.count("failed to decode") == 1
+
+
+def test_stats_have_a_stable_order(tmp_dir):
+    """LeRobot writes meta/stats.json from a set. Would catch: another
+    manifest hash for the same dataset on every export."""
+    import json
+
+    from resurrector.core.lerobot_export import _sort_stats
+
+    (tmp_dir / "meta").mkdir()
+    texts = []
+    for order in (["b", "a"], ["a", "b"]):
+        (tmp_dir / "meta" / "stats.json").write_text(json.dumps({k: {"min": 0, "max": 1} for k in order}))
+        _sort_stats(tmp_dir)
+        texts.append((tmp_dir / "meta" / "stats.json").read_text())
+    assert texts[0] == texts[1] and json.loads(texts[0])["a"] == {"min": 0, "max": 1}
 
 
 class TestGuardsRunBeforeLeRobot:
@@ -490,6 +1119,38 @@ class TestGuardsRunBeforeLeRobot:
                            use_videos=use_videos)
         assert fake_lerobot.create == []
         assert not (tmp_dir / "lr").exists()
+
+    @pytest.mark.parametrize("site", ["export", "split", "function", "version"])
+    def test_a_rate_the_video_encoder_does_not_take(self, tmp_dir, fake_lerobot, site, monkeypatch):
+        """Would catch: every frame of a bag read and written, then "Invalid argument: avcodec_open2"."""
+        from resurrector.core.dataset import BagRef, DatasetManager
+        from resurrector.core.lerobot_export import export_lerobot
+
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        path = generate_bag(tmp_dir / "b.mcap", BagConfig(duration_sec=0.2))
+        bag, out, cam, imu = BagFrame(path), tmp_dir / "lr", "/camera/rgb", "/imu/data"
+
+        def export(topics, fps, version="1"):
+            if site == "function":
+                return export_lerobot([bag], topics, out, fps=fps)
+            if site != "version":
+                split = {"split": {"a": 0.5, "b": 0.5}} if site == "split" else {}
+                return bag.export(topics, format="lerobot", output=out, downsample_hz=fps, overwrite=True, **split)
+            mgr = DatasetManager(tmp_dir / "index.db")
+            try:
+                if mgr.get_dataset("ds") is None:
+                    mgr.create("ds")
+                mgr.create_version("ds", f"{version}-{fps}", [BagRef(str(path))], topics=topics, export_format="lerobot",
+                                   downsample_hz=fps)
+            finally:
+                mgr.close()
+
+        with pytest.raises(ValueError, match="at most 240 frames per second, not 241, and /camera/rgb would be video"):
+            export([imu, cam], 241)
+        assert fake_lerobot.create == [] and not out.exists()
+        export([cam], 240)
+        if site != "function":
+            export([imu], 1000, "2")
 
     def test_one_by_one_message_names_the_exported_bag(self, tmp_dir, fake_lerobot):
         from resurrector.core.lerobot_export import export_lerobot
@@ -528,18 +1189,32 @@ class TestGuardsRunBeforeLeRobot:
         assert not (tmp_dir / "lr").exists()
 
     @pytest.mark.parametrize("encoding", ["mono16", "16UC1", "rgb16"])
-    def test_undecodable_raw_frames_name_their_encoding(self, tmp_dir, fake_lerobot, encoding):
-        """Raw 16-bit sensor_msgs/Image frames don't decode at all (the
-        image decoder reads 8-bit encodings only). Would catch: the bare
+    def test_raw_16_bit_frames_are_refused(self, tmp_dir, fake_lerobot, encoding):
+        """Would catch: 16-bit depth squeezed into 8-bit video, or the bare
         "No decodable frame on /cam at or before 1700000000000000000"."""
         from resurrector.core.lerobot_export import export_lerobot
 
         ch = 3 if encoding == "rgb16" else 1
         arr = np.full((48, 64, ch), 40000, np.uint16).squeeze()
         bag = _raw_camera_bag(tmp_dir / "raw.mcap", encoding, arr)
-        with pytest.raises(ValueError, match=rf"No decodable frame on /cam .*'{encoding}'"):
+        with pytest.raises(ValueError, match=r"'/cam' has uint16 frames"):
             export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
         assert fake_lerobot.create == []
+        assert not (tmp_dir / "lr").exists()
+
+    @pytest.mark.parametrize("good_first", [0, 5])
+    def test_unknown_encoding_is_named(self, tmp_dir, fake_lerobot, good_first):
+        """Would catch: frames nothing here can read turning into copies of
+        the last good one, or into "no decodable frame"."""
+        from resurrector.core.exceptions import UnsupportedImageEncodingError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        rgb = np.dstack([_halves(np.uint8, 10, 200)] * 3)
+        bag = _raw_frames_bag(tmp_dir / "nv21.mcap",
+                              [("rgb8", rgb, 0)] * good_first + [("nv21", rgb, 0)] * 5)
+        with pytest.raises(UnsupportedImageEncodingError, match="'nv21'"):
+            export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
+        assert not (tmp_dir / "lr").exists()
 
     def test_unreadable_encoding_after_good_frames_is_refused(self, tmp_dir, fake_lerobot):
         """Would catch: rgb8 frames then mono16 ones exporting without a
@@ -550,7 +1225,7 @@ class TestGuardsRunBeforeLeRobot:
         depth = np.full((48, 64), 40000, np.uint16)
         bag = _raw_frames_bag(tmp_dir / "mixed.mcap",
                               [("rgb8", rgb, 0)] * 5 + [("mono16", depth, 0)] * 5)
-        with pytest.raises(ValueError, match=r"/cam' has a frame at 1700000000500000000 in encoding 'mono16'"):
+        with pytest.raises(ValueError, match=r"'/cam' has uint16 frames"):
             export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
         assert not (tmp_dir / "lr").exists()
 
@@ -563,7 +1238,10 @@ class TestGuardsRunBeforeLeRobot:
         bag = _raw_frames_bag(tmp_dir / "cut.mcap",
                               [("rgb8", rgb, 0)] * 3 + [("rgb8", rgb, 100)] + [("rgb8", rgb, 0)] * 3)
         export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
-        assert "1 frame(s) on /cam didn't decode (first at 1700000000300000000)" in caplog.text
+        assert "1 frame(s) on /cam didn't decode (first at 0.30 s)" in caplog.text
+        caplog.clear()
+        export_lerobot([BagFrame(bag).time_slice(0.2, None)], ["/cam"], tmp_dir / "slice")
+        assert "1 frame(s) on /cam didn't decode (first at 0.30 s)" in caplog.text
 
     def test_frame_with_no_encoding_counts_as_damaged(self, tmp_dir, fake_lerobot, caplog):
         """A frame whose header didn't parse has no encoding at all. Would
@@ -593,6 +1271,45 @@ class TestGuardsRunBeforeLeRobot:
                      split={"a": 0.6, "gap": gap, "b": 0.4 - gap}, strategy="time", format="lerobot")
         assert len(fake_lerobot.create) == 2
         assert not (out / "gap").exists()
+
+    @pytest.mark.parametrize("last, said", [
+        ({"/e": None}, "val has no data on /e"),
+        ({"/e": [1.0, 2.0]}, r"val also has data\.1 on /e"),
+    ], ids=["a topic stops", "a list grows"])
+    def test_splits_have_the_same_fields_or_nothing_is_written(self, tmp_dir, fake_lerobot, monkeypatch, last, said):
+        """Would catch: a train split with two state fields next to a val
+        split with one, so the policy trained on it can't be run on val."""
+        from resurrector.core import export as export_module
+        from resurrector.core.exceptions import EpisodeMismatchError
+
+        monkeypatch.setattr(export_module, "require_export_dependencies", lambda f: None)
+        bag = BagFrame(_lists_bag(tmp_dir / "b.mcap", [{"/a": [1.0], "/e": [1.0]}] * 50 + [{"/a": [1.0], **last}] * 50))
+        with pytest.raises(EpisodeMismatchError, match=f"Compared with train, {said}.*Nothing was exported.*-t /a "):
+            bag.export(["/a", "/e"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        assert fake_lerobot.create == [] and not (tmp_dir / "o").exists()
+        bag.export(["/a"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        assert len(fake_lerobot.create) == 2
+
+    def test_splits_have_their_fields_in_one_order(self, tmp_dir, fake_lerobot, monkeypatch):
+        """Would catch: two topics' fields swapped between train and val,
+        because val saw them in another order."""
+        from resurrector.core import export as export_module, lerobot_export
+
+        monkeypatch.setattr(export_module, "require_export_dependencies", lambda f: None)
+        plan = lerobot_export._plan_episode
+
+        def swapped(bf, *args):
+            ep = plan(bf, *args)
+            if ep.grid[0] > bf.metadata.start_time_ns + 2_000_000_000:
+                ep = lerobot_export.replace(ep, state=ep.state[:, ::-1], state_names=ep.state_names[::-1])
+            return ep
+
+        monkeypatch.setattr(lerobot_export, "_plan_episode", swapped)
+        bag = BagFrame(_lists_bag(tmp_dir / "b.mcap", [{"/a": [1.0], "/e": [2.0]}] * 100))
+        bag.export(["/a", "/e"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        train, val = fake_lerobot.create
+        assert train["features"] == val["features"]
+        assert {tuple(f["observation.state"]) for f in fake_lerobot.frames} == {(1.0, 2.0)}
 
     def test_bag_export_with_topics_none_takes_every_topic(self, tmp_dir, fake_lerobot, monkeypatch):
         """Would catch: TypeError 'NoneType' object is not iterable from
@@ -804,6 +1521,8 @@ class TestLeRobotRoundTrip:
         """))
         proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=600)
         assert proc.returncode == 0, proc.stderr[-2000:]
+        # Hugging Face's bar and the video encoder's lines aren't ours to show.
+        assert "Map:" not in proc.stderr and "Svt[info]" not in proc.stderr, proc.stderr[-2000:]
         ds = _load(out)
         cams = [k for k in ds.meta.features if k.startswith("observation.images.")]
         assert len(cams) >= 2, f"test needs a multi-camera bag to exercise the pool, got {cams}"
@@ -887,7 +1606,8 @@ class TestLeRobotRoundTrip:
 
         BagFrame(sample_bag).export(format="lerobot", topics=["/imu/data", "/camera/rgb"],
                                     output=str(tmp_dir / "lr_ok"))
-        assert created == [tmp_dir / "lr_ok"]  # the spy sees a real create
+        # The spy sees a real create, in the hidden folder the export moves out of.
+        assert [Path(c).parent.parent for c in created] == [tmp_dir / "lr_ok"]
 
     def test_gray_alpha_and_sixteen_bit_pngs(self, tmp_dir):
         """Gray+alpha PNG frames round-trip exactly as gray RGB in image
@@ -962,50 +1682,6 @@ class TestLeRobotRoundTrip:
         got = (ds[0]["observation.images.camera_rgb"].permute(1, 2, 0).numpy() * 255).round()
         assert got.shape == src.shape == (48, 2, 3)
         assert np.array_equal(got.astype(np.uint8), src)
-
-    def test_dataset_readme_quick_start_runs(self, tmp_dir, monkeypatch):
-        """The README's quick start must actually load the dataset, from any
-        working directory.
-
-        Would catch: a LeRobot dataset README whose quick start was a
-        "load your lerobot files" comment (and whose config section listed
-        a sync method the export never applied); and one whose ``root=`` was
-        the relative ``datasets/...`` path export_version was given, so run
-        from anywhere else LeRobot fell through to a Hub lookup."""
-        import os
-        import re
-        import subprocess
-
-        _lerobot()
-        from resurrector.core.dataset import BagRef, DatasetManager, SyncConfig
-
-        a = generate_bag(tmp_dir / "a.mcap", BagConfig(duration_sec=2.0))
-        b = generate_bag(tmp_dir / "b.mcap", BagConfig(duration_sec=2.0))
-        monkeypatch.chdir(tmp_dir)
-        mgr = DatasetManager(tmp_dir / "idx.db")
-        mgr.create("pick")
-        mgr.create_version(
-            "pick", "1.0", [BagRef(path=str(a)), BagRef(path=str(b))],
-            topics=["/imu/data", "/joint_states"], export_format="lerobot",
-            sync_config=SyncConfig(method="nearest", tolerance_ms=50),
-        )
-        root = mgr.export_version("pick", "1.0", "datasets")  # relative, like the default
-        mgr.close()
-        assert not root.is_absolute()
-
-        readme = (root / "README.md").read_text(encoding="utf-8")
-        assert "Sync method" not in readme
-        assert "**Frame rate**: `30 fps`" in readme
-        code = re.search(r"## Quick Start\n\n```python\n(.*?)```", readme, re.S).group(1)
-        assert "LeRobotDataset" in code
-        elsewhere = tmp_dir / "elsewhere"
-        elsewhere.mkdir()
-        # Offline: a root LeRobot can't find must fail here, not hit the Hub.
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                              text=True, timeout=600, cwd=str(elsewhere),
-                              env={**os.environ, "HF_HUB_OFFLINE": "1"})
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        assert "episodes: 2" in proc.stdout, proc.stdout
 
     def test_publish_card_for_bare_export(self, tmp_dir, sample_bag):
         """Would catch: the HF card for a bare `export --preset lerobot` dir

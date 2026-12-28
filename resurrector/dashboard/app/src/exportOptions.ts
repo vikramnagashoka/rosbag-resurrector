@@ -5,6 +5,7 @@
 // Mirrors Exporter.export in resurrector/core/export.py.
 
 import type { Capability, CapabilityMap, ExportPreset } from './api'
+import { SYNC_DEFAULTS, readSettings, toleranceError, type SyncSettings, type Tolerance } from './lib/syncSettings'
 
 export const LEROBOT_DEFAULT_FPS = 30
 
@@ -19,43 +20,81 @@ export function isLerobot(format: string): boolean {
   return format === 'lerobot'
 }
 
+/** The topics a preset checks. `images` are the camera topics by message
+ * type, as the backend's resolve_preset picks them: by name, /depth/points
+ * is a camera and /front isn't. */
+export function presetTopics(topics: string[], filter: string | null, images: string[]): string[] {
+  if (filter === 'images') return topics.filter(t => images.includes(t))
+  if (filter === 'non-images') return topics.filter(t => !images.includes(t))
+  return topics
+}
+
+/** Why no topic is checked, for the line under the list. */
+export function noTopicsReason(filter: string | null | undefined, images: string[]): string {
+  return filter === 'images' && images.length === 0
+    ? 'This bag has no camera topics, which is all this preset exports.'
+    : 'Choose at least one topic.'
+}
+
+/** Under an empty folder field, which would be a folder beside the dashboard. */
+export const NO_FOLDER = 'Enter an output folder.'
+
 function parseRate(rate: string): number | undefined {
-  return rate.trim() ? parseFloat(rate) : undefined
+  return rate.trim() ? Number(rate) : undefined
 }
 
 /**
- * Why the rate field must block Export, or null when it can be sent.
+ * Why the rate field must block Export, or null when it can be sent. Blank
+ * is fine: every message, or LeRobot's 30 fps.
  *
- * Only LeRobot has a floor: the backend reads the fps as
- * `downsample_hz or 30`, so a value that rounds to 0 would silently become
- * a 30 fps dataset. Blank is fine (the backend default applies).
+ * What isn't a number would go out as null, which reads as blank: the export
+ * then ran at full rate and said nothing. A LeRobot fps that rounds to 0
+ * would become the default 30, as the backend reads `downsample_hz or 30`.
  */
 export function rateError(format: string, rate: string): string | null {
   const n = parseRate(rate)
-  if (!isLerobot(format) || n === undefined) return null
-  if (!Number.isFinite(n)) return LEROBOT_FPS_NOT_A_NUMBER
-  return Math.round(n) >= 1 ? null : LEROBOT_MIN_FPS_ERROR
+  if (n === undefined) return null
+  if (!Number.isFinite(n)) return isLerobot(format) ? LEROBOT_FPS_NOT_A_NUMBER : 'The rate must be a number, e.g. 50.'
+  if (isLerobot(format)) return Math.round(n) >= 1 ? null : LEROBOT_MIN_FPS_ERROR
+  return n > 0 ? null : 'The rate must be above 0 Hz.'
+}
+
+export const SYNC_NEEDS_TWO = 'Sync needs at least two topics.'
+
+/** Whether an export aligns `topics`, so its sync settings do something. */
+export function alignsTopics(format: string, sync: boolean, topics: string[]): boolean {
+  return sync && !isLerobot(format) && topics.length > 1
+}
+
+/** Why the form must block Export: a rate or a tolerance that can't be sent. */
+export function exportError(format: string, rate: string, sync: boolean, settings: SyncSettings, topics: string[]): string | null {
+  return rateError(format, rate) ?? (alignsTopics(format, sync, topics) ? toleranceError(settings.tolerance) : null)
 }
 
 /**
- * The `sync` / `downsample_hz` part of an export request, matching what the
+ * The `sync*` / `downsample_hz` part of an export request, matching what the
  * dialog shows. For LeRobot, no `sync` (the backend would ignore whatever
  * stale value the hidden state holds) and the fps already rounded, so the
- * request names the frame rate the dataset will actually get.
+ * request names the frame rate the dataset will actually get. The sync's
+ * settings go along only when `topics` are aligned.
  *
- * Throws when `rateError` would block the form, so no LeRobot request ever
- * carries an fps of 0 even if a caller skips the disabled-button gate.
+ * Throws when `exportError` would block the form, so no request ever carries a
+ * rate the form refuses, even if a caller skips the disabled-button gate.
  */
 export function syncAndRateParams(
   format: string,
   sync: boolean,
   rate: string,
-): { sync?: boolean; downsample_hz?: number } {
+  settings: SyncSettings = SYNC_DEFAULTS,
+  topics: string[] = [],
+): { sync?: boolean; sync_method?: string; sync_tolerance_ms?: Tolerance; sync_anchor?: string; downsample_hz?: number } {
   const n = parseRate(rate)
-  if (!isLerobot(format)) return { sync, downsample_hz: n }
-  const error = rateError(format, rate)
+  const error = exportError(format, rate, sync, settings, topics)
   if (error) throw new Error(error)
-  return { downsample_hz: n === undefined ? undefined : Math.round(n) }
+  if (isLerobot(format)) return { downsample_hz: n === undefined ? undefined : Math.round(n) }
+  if (!alignsTopics(format, sync, topics)) return { sync, downsample_hz: n }
+  const { method, toleranceMs, anchor } = readSettings(settings, topics)
+  return { sync, sync_method: method, sync_tolerance_ms: toleranceMs, sync_anchor: anchor, downsample_hz: n }
 }
 
 /** Shown under the fps field when LeRobot will round a fractional value. */

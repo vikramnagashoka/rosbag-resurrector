@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
 from resurrector.cli.main import app
+from resurrector.ingest.indexer import BagIndex
 
 runner = CliRunner()
 
@@ -84,6 +85,7 @@ class TestHealthCommand:
 
 class TestListCommand:
     def test_list_empty(self, tmp_dir):
+        BagIndex(tmp_dir / "empty.db").close()
         result = runner.invoke(app, [
             "list", "--db", str(tmp_dir / "empty.db"),
         ])
@@ -148,6 +150,7 @@ class TestDatasetCommands:
         assert "Created" in result.stdout
 
     def test_dataset_list_empty(self, tmp_dir):
+        BagIndex(tmp_dir / "test.db").close()
         result = runner.invoke(app, [
             "dataset", "list", "--db", str(tmp_dir / "test.db"),
         ])

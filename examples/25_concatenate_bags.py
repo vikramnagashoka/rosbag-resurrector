@@ -19,7 +19,6 @@ What you'll see:
 
 from __future__ import annotations
 
-from pathlib import Path
 
 from _common import ensure_output_dir, generate_bag_or_exit, header, section
 

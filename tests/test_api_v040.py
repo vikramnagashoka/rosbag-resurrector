@@ -227,6 +227,20 @@ class TestTransformPreviewEndpoint:
             assert r.status_code == 200, r.text
             assert r.json()["label"] == "result"
 
+    async def test_a_plain_column_is_recorded_a_formula_is_not(self, app_client, indexed_bag):
+        # Would catch: a recorded counter that moves by a billionth of its
+        # size drawn flat, as a formula's rounding is.
+        _, _, bag_id = indexed_bag
+        x = 'pl.col("linear_acceleration.x")'
+        async with app_client as client:
+            said = []
+            for payload in ({"expression": x}, {"expression": f"{x} * 2"}, {"expression": f"{x}.mean()"},
+                            {"op": "derivative", "column": "linear_acceleration.x"}):
+                r = await client.post("/api/transforms/preview",
+                                      json={"bag_id": bag_id, "topic": "/imu/data", **payload})
+                said.append(r.json()["recorded"])
+        assert said == [True, False, False, False]
+
     async def test_unsafe_expression_400(self, app_client, indexed_bag):
         _, _, bag_id = indexed_bag
         async with app_client as client:

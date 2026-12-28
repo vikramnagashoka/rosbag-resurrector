@@ -21,6 +21,9 @@ interface Props {
   /** Optional callback invoked when an error is caught — useful for
    *  client-side logging or analytics. */
   onError?: (error: Error, info: ErrorInfo) => void
+  /** When this changes, the children get another try: the address, for the
+   *  boundary around the pages. */
+  resetKey?: string
 }
 
 interface State {
@@ -38,6 +41,10 @@ export default class ErrorBoundary extends Component<Props, State> {
     // Always log to console so devs see the stack in DevTools.
     console.error('ErrorBoundary caught:', error, info)
     this.props.onError?.(error, info)
+  }
+
+  componentDidUpdate(prev: Props) {
+    if (this.state.error && prev.resetKey !== this.props.resetKey) this.reset()
   }
 
   reset = () => {

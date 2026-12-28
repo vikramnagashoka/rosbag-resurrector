@@ -11,13 +11,16 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from resurrector.agent import tools
 from resurrector.core import invocation
+from resurrector.core.exceptions import ConversionError, DamagedBagError
 from tests.fixtures.console_script import write_console_script as _console_script
 
 MINIMAL_PATH = os.pathsep.join(["/usr/bin", "/bin"])
@@ -72,6 +75,45 @@ class TestSelfCommand:
         monkeypatch.setattr(sys, "frozen", True, raising=False)
         assert invocation.self_command() == [sys.executable]
         assert invocation.this_executable() == Path(sys.executable)
+
+    def test_the_deb_names_its_usr_bin_link(self, tmp_path, monkeypatch):
+        """Would catch: an agent's server entry naming /usr/lib/rosbag-resurrector/..., which
+        stops working if a later package moves its files."""
+        exe = tmp_path / "lib" / "rosbag-resurrector" / "resurrector"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "executable", str(exe))
+        link = tmp_path / "resurrector"
+        monkeypatch.setattr(invocation, "DEB_COMMAND", link)
+        assert invocation.self_command() == [str(exe)]
+        link.symlink_to(exe)
+        assert invocation.self_command() == [str(link)] and invocation.this_executable() == link
+        link.unlink()
+        link.symlink_to(tmp_path / "gone")
+        assert invocation.this_executable() == exe
+
+    @pytest.mark.parametrize("theirs", ["/opt/ros/jazzy/lib", None])
+    def test_programs_the_deb_starts_get_the_users_library_path(self, monkeypatch, theirs):
+        """Would catch: `ros2` and `mcap` started from the .deb loading its bundled, older
+        libstdc++ and stopping with "GLIBCXX_3.4.32 not found"."""
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        # What PyInstaller's launcher sets.
+        monkeypatch.setenv("LD_LIBRARY_PATH", f"/tmp/_MEI1:{theirs}" if theirs else "/tmp/_MEI1")
+        if theirs:
+            monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", theirs)
+        else:
+            monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+        invocation.restore_library_path()
+        assert os.environ.get("LD_LIBRARY_PATH") == theirs
+        assert "LD_LIBRARY_PATH_ORIG" not in os.environ
+
+    def test_a_pip_install_leaves_the_library_path_alone(self, monkeypatch):
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/ros/jazzy/lib")
+        invocation.restore_library_path()
+        assert os.environ["LD_LIBRARY_PATH"] == "/opt/ros/jazzy/lib"
 
     @pytest.mark.parametrize("argv0", ["/x/site-packages/pytest/__main__.py", "/x/resurrector/__main__.py", ""])
     def test_anything_else_runs_this_python_with_dash_m(self, monkeypatch, argv0):
@@ -159,6 +201,15 @@ class TestRunsWithoutPath:
         assert r.returncode == 0, r.stderr
         assert r.stdout.startswith("resurrector ")
 
+    def test_a_file_that_starts_with_a_dash(self, tmp_path, monkeypatch):
+        # Would catch: "No such option '-d'" from the command that an error message gave.
+        monkeypatch.chdir(tmp_path)
+        named = invocation.command_line("health", str(tmp_path / "-dash.mcap"))
+        assert invocation.command_line("health", Path("-dash.mcap")) == named
+        assert f"`{named}`" in str(DamagedBagError("-dash.mcap", ValueError("bad"), 1.0, 2.0, bag_end_sec=8.0))
+        why = ConversionError("-dash.bag", "it needs a converter.", missing="mcap")
+        assert str(tmp_path / "-dash.bag") in tools._map_exception(why)["error"]["hint"]
+
     @pytest.mark.skipif(os.name == "nt", reason="POSIX shell line")
     def test_command_line_from_a_console_script(self, tmp_path, monkeypatch):
         script = _console_script(tmp_path / "my env" / "bin")
@@ -181,3 +232,28 @@ def test_self_command_in_a_deleted_folder(tmp_path, monkeypatch):
     monkeypatch.chdir(gone)
     gone.rmdir()
     assert invocation.self_command()[-2:] == ["-m", "resurrector"]
+
+
+def test_a_checkout_doesnt_keep_what_other_code_said(tmp_path, monkeypatch):
+    """Would catch: after a pull that changed the health rules, the old reports and scores,
+    as the version number was the same. An install from a release goes by that number alone."""
+    from resurrector import __version__
+
+    def of(root):
+        monkeypatch.setattr(invocation, "_package_root", lambda: root)
+        invocation.code_version.cache_clear()
+        return invocation.code_version()
+
+    here = invocation._package_root()
+    try:
+        assert of(tmp_path) == __version__
+        for name in ("agent", "core", "ingest"):
+            shutil.copytree(here / "resurrector" / name, tmp_path / "resurrector" / name, ignore=shutil.ignore_patterns("__pycache__"))
+        (tmp_path / "pyproject.toml").touch()
+        before = of(tmp_path)
+        assert before.startswith(f"{__version__}+") and of(tmp_path) == before
+        with open(tmp_path / "resurrector" / "ingest" / "health_check.py", "a") as f:
+            f.write("# another rule\n")
+        assert of(tmp_path) != before
+    finally:
+        invocation.code_version.cache_clear()

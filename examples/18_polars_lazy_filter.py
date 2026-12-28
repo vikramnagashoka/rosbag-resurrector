@@ -35,7 +35,7 @@ def proc_rss_mb() -> float:
 
 
 def main() -> None:
-    header("08 — Lazy Polars filter pushdown")
+    header("18 — Lazy Polars filter pushdown")
     bag_path = ensure_sample_bag()
 
     bf = BagFrame(bag_path)
@@ -87,9 +87,8 @@ def main() -> None:
     print(f"\n{proj}\n")
 
     print(
-        "  ✓ Lazy mode is the path the dashboard uses for the topic-data\n"
-        "    endpoint when ?max_points is set: scan, filter on time range,\n"
-        "    LTTB-downsample, return ~2k points to the chart.\n"
+        "  ✓ Only the rows and columns a query needs are read back from the\n"
+        "    cache, so a filter on a long recording stays small in memory.\n"
     )
 
 

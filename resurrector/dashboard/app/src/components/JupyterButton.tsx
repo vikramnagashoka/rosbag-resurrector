@@ -1,10 +1,9 @@
 // JupyterButton — one-click "open this selection in Jupyter."
 //
 // On click:
-//   1. Trim the current selection to a Parquet file under the server's
-//      ~/.resurrector cache (path resolved server-side, not guessed by
-//      the browser — older versions sent ~/.resurrector verbatim and
-//      the validator rejected the literal "~" prefix)
+//   1. Trim the current selection to a Parquet file in the server's own
+//      folder for this (/api/system/paths names it), which can be written
+//      whatever folders RESURRECTOR_ALLOWED_ROOTS allows
 //   2. Copy a Python snippet to the user's clipboard that reads the
 //      Parquet via Polars
 //   3. Try to open localhost:8888 (default Jupyter URL); if Jupyter
@@ -16,9 +15,12 @@
 // already at the default port"; the 10% case can paste the snippet
 // into any Python REPL.
 
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import { api } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { copyText } from '../lib/copyText'
+import { joinPath, useSystemPaths } from '../lib/useSystemPaths'
+import { exportedMessage } from './ExportLeftovers'
 
 interface Props {
   bagId: number
@@ -30,13 +32,13 @@ interface Props {
   disabled?: boolean
 }
 
-function joinPath(dir: string, name: string): string {
-  // Server-supplied dir is always absolute (Path.resolve). Pick the
-  // separator that's already in the dir so we don't break Windows
-  // paths on Linux dashboards or vice versa.
-  const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/'
-  const trimmed = dir.replace(/[\/\\]$/, '')
-  return `${trimmed}${sep}${name}`
+// A name no other selection has: /arm/temp and /arm_temp read the same once
+// the slashes are gone, and so do /Arm and /arm to some disks.
+function fileName(topics: string[]): string {
+  let hash = 0x811c9dc5   // FNV-1a
+  for (const c of topics.join('\n')) hash = Math.imul(hash ^ c.codePointAt(0)!, 0x01000193)
+  const words = topics.map(t => t.replace(/^\//, '').replace(/[^\w.-]+/g, '_')).join('+').slice(0, 120)
+  return `${words}-${(hash >>> 0).toString(16).padStart(8, '0')}`
 }
 
 export default function JupyterButton({
@@ -48,33 +50,14 @@ export default function JupyterButton({
 }: Props) {
   const toast = useErrorToast()
   const [busy, setBusy] = useState(false)
-  const [cacheDir, setCacheDir] = useState<string | null>(null)
-
-  // Resolve the server's ~/.resurrector path once on mount. Without
-  // this we'd be sending the literal string "~/.resurrector" which the
-  // path validator turns into "<cwd>/~/.resurrector" — exactly the
-  // 403 the user hit.
-  useEffect(() => {
-    let active = true
-    api
-      .getSystemPaths()
-      .then(p => {
-        if (active) setCacheDir(p.resurrector_cache)
-      })
-      .catch(() => {
-        // Non-fatal — handleClick will fall back to a clear error.
-      })
-    return () => {
-      active = false
-    }
-  }, [])
+  const folder = useSystemPaths()?.jupyter_folder
 
   async function handleClick() {
     if (topics.length === 0) {
       toast.push('error', 'No topics selected to export')
       return
     }
-    if (!cacheDir) {
+    if (!folder) {
       toast.push('error', 'Could not resolve the export directory; try again in a second')
       return
     }
@@ -84,8 +67,12 @@ export default function JupyterButton({
       // Default "whole bag" is hard to know without metadata; pass a
       // sentinel large value and let the backend clamp via time_slice.
       const end = endSec ?? 1e12
-      const stamp = Date.now()
-      const path = joinPath(cacheDir, `jupyter_export_${bagId}_${stamp}.parquet`)
+      // One topic goes to the file named; several get a file each in a folder.
+      // The same data goes to the same file: a new one per click filled the
+      // folder.
+      const one = topics.length === 1
+      const range = startSec == null ? '' : `_${startSec}-${endSec}s`
+      const path = joinPath(folder, `${bagId}_${fileName(topics)}${range}${one ? '.parquet' : ''}`)
       const r = await runWithToast(
         toast,
         () =>
@@ -95,19 +82,21 @@ export default function JupyterButton({
             topics,
             format: 'parquet',
             output_path: path,
+            overwrite: true,
           }),
         { errorPrefix: 'Jupyter export' },
       )
       if (!r) return
+      if (r.skipped_topics.length || r.fields_left_out.length) toast.push('warn', exportedMessage(r.output, r))
+      for (const note of r.notes ?? []) toast.push('warn', note)
 
-      const snippet = topics.length === 1
-        ? `import polars as pl\ndf = pl.read_parquet(r"${r.output}/${topics[0].replace(/^\//, '').replace(/\//g, '_')}.parquet")\ndf.head()`
+      const snippet = one
+        ? `import polars as pl\ndf = pl.read_parquet(r"${r.output}")\ndf.head()`
         : `import polars as pl\nfrom pathlib import Path\nfor f in Path(r"${r.output}").glob("*.parquet"):\n    print(f.name, pl.read_parquet(f).shape)`
 
-      try {
-        await navigator.clipboard.writeText(snippet)
+      if (await copyText(snippet)) {
         toast.push('info', 'Python snippet copied to clipboard')
-      } catch {
+      } else {
         toast.push('warn', `Snippet (copy manually): ${snippet}`)
       }
 
@@ -136,7 +125,7 @@ export default function JupyterButton({
       } else {
         toast.push(
           'warn',
-          `No Jupyter server at localhost:8888. Parquet is at ${r.output} — paste the snippet into any Python REPL, or run "jupyter notebook" first.`,
+          `Jupyter isn't running at localhost:8888. Start it with "jupyter lab", then paste the snippet into a notebook. It reads ${r.output}`,
         )
       }
     } finally {
@@ -147,10 +136,10 @@ export default function JupyterButton({
   return (
     <button
       onClick={handleClick}
-      disabled={disabled || busy || !cacheDir}
+      disabled={disabled || busy || !folder}
       title={
-        cacheDir
-          ? `Export selection as Parquet to ${cacheDir}, copy Polars snippet, open Jupyter`
+        folder
+          ? `Export selection as Parquet to ${folder}, copy Polars snippet, open Jupyter`
           : 'Resolving export directory…'
       }
       style={{
@@ -158,8 +147,8 @@ export default function JupyterButton({
         border: '1px solid #30363d',
         borderRadius: 6,
         padding: '6px 12px',
-        color: disabled || busy || !cacheDir ? '#484f58' : '#e1e4e8',
-        cursor: disabled || busy || !cacheDir ? 'not-allowed' : 'pointer',
+        color: disabled || busy || !folder ? '#484f58' : '#e1e4e8',
+        cursor: disabled || busy || !folder ? 'not-allowed' : 'pointer',
         fontSize: 13,
         display: 'inline-flex',
         alignItems: 'center',

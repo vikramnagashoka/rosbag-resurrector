@@ -125,10 +125,10 @@ class TestParseCdrMessage:
         assert result.get("_msg_type") == "sensor_msgs/msg/JointState"
         assert "_error" in result
 
-    def test_short_buffer_returns_empty(self):
-        # Less than the 4-byte CDR header
-        result = _parse_cdr_message("sensor_msgs/msg/Imu", b"ab")
-        assert result == {}
+    def test_short_buffer_is_a_failure(self):
+        """A payload under 4 bytes can't even have the CDR header."""
+        result = _parse_cdr_message("sensor_msgs/msg/Imu", b"\x00\x01")
+        assert result["_parse_error"] and "2 bytes" in result["_error"]
 
     def test_unknown_type_marked_unparsed(self):
         cdr_header = b"\x00\x01\x00\x00"

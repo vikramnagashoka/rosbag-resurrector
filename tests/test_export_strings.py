@@ -201,7 +201,7 @@ def test_empty_topic_gets_no_file_in_any_format(demo_bag, tmp_path, fmt):
     assert not out.exists()
 
     Exporter().export(bag_frame=bf, topics=["/tf", "/imu/data"], format=fmt, output_dir=str(out))
-    assert [p.stem for p in out.iterdir()] == ["imu_data"]
+    assert [p.stem for p in out.iterdir() if not p.name.startswith(".")] == ["imu_data"]
 
 
 def test_multimodal_preset_writes_strings(demo_bag, tmp_path, zarr_installed):
@@ -364,7 +364,7 @@ def test_held_null_rows_are_appended_in_chunk_sized_pieces(monkeypatch):
     chunks.append(pl.DataFrame({"s": ["a", "b"]}))
     appended: list[tuple[str, int, bool]] = []
     rows, failures = export_module._write_numpy_columns(
-        iter(chunks), lambda col, arr, text: appended.append((col, len(arr), text)),
+        iter(chunks), lambda col, arr, text: appended.append((col, len(arr), text)), "table",
     )
     assert (rows, failures) == (22, [])
     assert appended == [("s", 4, True)] * 5 + [("s", 2, True)]

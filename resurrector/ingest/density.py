@@ -32,11 +32,15 @@ from typing import Iterable
 
 import numpy as np
 
+from resurrector.core.units import whole_number
+
 
 def compute_density(
     bag_path: str | Path,
     topics: Iterable[str] | None = None,
     bins: int = 200,
+    start_time_ns: int | None = None,
+    end_time_ns: int | None = None,
 ) -> dict[str, dict]:
     """Read a bag once and return per-topic message-count histograms.
 
@@ -47,6 +51,9 @@ def compute_density(
             included.
         bins: Number of time bins per topic. 200 is a good ribbon
             resolution at typical viewport widths.
+        start_time_ns, end_time_ns: Count only the messages from start up to
+            end. The bins still span the whole bag, so the counts of its
+            parts add up to the bag's.
 
     Returns:
         A dict mapping ``topic_name`` to a dict with keys:
@@ -65,8 +72,7 @@ def compute_density(
     """
     from resurrector.ingest.parser import parse_bag
 
-    if bins < 1:
-        raise ValueError(f"bins must be >= 1, got {bins}")
+    bins = whole_number("bins", bins)
 
     parser = parse_bag(bag_path)
     metadata = parser.get_metadata()
@@ -109,7 +115,7 @@ def compute_density(
     # per-topic timestamp lists.
     last_bin = bins - 1
     # Timestamps only: payloads are never read, let alone decoded.
-    for topic, timestamp_ns, _size in parser.iter_sizes(topics=list(target)):
+    for topic, timestamp_ns, _size in parser.iter_sizes(list(target), start_time_ns, end_time_ns):
         c = counters.get(topic)
         if c is None:
             continue

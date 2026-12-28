@@ -69,8 +69,22 @@ describe('VirtualizedBagList', () => {
     })]
     render(withRouter(<VirtualizedBagList bags={bags} />))
     expect(screen.getByText('12.5s')).toBeInTheDocument()
-    expect(screen.getByText('1 topics')).toBeInTheDocument()
+    expect(screen.getByText('1 topic')).toBeInTheDocument()
     expect(screen.getByText('7,500 msgs')).toBeInTheDocument()
+  })
+
+  it('marks a damaged bag instead of calling it not scored yet', () => {
+    const damage = 'its data from 14.000 s to 20.001 s is damaged (it doesn’t decompress).'
+    render(withRouter(<VirtualizedBagList bags={[makeBag(1, { health_score: null, damage })]} />))
+    expect(screen.getByText('DAMAGED')).toHaveAttribute('title', `Not scored: ${damage}`)
+    expect(screen.queryByText('NOT SCORED')).toBeNull()
+  })
+
+  it('marks part of a recording, whatever its own score', () => {
+    // Would catch: 100/100 in green for a trip with half its files gone.
+    render(withRouter(<VirtualizedBagList bags={[makeBag(1, { health_score: 100, missing_part: 'Part of it is missing.' })]} />))
+    expect(screen.getByText('INCOMPLETE')).toHaveAttribute('title', 'Part of it is missing. This file alone: health score 100 of 100.')
+    expect(screen.queryByText('100/100')).toBeNull()
   })
 
   it('formats sizes in MB', () => {

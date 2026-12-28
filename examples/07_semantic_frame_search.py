@@ -7,16 +7,16 @@ Run:
 
 What you'll see: index the demo bag's video frames as 512-dim CLIP
 embeddings into DuckDB, then search by natural language. Returns the
-top-K matching frames with similarity scores, then groups consecutive
-matches into temporal clips.
+top-K matching frames with similarity scores and their time in the bag,
+then groups consecutive matches into clips.
 
-Requires the [vision] (local CLIP) or [vision-openai] extra. Auto-
-skips with install instructions if neither is available.
+Requires the [vision] extra; skips with the install command without it.
+The CLIP model runs on this machine (about 600 MB, downloaded once).
 """
 
 from __future__ import annotations
 
-import sys
+from pathlib import Path
 
 from _common import ensure_output_dir, ensure_sample_bag, header, section
 
@@ -31,25 +31,13 @@ def main() -> None:
     bag_path = ensure_sample_bag()
     out = ensure_output_dir()
 
-    # Probe for either backend before doing the heavy work.
-    has_local = False
-    has_openai = False
+    # Check before doing the heavy work.
     try:
         import sentence_transformers  # noqa: F401
-        has_local = True
     except ImportError:
-        pass
-    try:
-        import openai  # noqa: F401
-        has_openai = True
-    except ImportError:
-        pass
-
-    if not (has_local or has_openai):
         print(
-            "\n  [SKIP] Semantic search needs a CLIP backend. Install one:\n"
-            "    pip install 'rosbag-resurrector[vision]'         # local CLIP, ~2GB model\n"
-            "    pip install 'rosbag-resurrector[vision-openai]'  # OpenAI API, lighter\n"
+            "\n  [SKIP] Semantic search needs the [vision] extra. Install with:\n"
+            "    pip install 'rosbag-resurrector[vision]'\n"
         )
         return
 
@@ -73,14 +61,7 @@ def main() -> None:
     try:
         engine.index_bag(bag_id=bag_id, bag_path=bag_path, sample_hz=5.0)
     except Exception as e:
-        msg = str(e)
-        if "api_key" in msg.lower() or "OPENAI_API_KEY" in msg:
-            print(f"  [SKIP] OpenAI backend needs an API key:\n"
-                  f"           export OPENAI_API_KEY=sk-...\n"
-                  f"         Or install the local CLIP backend:\n"
-                  f"           pip install 'rosbag-resurrector[vision]'")
-        else:
-            print(f"  [SKIP] Frame indexing failed: {e}")
+        print(f"  [SKIP] Frame indexing failed: {e}")
         index.close()
         return
     print(f"  Frames indexed: {index.count_frame_embeddings(bag_id)}")
@@ -99,8 +80,8 @@ def main() -> None:
             continue
         print(f"\n  query: {q!r}")
         for r in results:
-            print(f"    sim={r.similarity:.3f}  bag_id={r.bag_id}  "
-                  f"topic={r.topic}  t={r.timestamp_sec:.2f}s  "
+            print(f"    sim={r.similarity:.3f}  {Path(r.bag_path).name}  "
+                  f"topic={r.topic}  t={r.offset_sec:.2f}s  "
                   f"frame={r.frame_index}")
 
     section("Group consecutive matches into clips")
@@ -111,7 +92,7 @@ def main() -> None:
             top_k=3,
         )
         for c in clips:
-            print(f"  [{c.start_sec:.2f}s — {c.end_sec:.2f}s]  "
+            print(f"  [{c.start_offset_sec:.2f}s to {c.end_offset_sec:.2f}s]  "
                   f"{c.frame_count} frames  avg_sim={c.avg_similarity:.3f}")
     except Exception as e:
         print(f"  [SKIP] {e}")
@@ -119,8 +100,7 @@ def main() -> None:
     index.close()
     print(
         "\n  ✓ The same index powers the Search page in the dashboard.\n"
-        "    Embeddings persist; subsequent queries are pure DuckDB cosine\n"
-        "    similarity (sub-second even on millions of frames).\n"
+        "    Embeddings persist: later searches only compare vectors in DuckDB.\n"
     )
 
 

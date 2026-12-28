@@ -3,7 +3,7 @@
 Demonstrates: ``BagIndex.add_annotation / list_annotations / update / delete``.
 
 Run:
-    python examples/06_bookmarks_via_api.py
+    python examples/16_bookmarks_via_api.py
 
 What you'll see: three bookmarks created, listed, updated, and deleted —
 all from Python. Same operations the dashboard's BookmarksPanel uses
@@ -21,7 +21,7 @@ from resurrector.ingest.scanner import scan_path
 
 
 def main() -> None:
-    header("06 — Bookmarks via the API")
+    header("16 — Bookmarks via the API")
     bag_path = ensure_sample_bag()
 
     # Index the bag so we have a bag_id to attach bookmarks to.

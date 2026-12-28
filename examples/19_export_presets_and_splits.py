@@ -101,7 +101,7 @@ def main() -> None:
         "\n  ✓ Time strategy preserves temporal locality — best for time-series\n"
         "    forecasting and avoiding train/val leakage. Random strategy is\n"
         "    deterministic (seed=42) — safe for row-independent setups.\n"
-        "    'stratified' raises NotImplementedError pointing to v0.6+.\n"
+        "    'stratified' isn't implemented.\n"
     )
 
 

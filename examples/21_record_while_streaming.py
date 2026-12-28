@@ -115,9 +115,9 @@ def main() -> None:
         print(f"    {ti.name:<28} ({ti.message_type})  msgs={ti.message_count}")
 
     print(
-        "\n  ✓ The recorder writes a real, re-openable MCAP — schemas + channels\n"
-        "    are registered per topic so downstream tools (resurrector info,\n"
-        "    PlotJuggler, mcap CLI) treat it as a first-class bag.\n"
+        "\n  ✓ The recorder writes a real, re-openable MCAP with each topic's schema\n"
+        "    and QoS, so resurrector info, PlotJuggler, the mcap CLI and\n"
+        "    ros2 bag play treat it like the original.\n"
     )
 
 

@@ -2,7 +2,7 @@
 
 *How RosBag Resurrector is built, and why it's built that way. A five-minute
 read covering the system shape, the decisions that carry load, and what I'd do
-differently. Last updated for v0.9.0 (November 2026).*
+differently. Last updated for v0.10.0 (December 2026).*
 
 ## The problem and its constraints
 
@@ -19,7 +19,9 @@ Three constraints shaped everything:
    OOM on a real bag.
 2. **No ROS install.** The audience includes ML engineers who have never
    sourced a ROS workspace. Everything must work from `pip install` — parsing
-   CDR bytes directly rather than shelling out to ROS tooling.
+   CDR bytes directly rather than shelling out to ROS tooling. Two things
+   can't: a SQLite recording (`.db3`) is converted to MCAP once by `ros2 bag
+   convert`, and live bridging needs `rclpy`, which only a ROS 2 install has.
 3. **Single-user, localhost.** This is a developer workbench, not a team SaaS.
    The security model is bind-to-127.0.0.1 plus path validation — deliberately
    not auth/RBAC/multi-tenancy, which would be a different project.
@@ -42,7 +44,7 @@ flowchart LR
     subgraph surfaces["surfaces"]
         CLI[Typer CLI]
         API[FastAPI dashboard]
-        NB[React notebook UI<br/>every capability = a cell]
+        NB[React notebook UI<br/>ten cell types]
         BR[PlotJuggler WS bridge]
         AG[agent tools<br/>MCP server · resurrector tool<br/>skills]
     end
@@ -72,7 +74,7 @@ The performance contract, stated once and policed everywhere: memory scales
 with the configured chunk size (default 50,000 rows), not with bag size, topic
 size, or export size. Aggregations that look batch-shaped are implemented as
 running state — Welford accumulators for statistics, per-topic bin counters
-for density, bounded lookahead buffers for sync.
+for density, two samples per topic for sync.
 
 The part that makes this an architecture rather than an aspiration: a
 dedicated **memory-regression suite** (`tests/test_streaming_oom.py`, its own
@@ -95,17 +97,19 @@ Time-aligning topics recorded at different rates is the workhorse operation
 behind cross-topic analysis and ML export. There are two implementations
 behind one API: an **eager** engine (vectorized `np.searchsorted`, fastest
 when topics fit the 1M-message threshold) and a **streaming** engine
-(per-topic lookahead buffers bounded at `max_topic_rate × 2 × tolerance`,
-default tolerance 50ms). `engine="auto"` picks per-bag.
+(a chunk and two samples of each topic, whatever the method and the
+tolerance). `engine="auto"` picks per-bag.
 
-Two engines invite drift, so the test suite runs both against the same nine
-edge-case fixture bags and asserts identical `nearest` and `sample_and_hold`
-output, dtypes included — covering the subtle cases (tie-breaking prefers
+Two engines invite drift, so the test suite runs both against nine edge-case
+fixture bags and random topics with gaps, late starts and early ends, and
+asserts identical output for every method, with and without a tolerance,
+dtypes included — covering the subtle cases (tie-breaking prefers
 the later sample to match `searchsorted` semantics; out-of-order handling is
-tested at the row-iterator level because MCAP readers re-sort on read). The
-differences that remain (mainly `interpolate` at a topic's edges, and columns
-and dtypes fixed from each topic's first 50,000 messages) are listed in `sync.py`'s module
-docstring.
+tested at the row-iterator level because MCAP readers re-sort on read).
+`nearest` and `sample_and_hold` are also checked against
+`pandas.merge_asof`, so both engines can't be wrong together. The
+differences that remain (mainly columns and dtypes fixed from each topic's
+first 50,000 messages) are listed in `sync.py`'s module docstring.
 
 *Tradeoff:* double maintenance. Accepted because each engine wins its regime
 by a wide margin, and the equivalence tests turn "two implementations" from a
@@ -129,8 +133,8 @@ existing indexes upgraded transparently.
 ### 4. Optional heaviness behind capability gates
 
 The heavy dependencies — CLIP/torch for semantic search, TensorFlow for RLDS,
-LeRobot (torch, Python 3.12+) for LeRobot export, `rclpy` for live bridging —
-live behind pip extras. The architecture-level
+LeRobot (torch, Python 3.12+) for LeRobot export — live behind pip extras, and
+`rclpy` for live bridging comes from a sourced ROS 2. The architecture-level
 piece is a **runtime capability registry**: one module probes what's importable
 and every surface (CLI `doctor`, dashboard cells, export dialog) renders the
 same honest state — available, or a copy-pasteable install command. The search
@@ -142,11 +146,13 @@ types a query.
 told me exactly what to install" is most of the difference between a dropped
 and a retained first-time user.
 
-### 5. The notebook UI: every capability is a cell
+### 5. The notebook UI: a new view of the data is a cell
 
-The v0.8 frontend rebuilt the dashboard around one rule: a capability ships as
-a **cell type** (plot, health, transform, free-form Polars query, cross-bag
-compare, 3D scene, semantic search, export), not as a page. Cells share
+The v0.8 frontend rebuilt the dashboard around one rule: a new view of the data
+ships as a **cell type**, not as a page. There are ten (plot, transform,
+statistics, health, sync, cross-bag compare, camera, 3D scene, semantic search,
+free-form Polars query). The classic pages remain for what has no cell yet:
+trim, bookmarks, the density ribbon, search across all bags. Cells share
 infrastructure — a linked time cursor, collapse/guide/delete chrome, a command
 palette that falls back to "run as query" for unrecognized input. The claim
 this makes about scaling: the surface grows by adding cell renderers, and the
@@ -183,8 +189,10 @@ Copilot) thirteen tools over the same core: `bag_summary`, `health_check`,
   (topics 200, issues 50, events 50, series 2000 points); `budget.finalize`
   measures the result as sent (`json.dumps`, so a CJK character costs 6
   bytes) and halves the biggest list or topic mapping until it fits, then
-  lists nested inside entries, marking each trim with the total and the
-  argument that gets the rest. Anything bigger (synced tables, exports, frames) goes to a file under
+  lists nested inside entries. A list `x` that was cut has `x_total`,
+  `x_truncated` and `x_hint`, which names the argument that gets the rest; a
+  test checks every hint against the tool's signature. Fewer entries, never
+  fewer digits: samples, extremes and integers are exact. Anything bigger (synced tables, exports, frames) goes to a file under
   the output folder and the result returns the path and a five-row preview.
   The memory-regression job runs each streaming tool on a 100 s and an 800 s
   synthetic bag and checks both bounds: bytes under budget, and peak memory
@@ -214,31 +222,33 @@ corrupts the dashboard's index.
 
 ## Numbers that keep it honest
 
-- 1958 backend tests · 109 frontend unit tests · 66 Playwright e2e (59
-  behavioral, 7 visual), plus a 21-test memory-regression CI job
-- CI matrix: Python 3.10–3.13 · 8 optional-extra installs (LeRobot
+- 8,103 backend tests · 498 frontend unit tests · 240 Playwright e2e (232
+  behavioral, 8 visual), plus a 54-test memory-regression CI job
+- CI matrix: Python 3.10–3.14 · 8 optional-extra installs (LeRobot
   exports round-tripped through the real library) · wheel-install
   smoke test · frontend build · e2e
 - 20 releases on PyPI; exporters to 7 formats (5 chunk-streamed, synced or not)
 - Benchmarked on three public ROS 2 datasets up to 55.7 GB (`bench/`):
-  streaming every topic peaks at 239 to 264 MB from a 17.5 GB to a
+  streaming every topic peaks at 242 to 288 MB from a 17.5 GB to a
   55.7 GB bag
-- 5 streaming health dimensions: rate stability, size anomalies, time gaps,
-  timestamp ordering, topic completeness
+- 5 streaming health dimensions: rate stability, size anomalies, missing
+  messages and time gaps, timestamp ordering, topic completeness
 
 ## What I'd do differently
 
-- **Long operations are still request-bound.** Scans and exports run inside
-  HTTP requests; a truly massive job wants the async job system that keeps
-  getting deferred. It's the next structural change.
-- **`dashboard/api.py` is a ~1,500-line monolith.** Splitting it is cosmetic
+- **Exports are still request-bound.** The dashboard scans in a background
+  job (`POST /api/jobs/scan`) with progress and a stop button, but its exports
+  run inside HTTP requests. Moving them to jobs is the next structural change.
+- **`dashboard/api.py` is a 4,100-line monolith.** Splitting it is cosmetic
   next to the streaming work, which is exactly why it hasn't happened — but it
   taxes every new endpoint now.
-- **The query sandbox is per-topic.** Free-form Polars expressions operate on
-  one topic's frame; cross-topic joins still route through `sync()`. A
+- **Expressions are per-topic.** They are Polars expressions limited to a list
+  (numbers, text, operators, methods on columns; `validate_polars_expression`)
+  and operate on one topic's frame; cross-topic joins still route through `sync()`. A
   multi-topic query surface is the natural next extension.
 - **Visual baselines are macOS-only.** The e2e visual suite runs locally, not
   in CI, until Linux baselines land — so the maintainer is the gate for pixel
   regressions. Honest, but a bus-factor of one.
-- **Lint/typing came late.** `compileall` is the only CI linter; ruff/mypy on
-  a codebase this size is now a chore instead of a habit.
+- **Lint/typing came late.** CI checks syntax, undefined names and unused
+  imports (`ruff check`, pyflakes' rules only); style rules and mypy on
+  a codebase this size are now a chore instead of a habit.

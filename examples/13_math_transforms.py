@@ -4,7 +4,7 @@ Demonstrates: ``resurrector/core/transforms.py`` :func:`apply_transform`
 and :func:`apply_polars_expression`.
 
 Run:
-    python examples/03_math_transforms.py
+    python examples/13_math_transforms.py
 
 What you'll see: original IMU acceleration, then derivative, then
 moving average, then a custom Polars expression. Each shown as a
@@ -23,7 +23,7 @@ from resurrector.core.transforms import (
 
 
 def main() -> None:
-    header("03 — Math/transform editor")
+    header("13 — Math/transform editor")
     bag_path = ensure_sample_bag()
     bf = BagFrame(bag_path)
     df = bf["/imu/data"].to_polars()

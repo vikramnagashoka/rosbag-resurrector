@@ -4,7 +4,7 @@ Demonstrates: ``trim_to_format(format='parquet')`` + the snippet pattern
 the dashboard's JupyterButton uses.
 
 Run:
-    python examples/07_jupyter_export.py
+    python examples/17_jupyter_export.py
 
 What you'll see: a Parquet file written to a temp dir, plus a Python
 snippet you can paste into Jupyter to load and inspect it.
@@ -19,7 +19,7 @@ from resurrector.core.trim import trim_to_format
 
 
 def main() -> None:
-    header("07 — Jupyter-friendly Parquet export")
+    header("17 — Jupyter-friendly Parquet export")
     src = ensure_sample_bag()
     out = ensure_output_dir()
 

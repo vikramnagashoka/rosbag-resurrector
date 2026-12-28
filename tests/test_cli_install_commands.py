@@ -66,6 +66,7 @@ def test_publish_missing_extra_prints_the_command_unbroken(tmp_path, monkeypatch
 
     monkeypatch.setattr(publish, "publish_dataset", missing)
     (tmp_path / "ds").mkdir()
+    (tmp_path / "ds" / "x.csv").write_text("a\n1\n")  # an empty folder is refused first
     result = CliRunner().invoke(app, ["publish", str(tmp_path / "ds"), "--repo-id", "me/x", "--no-qc"])
     assert result.exit_code == 1, result.output
     assert _has_whole(result.stdout, extra_install_command("publish")), result.stdout
@@ -82,6 +83,53 @@ def test_export_frames_video_without_opencv(image_bag, tmp_path, monkeypatch):
     assert result.stderr.startswith("Video export needs OpenCV")
     assert len(result.stderr.strip().splitlines()) == 1, result.stderr
     assert _has_whole(result.stderr, extra_install_command("vision-lite")), result.stderr
+
+
+@pytest.fixture(params=["OSError('libGL.so.1: cannot open shared object file')",
+                        "ImportError('libGL.so.1: cannot open shared object file')"])
+def broken(request, tmp_path, monkeypatch):
+    """Every optional package installed, and failing to load."""
+    names = ("cv2", "sentence_transformers", "rclpy", "zarr", "huggingface_hub", "anthropic")
+    for name in names:
+        (tmp_path / "site" / name).mkdir(parents=True)
+        (tmp_path / "site" / name / "__init__.py").write_text(f"raise {request.param}\n")
+    for loaded in [m for m in sys.modules if m.split(".")[0] in names]:
+        monkeypatch.delitem(sys.modules, loaded)
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+
+
+def test_a_package_that_fails_to_load_isnt_called_missing(broken, image_bag, tmp_path, monkeypatch):
+    """Would catch: "cv2 not installed", and the command that installs it again, where libGL is
+    missing; and one such package ending `doctor` and the dashboard's page of capabilities."""
+    from resurrector.bridge.live import rclpy_problem
+    from resurrector.cli.doctor import run_all_checks
+    from resurrector.core.capabilities import get_capabilities
+    from resurrector.core.copilot import explain_time_range
+    from resurrector.core.publish import publish_dataset
+    from resurrector.core.vision import CLIPEmbedder
+
+    rows = {r.name: r for r in run_all_checks()}
+    for feature in ("Video export", "CLIP semantic search", "Live ROS 2 bridge", "Zarr export"):
+        assert rows[feature].status == "fail" and not rows[feature].fix_hint, rows[feature]
+        assert rows[feature].detail.endswith("is installed, but fails to load: "
+                                             "libGL.so.1: cannot open shared object file")
+    assert CliRunner().invoke(app, ["doctor"]).exit_code == 0  # none of them is a core check
+    assert not get_capabilities()["bridge_live"].available and rclpy_problem().startswith("Live mode")
+
+    (tmp_path / "ds").mkdir()
+    (tmp_path / "ds" / "x.csv").write_text("a\n1\n")
+    said = [CliRunner().invoke(app, ["export-frames", str(image_bag), "-t", "/camera/rgb", "--video",
+                                     "-o", str(tmp_path / "v.mp4")]).stderr,
+            CliRunner().invoke(app, ["export", str(image_bag), "-t", "/imu/data", "-f", "zarr",
+                                     "-o", str(tmp_path / "out")]).stderr,
+            explain_time_range(image_bag, 0, 0.2, use_llm=True).note]
+    for run in (CLIPEmbedder()._ensure_loaded, lambda: publish_dataset(tmp_path / "ds", "me/x")):
+        with pytest.raises(ImportError) as e:
+            run()
+        said.append(str(e.value))
+    for text in said:
+        assert "is installed, but fails to load: libGL.so.1" in text and "pip install" not in text, text
+    assert not (tmp_path / "out").exists()
 
 
 def test_export_missing_extra_on_stderr_unbroken(image_bag, tmp_path, monkeypatch):

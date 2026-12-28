@@ -179,4 +179,11 @@ describe('LeRobot fps that rounds below 1', () => {
     expect(rateError('parquet', '0.4')).toBeNull()
     expect(syncAndRateParams('parquet', false, '0.4')).toEqual({ sync: false, downsample_hz: 0.4 })
   })
+
+  // Would catch: "5O" (a letter O) sent as null, which exported every message
+  // and said nothing.
+  it.each(['5O', '50 Hz', '0', '-5'])('blocks %s for the other formats too', rate => {
+    expect(rateError('parquet', rate)).toMatch(/^The rate must be/)
+    expect(() => syncAndRateParams('parquet', true, rate)).toThrow('The rate must be')
+  })
 })

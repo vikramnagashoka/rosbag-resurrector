@@ -145,3 +145,15 @@ def test_timestamp_ns_stays_exact(fmt, tmp_path):
     got = _write(fmt, [pl.DataFrame({"timestamp_ns": ts, "x": [1.0, 2.0]})], tmp_path)
     assert got["timestamp_ns"].dtype == np.int64
     assert got["timestamp_ns"].tolist() == ts
+
+
+def test_field_names_that_are_numpys_own_arguments(tmp_path):
+    """/rosout has a field `file`, which np.savez_compressed takes for its
+    first argument: the NumPy export of nearly every ROS 2 bag crashed."""
+    names = ["file", "allow_pickle", "args", "kwds", "arr_0", "msg.timestamp_ns", "a/b"]
+    chunk = pl.DataFrame({"timestamp_ns": [1, 2], **{n: [f"{n} 1", f"{n} 2"] for n in names}})
+    path = _stream_numpy(iter([chunk]), tmp_path, "rosout").path
+    with np.load(path) as arrays:
+        assert arrays.files == ["timestamp_ns", *names]
+        for n in names:
+            assert arrays[n].tolist() == [f"{n} 1", f"{n} 2"]
