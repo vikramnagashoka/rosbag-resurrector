@@ -4,7 +4,7 @@
 // components and the toast provider are real.
 
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { api, ApiError, type Bag, type Dataset, type SystemPaths } from './api'
 import { ErrorToastProvider, runWithToast, useErrorToast } from './ErrorToast'
@@ -196,6 +196,19 @@ describe('trim popover', () => {
     expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
   })
 
+  it('a late refusal to trim cannot offer to overwrite another file', async () => {
+    let fail!: () => void
+    vi.spyOn(api, 'trimRange').mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = () => reject(inUse())
+    }))
+    renderPopover()
+    fireEvent.click(exportButton())
+    fireEvent.change(within(popover()).getByLabelText('Output file'), { target: { value: './other.mcap' } })
+    fail()
+    await screen.findByRole('alert')
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+  })
+
   it('announces a failure once when the popover was closed before it', async () => {
     // Would catch: a trim that fails after its popover was closed (an
     // overlay click closes it mid-export) never being announced, because
@@ -330,6 +343,45 @@ describe.each([
     expect(await screen.findByTestId('export-result')).toBeInTheDocument()
     expect(send.mock.calls).toEqual([
       ['pick-place', '1.0', './datasets', false], ['pick-place', '1.0', './datasets', true]])
+  })
+
+  it('a late refusal to write one folder cannot offer to overwrite another', async () => {
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    let fail!: () => void
+    vi.spyOn(api, 'exportDatasetVersion').mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = () => reject(inUse())
+    }))
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Export/ }))
+    fireEvent.change(screen.getByDisplayValue('./datasets'), { target: { value: './other' } })
+    fail()
+    await screen.findByRole('alert')
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+  })
+
+  it('releases a pending suggestion and retires the old overwrite offer together on blur', async () => {
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    const send = vi.spyOn(api, 'exportDatasetVersion').mockRejectedValueOnce(inUse())
+    let suggest!: (p: SystemPaths) => void
+    const answer = new Promise<SystemPaths>(resolve => { suggest = resolve })
+    vi.spyOn(api, 'getSystemPaths').mockReturnValue(answer)
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Export/ }))
+    const overwrite = await screen.findByRole('button', { name: 'Overwrite' })
+    const field = screen.getByDisplayValue('./datasets')
+    fireEvent.focus(field)
+    await act(async () => {
+      suggest({ output_base: '/data', allowed_roots: ['/data'] } as SystemPaths)
+      await answer
+    })
+    expect(field).toHaveValue('./datasets')
+    expect(overwrite).toBeInTheDocument()
+    fireEvent.blur(field)
+    expect(field).toHaveValue('/data/datasets')
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+    expect(send.mock.calls).toEqual([['pick-place', '1.0', './datasets', false]])
   })
 
   it('suggests a folder the dashboard may write', async () => {

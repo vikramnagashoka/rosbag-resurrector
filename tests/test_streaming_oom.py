@@ -20,6 +20,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import polars as pl
 import psutil
 import pytest
 
@@ -131,6 +132,21 @@ def test_lerobot_grid_resample_bounded(large_bag):
     )
     assert state.shape == (len(grid), len(names)) and names
     assert delta_mb < 100, f"_resample_topics RSS delta {delta_mb:.1f} MB > 100 MB"
+
+
+def test_late_column_peak_candidates_stay_bounded():
+    def chunks():
+        for i in range(200):
+            t = pl.arange(i * 5000, (i + 1) * 5000, eager=True)
+            frame = pl.DataFrame({"timestamp_ns": t, "force": t % 137})
+            if i == 199:
+                frame = frame.with_columns(pl.lit(1).alias("new_joint"))
+            yield frame
+
+    delta_mb, df = _peak_rss_delta_mb(
+        lambda: stream_bucketed_minmax(chunks(), num_buckets=1000, time_range=(0, 999_999)))
+    assert df.height <= 2000 and df["force"].max() == 136
+    assert delta_mb < 100, f"Peak candidates used {delta_mb:.1f} MB"
 
 
 def test_stream_bucketed_minmax_bounded(large_bag):

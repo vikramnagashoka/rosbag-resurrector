@@ -3,7 +3,7 @@ import { api, Dataset, isOutputInUse, NewDatasetVersion, whyNotAnAction, type Ex
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { useBags } from './useBags'
-import type { ExportProblem } from './useExport'
+import { type ExportProblem, useExportProblem } from './useExport'
 import { useAddress } from './useKept'
 import { useOnReturn } from './useOnReturn'
 import { suggestedFolder, useSteady, useSystemPaths } from './useSystemPaths'
@@ -31,7 +31,7 @@ export function useDatasets() {
   const [exporting, setExporting] = useState(false)
   // Kept on the page, whichever dataset is selected: a failed-columns error
   // lists each column and what to do.
-  const [failed, setFailed] = useState<FailedExport | null>(null)
+  const { problem: failed, fail, clear } = useExportProblem<FailedExport>([exportPath])
   const [exported, setExported] = useState<({ output: string } & ExportLeftovers) | null>(null)
   // What to know about the version just added, such as why its export will fail.
   const [added, setAdded] = useState<{ name: string; version: string; notes: string[] } | null>(null)
@@ -68,7 +68,7 @@ export function useDatasets() {
     if (!confirm(`Delete dataset "${name}" and all its versions?`)) return
     if (!await runWithToast(toast, () => api.deleteDataset(name), { errorPrefix: 'Delete' })) return
     toast.push('info', `Deleted "${name}"`)
-    setFailed(f => (f?.name === name ? null : f))
+    clear(f => f.name === name)
     setAdded(a => (a?.name === name ? null : a))
     refresh()
   }
@@ -77,7 +77,7 @@ export function useDatasets() {
     if (!confirm(`Delete version ${version} of "${name}"?`)) return
     if (!await runWithToast(toast, () => api.deleteDatasetVersion(name, version))) return
     toast.push('info', `Deleted ${name}@${version}`)
-    setFailed(f => (f?.name === name && f.version === version ? null : f))
+    clear(f => f.name === name && f.version === version)
     setAdded(a => (a?.name === name && a.version === version ? null : a))
     refresh()
   }
@@ -98,12 +98,12 @@ export function useDatasets() {
 
   async function exportVersion(name: string, version: string, overwrite = false) {
     setExporting(true)
-    setFailed(null)
+    clear()
     setExported(null)
     const prefix = `Export of ${name}@${version} failed`
     const r = await runWithToast(toast, () => api.exportDatasetVersion(name, version, exportPath, overwrite), {
       errorPrefix: prefix,
-      onError: (m, e) => setFailed({ name, version, message: `${prefix}: ${m}`, inUse: isOutputInUse(e) }),
+      onError: (m, e) => fail({ name, version, message: `${prefix}: ${m}`, inUse: isOutputInUse(e) }),
     })
     if (r) {
       setExported(r)
@@ -117,8 +117,7 @@ export function useDatasets() {
     selected: datasets.find(d => d.name === selectedName) ?? null,
     exportPath,
     holdExportPath,
-    // Another folder: whether to overwrite the last one is no longer the question.
-    setExportPath: (path: string) => { setTypedPath(path); setFailed(f => (f?.inUse ? null : f)) },
+    setExportPath: setTypedPath,
     // Sends the export that was refused again, to replace what's there.
     overwrite: failed?.inUse ? () => exportVersion(failed.name, failed.version, true) : undefined,
   }

@@ -844,6 +844,25 @@ def test_the_check_says_nothing_of_its_own(tmp_path, caplog, capsys, read):
     assert "not in the table" not in caplog.text + capsys.readouterr().err
 
 
+@pytest.mark.parametrize("format", ["lerobot", "rlds"])
+def test_a_version_does_not_put_a_skipped_action_back(tmp_path, fake_lerobot, format):  # noqa: F811
+    bag = write_undecodable_bag(tmp_path / "run.mcap")
+    with closing(DatasetManager(tmp_path / "index.db")) as mgr:
+        mgr.create("ds")
+        mgr.create_version("ds", "1", [BagRef(str(bag))], export_format=format,
+                           sync_config=SyncConfig() if format == "rlds" else None, action_topics=["/gizmo"])
+        with pytest.raises(UndecodableTopicError):
+            mgr.export_version("ds", "1", tmp_path)
+        out = mgr.export_version("ds", "1", tmp_path, skip_undecodable=True)
+        assert action_of(out, format, fake_lerobot) == []
+        record = json.loads((out / "dataset_config.json").read_text())
+        assert record["config"]["action_topics"] == []
+        assert record["not_applied"]["action_topics"] == ["/gizmo"]
+        assert "Actions come from" not in (out / "README.md").read_text()
+        with pytest.raises(UndecodableTopicError):
+            mgr.export_version("ds", "1", tmp_path)
+
+
 def test_a_topic_that_cannot_be_read_has_its_own_error(tmp_path):
     """Would catch: a damaged recording, or one without definitions, called a wrong choice of topic."""
     write_undecodable_bag(tmp_path / "u.mcap")

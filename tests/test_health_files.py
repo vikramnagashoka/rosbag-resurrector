@@ -103,7 +103,42 @@ def test_a_file_of_a_split_recording_knows_the_others(split):
     assert "starts 10.0s after bag start" in last.topic_scores["/gps"].issues[0].message  # nor in an earlier one
 
 
+class TestRecorderPauses:
+    @pytest.mark.parametrize("kind", FILES)
+    def test_a_sensor_outage_spanning_two_pauses_counts_only_the_time_recorded(self, tmp_path, kind):
+        topics = {t: silent(silent(times, 10, 15), 20, 25) for t, times in TOPICS.items()}
+        topics["/lidar"] = silent(TOPICS["/lidar"], 10, 25)
+        topics["/accel"] = silent(every(100, 60), 10, 25)
+        path = bag_of(tmp_path / "pauses.mcap", topics, **FILES[kind])
+        for r in (BagFrame(path).health_report(), BagFrame(path).time_slice(5, 35).health_report(),
+                  HealthChecker().run_all_checks(topics, None, T0, T0 + 60 * SEC)):
+            [gap] = r.topic_scores["/lidar"].issues
+            assert gap.details["estimated_missing"] == 50
+            [accel] = r.topic_scores["/accel"].issues
+            assert accel.details["estimated_missing"] == 500
+            assert (gap.start_time_ns, gap.end_time_ns) == (T0 + 9_900_000_000, T0 + 25 * SEC)
+            assert len([i for i in r.issues if "jump_sec" in i.details]) == 2
+
+    def test_shared_pauses_do_not_become_sensor_faults_past_the_display_limit(self):
+        count = 110
+        topics = {}
+        for topic, hz in [("/a", 100), ("/b", 50)]:
+            times = every(hz, 10 * count)
+            at = (times - T0) % (10 * SEC)
+            topics[topic] = times[(at < 3 * SEC) | (at >= 5 * SEC)]
+        report = HealthChecker().run_all_checks(topics, None, T0, T0 + 10 * count * SEC)
+        assert len(report.errors) == count
+        assert {th.score for th in report.topic_scores.values()} == {100}
+        assert all(i.topic is None and "came late" not in i.message for i in report.issues)
+
+
 class TestIgnoredTopics:
+    def test_ignoring_every_topic_after_a_clock_reset(self, tmp_path):
+        bag = bag_of(tmp_path / "clock.mcap", TOPICS, TestAClockSetBack.set_back(5))
+        report = BagFrame(bag).health_report(HealthConfig(ignore_topics=list(TOPICS)))
+        assert report.score == 0 and not report.topic_scores
+        assert any("no messages" in i.message for i in report.errors)
+
     def test_show_that_the_recorder_ran(self, tmp_path):
         """Would catch: two dead sensors told as one pause of the recorder, as /contact, which had
         messages all the while, is on the list of topics to ignore."""
@@ -325,6 +360,26 @@ class TestTheSample:
             assert len(summary.chunk_indexes) > 100
             ((times, _),) = fast_mcap.timing_in_windows(f, summary, {"/a": [(T0, T0 + 10 * SEC)]}, 200)["/a"]
         assert len(times) >= 200 and len(read) <= 5
+
+    @pytest.mark.parametrize("kind", FILES)
+    def test_a_time_window_without_slice_metadata_only_uses_its_own_messages(self, tmp_path, kind):
+        times = np.concatenate([every(100, 10), every(50, 10, 10), every(200, 2, 20)])
+        bag = parse_bag(bag_of(tmp_path / "rates.mcap", {"/a": times}, **FILES[kind]))
+        for start, end, hz in [(0, 10, 100), (10, 20, 50), (20, 22, 200)]:
+            [intervals], sizes = bag.sampled_timing(T0 + start * SEC, T0 + end * SEC)["/a"]
+            assert len(sizes) == (end - start) * hz == len(intervals) + 1
+            assert np.all(intervals == SEC // hz)
+        runs, sizes = bag.sampled_timing(T0 + SEC, T0 + SEC)["/a"]
+        assert not runs and not len(sizes)
+
+    def test_a_stopped_clock_does_not_allocate_a_sample_as_large_as_the_topic(self, tmp_path, monkeypatch):
+        bag = bag_of(tmp_path / "stopped.mcap", {"/a": np.full(20_000, T0)}, use_chunking=False)
+        requested = []
+        timing = fast_mcap.Timing
+        monkeypatch.setattr(fast_mcap, "Timing", lambda room: requested.append(room) or timing(room))
+        [intervals], _ = parse_bag(bag).sampled_timing()["/a"]
+        assert max(requested) <= parser._MOST
+        assert len(intervals) == parser._MOST - 1 and not intervals.any()
 
     @pytest.mark.parametrize("start", [0, 30, 58.5])
     def test_of_a_quiet_topic_in_a_slice_is_of_that_slice(self, tmp_path, monkeypatch, start):

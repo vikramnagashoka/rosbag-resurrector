@@ -42,6 +42,11 @@ describe('which lines show', () => {
     expect([defaultShown(lines), defaultColumn(lines)]).toEqual([['q.0'], 'q.0'])
   })
 
+  it('shows clock quality signals alongside other measurements', () => {
+    const lines = toLines({ timestamp_us: at([10, 20]), timestamp_error: at([4, 5]), timestamp_valid: at([0, 1]) })
+    expect(defaultShown(lines)).toEqual(['timestamp_error', 'timestamp_valid'])
+  })
+
   it('knows the bytes of an image from a measured offset', () => {
     // Would catch: steering_offset and latency_ns left out of the plot, and
     // last in every picker.

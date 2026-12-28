@@ -846,7 +846,8 @@ def _without_paths(dataset_dir: Path, files: Iterable[str]) -> dict[str, bytes]:
     Any text file that isn't a table counts, whoever wrote it and whatever its
     name: ``health --json`` or ``report -o`` can put one next to the data."""
     # Read twice, not kept: together they can be large.
-    names: dict[str, str] = {}
+    paths, possible = set(), set()
+    topics = set(read_listing(dataset_dir).get("topics", []))
     texts = []
     here = {dataset_dir.absolute(), dataset_dir.resolve()}
     for file in files:
@@ -854,13 +855,19 @@ def _without_paths(dataset_dir: Path, files: Iterable[str]) -> dict[str, bytes]:
         if text is None:
             continue
         texts.append(file)
-        for path in _local_paths(text):
-            if here.isdisjoint((Path(path), *Path(path).parents)):
-                names[path] = _bag_name(path)
+        known, guessed, named = _local_paths(text)
+        paths.update(known)
+        possible.update(guessed)
+        topics.update(named)
+    # A path guessed from one file may be a topic named in another. Two
+    # bags of one name need distinct labels even as JSON keys (health).
+    paths.update(possible - topics)
+    outside = [p for p in paths if here.isdisjoint((Path(p), *Path(p).parents))]
+    names = safe_names(outside, flatten=_bag_name, quiet=True)
     for folders, name in ((here, "."), ({Path.home().absolute(), Path.home().resolve()}, "~")):
         names |= {str(f): name for f in folders if len(f.parts) > 1}
     # The longest first: one path may start with another.
-    written = {form: name for path, name in names.items() for form in _as_written(path)}
+    written = {form: label for path, name in names.items() for form, label in _as_written(path, name)}
     if not written:
         return {}
     a_path = re.compile(r"(?<![\w.~-])(?:" + "|".join(map(re.escape, sorted(written, key=len, reverse=True))) + r")(?![\w-])")
@@ -911,12 +918,14 @@ _RECORDING = re.compile(rf"""(?:(?<![\w.~/\\-])(?!//)|(?<=file://))(?=({_ABSOLUT
 _PATH_KEYS = {"bag", "bag_path", "bag_refs", "bag_a", "bag_b", "path", "root", "allowed_roots", "file", "baseline",
               "output", "output_path"}
 _ONE_OF_TWO = {"a", "b"}  # compare_bags
-_TOPIC_KEYS = {"topic", "topics", "topic_name"}
+_TOPIC_KEYS = {"topic", "topics", "topic_name", "topics_added", "topics_removed", "ignored_topics",
+               "action_topics", "anchor"}
+_BY_TOPIC = {"topic_scores", "fields_left_out", "prefixes", "topics"}
 
 
-def _local_paths(text: str) -> set[str]:
-    """What ``text`` names by an absolute path: recordings, there still or
-    not, and whatever else is there. A topic's name begins like a path."""
+def _local_paths(text: str) -> tuple[set[str], set[str], set[str]]:
+    """Paths, possible paths and topics. A topic such as /dev/imu begins
+    like a path even on a machine where /dev exists."""
     try:
         documents = [json.loads(text)]
     except (ValueError, RecursionError):
@@ -930,10 +939,20 @@ def _local_paths(text: str) -> set[str]:
     while left:
         key, value = left.pop()
         if isinstance(value, dict):
-            left += [(str(k), v) for k, v in value.items()] + [("", str(k)) for k in value]
+            left.extend(value.items())
+            if key in _BY_TOPIC:
+                topics.update(value)
+            else:
+                left.extend(("", k) for k in value)
         elif isinstance(value, list):
             left += [(key, v) for v in value]
         elif isinstance(value, str) and ("/" in value or "\\" in value):
+            # A JSONL entry can contain a serialized report. Recover the
+            # report's keys and quoting even if no other file names its bag.
+            if value.lstrip().startswith(("{", "[")):
+                with contextlib.suppress(ValueError, RecursionError):
+                    left.append(("", json.loads(value)))
+                    continue
             if key in _TOPIC_KEYS:
                 topics.add(value)
             elif _IS_ABSOLUTE.match(value) and "\n" not in value and (
@@ -941,9 +960,10 @@ def _local_paths(text: str) -> set[str]:
                 known.add(value)
             else:
                 values.add(value)
+    possible = set()
     for value in values:
         if _IS_ABSOLUTE.match(value) and "\n" not in value and (_is_there(value) or " " not in value and _begins_here(value)):
-            known.add(value)
+            possible.add(value)
             continue
         for found in _RECORDING.finditer(value):
             prose.setdefault((value, found.end(1)), []).append(found[1])
@@ -951,7 +971,8 @@ def _local_paths(text: str) -> set[str]:
         # "/imu in /data/day 1/run.mcap": the first that is there, else the shortest that could be.
         could_be = [p for p in same_end if " " not in p or _begins_here(p)]
         known.update([p for p in same_end if _is_there(p)][:1] or could_be[-1:])
-    return {p for p in known - topics if len(Path(p).parts) > 2 or _IS_RECORDING.fullmatch(p)}
+    return ({p for p in known if len(Path(p).parts) > 2 or _IS_RECORDING.fullmatch(p)},
+            {p for p in possible if len(Path(p).parts) > 2}, topics)
 
 
 def _is_there(path: str) -> bool:
@@ -967,12 +988,13 @@ def _begins_here(path: str) -> bool:
     return len(parts) > 2 and _is_there(str(Path(*parts[:2])))
 
 
-def _as_written(path: str) -> set[str]:
-    """A path as text, HTML and JSON have it, and JSON that a string in JSON quotes: each doubles a
-    Windows path's backslashes."""
-    forms = {path, html.escape(path)}
+def _as_written(path: str, name: str) -> set[tuple[str, str]]:
+    """A path and its replacement in text, HTML and JSON, including JSON
+    inside a JSON string. A quote in the file name must stay quoted."""
+    forms = {(path, name), (html.escape(path), html.escape(name))}
     for _ in range(2):
-        forms |= {json.dumps(f, ensure_ascii=ascii)[1:-1] for f in forms for ascii in (True, False)}
+        forms |= {(json.dumps(p, ensure_ascii=ascii)[1:-1], json.dumps(n, ensure_ascii=ascii)[1:-1])
+                  for p, n in forms for ascii in (True, False)}
     return forms
 
 

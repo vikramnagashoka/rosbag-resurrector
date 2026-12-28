@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api, bagLabel, Bag, isOutputInUse, type ExportLeftovers } from '../api'
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
@@ -11,6 +11,19 @@ export interface ExportProblem {
   inUse: boolean
 }
 
+// An overwrite offer belongs to the form that sent the request. Its refusal
+// may arrive after the user changed the folder, topics or sync settings.
+export function useExportProblem<T extends ExportProblem>(form: unknown[]) {
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const target = useMemo(() => form, form)
+  const [last, setLast] = useState<{ target: unknown[]; problem: T } | null>(null)
+  const problem = last?.problem.inUse && last.target !== target ? null : last?.problem ?? null
+  const fail = (problem: T) => setLast({ target, problem })
+  const clear = (matches: (p: T) => boolean = () => true) =>
+    setLast(p => p && matches(p.problem) ? null : p)
+  return { problem, fail, clear }
+}
+
 // One export form's run: the request, the toast, and what stays on screen.
 // `form` is what the request is built from. Once it changes, the question
 // whether to overwrite is about something else, so it goes away.
@@ -21,22 +34,17 @@ export function useExport<R extends ExportLeftovers>(
   const toast = useErrorToast()
   const [exporting, setExporting] = useState(false)
   const [result, setResult] = useState<R | null>(null)
-  const [problem, setProblem] = useState<ExportProblem | null>(null)
-
-  useEffect(() => {
-    setProblem(p => (p?.inUse ? null : p))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, form)
+  const { problem, fail, clear } = useExportProblem(form)
 
   async function run(overwrite = false): Promise<R | null> {
     setExporting(true)
     setResult(null)
-    setProblem(null)
+    clear()
     const r = await runWithToast(toast, () => send(overwrite), {
       errorPrefix,
       // Kept on screen too (ExportFailure): a failed-columns error lists each
       // column and what to do.
-      onError: (message, e) => setProblem({ message, inUse: isOutputInUse(e) }),
+      onError: (message, e) => fail({ message, inUse: isOutputInUse(e) }),
     })
     if (r) {
       setResult(r)

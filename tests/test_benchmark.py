@@ -101,6 +101,22 @@ class TestComputeMetrics:
 
 
 class TestEvaluate:
+    @pytest.mark.parametrize("direction,sign", [("lower_is_better", 1), ("higher_is_better", -1), ("stable", -1)])
+    def test_one_tick_past_the_limit(self, direction, sign):
+        from resurrector.cli.main import _regression
+
+        spec = MetricSpec("max:/arm:ticks", tolerance=0.1, direction=direction)
+        before = 10**18
+        limit = before + sign * (before // 10)
+        assert not _evaluate(spec, limit, before).regressed
+        result = _evaluate(spec, limit + sign, before)
+        assert result.regressed
+        assert (">+10%" if sign > 0 else "<-10%") in _regression(result)
+
+    def test_an_old_float_baseline_cannot_round_the_next_tick(self):
+        result = _evaluate(MetricSpec("max:/arm:ticks", tolerance=0), 2**53 + 1, float(2**53))
+        assert result.regressed and result.delta == 1
+
     def test_lower_is_better_regresses_when_up(self):
         spec = MetricSpec("latency", "lower_is_better", 0.1)
         check = _evaluate(spec, current=120.0, baseline=100.0)  # +20%
@@ -126,6 +142,9 @@ class TestEvaluate:
         """Would catch: Infinity, which only Python reads as JSON."""
         check = _evaluate(MetricSpec("duration", tolerance=float("inf")), 2.0, 1.0).to_dict()
         assert check["tolerance"] == "no limit" and json.dumps(check, allow_nan=False)
+        ticks = _evaluate(MetricSpec("max:/arm:ticks", tolerance=float("inf")), 2**63 + 1, 2**63)
+        assert not ticks.regressed and ticks.delta == 1
+        assert json.loads(json.dumps(ticks.to_dict(), allow_nan=False))["tolerance"] == "no limit"
 
     def test_tolerance_boundary(self):
         spec = MetricSpec("x", "lower_is_better", 0.10)

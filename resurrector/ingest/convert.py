@@ -92,6 +92,10 @@ def converted_copy(path: Path) -> Path | None:
     path = user_path(path)
     copy = converted_path(path)
     if copy.is_file() and recording_mtime_ns(copy) == recording_mtime_ns(path) and not _replaced_since(path, copy):
+        if path.is_dir() and missing_note(path):
+            # Losing an older shard doesn't change the newest file's time.
+            # Let _convert_ros2 name the missing part, as for a first open.
+            return None
         return copy
     return _converted_by_hand(path)
 

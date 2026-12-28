@@ -21,6 +21,22 @@ afterEach(() => { cleanup(); vi.useRealTimers() })
 const click = (detail: number) => plot.onClick({ points: [{ x: 1, data: { name: 'data' } }], event: { detail } })
 const settle = () => act(() => { vi.advanceTimersByTime(2000) })
 
+it.each([25, 40])('keeps %i subplot domains distinct, including derived lines', n => {
+  // A 4% gap in the whole plot consumed a full row at 25 lines. Plotly then
+  // fell back to the full plot for each axis and drew them over one another.
+  const lines = Array.from({ length: n }, (_, i) => ({ label: String(i), t: [0, 1], v: [0, i] }))
+  render(<TopicPlot series={lines.slice(0, -1)} derivedSeries={lines.slice(-1)} annotations={[]} />)
+  const layout = plot.layout as typeof plot.layout & Record<string, { domain: number[] }>
+  let ceiling = 1
+  for (let i = 0; i < n; i++) {
+    const [bottom, top] = layout[i ? `yaxis${i + 1}` : 'yaxis'].domain
+    expect(top).toBeLessThanOrEqual(ceiling)
+    expect(bottom).toBeGreaterThanOrEqual(0)
+    expect(top).toBeGreaterThan(bottom)
+    ceiling = bottom
+  }
+})
+
 it('one click starts a bookmark', () => {
   act(() => click(1)); settle()
   expect(onMark.mock.calls).toEqual([[1]])

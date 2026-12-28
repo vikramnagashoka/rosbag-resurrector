@@ -130,8 +130,10 @@ export default function TopicPlot({
     const tightStack = totalRows >= 8
     const titleFontSize = tightStack ? 9 : 11
     const tickFontSize = tightStack ? 9 : 10
-    const verticalGap = totalRows >= 6 ? 0.04 : 0.02
     const subplotHeight = 1 / Math.max(totalRows, 1)
+    // Domains are fractions of the whole figure. A fixed gap can consume
+    // an entire row, making Plotly draw each subplot over the others.
+    const verticalGap = Math.min(totalRows >= 6 ? 0.04 : 0.02, subplotHeight / 4)
     series.forEach((_, i) => {
       const domainTop = 1 - i * subplotHeight
       const domainBottom = 1 - (i + 1) * subplotHeight + verticalGap

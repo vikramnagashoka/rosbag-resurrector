@@ -4,7 +4,7 @@
 // accessibility wiring) is the real component.
 
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { api, ApiError, type Bag, type CapabilityMap, type SystemPaths } from './api'
 import { ErrorToastProvider } from './ErrorToast'
 import ClassicExportDialog from './components/ExportDialog'
@@ -159,6 +159,20 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     expect(screen.queryByText('Enter an output folder.')).toBeNull()
   })
 
+  it('keeps the selected folder text steady while suggestions arrive', async () => {
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/bags/run_7.mcap' } as Bag)
+    vi.spyOn(api, 'getSystemPaths').mockResolvedValue({ output_base: '/data/bags' } as SystemPaths)
+    renderDialog(Dialog)
+    const field = screen.getByLabelText('Output directory')
+    fireEvent.focus(field)
+    await act(async () => {}) // both requests have resolved
+    expect(field).toHaveValue('./export')
+    fireEvent.change(field, { target: { value: '  ' } })
+    fireEvent.blur(field)
+    expect(field).toHaveValue('  ')
+    expect(exportButton()).toBeDisabled()
+  })
+
   it('suggests a folder the dashboard may write', async () => {
     vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/bags/run_7.mcap' } as Bag)
     vi.spyOn(api, 'getSystemPaths').mockResolvedValue({ output_base: '/data/bags', allowed_roots: ['/data/bags'] } as SystemPaths)
@@ -189,6 +203,23 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     expect(exportBag.mock.calls.map(([, body]) => [body.output_dir, body.overwrite])).toEqual(
       [['./export/run_7', false], ['./export/run_7', true]])
     expect(screen.queryByTestId('export-failure')).toBeNull()
+  })
+
+  it('a late refusal to write one folder cannot offer to overwrite another', async () => {
+    let fail!: () => void
+    exportBag.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = () => reject(new ApiError(409, { detail: { kind: 'output_in_use', message: '/old is in use.' } }, ''))
+    }))
+    renderDialog(Dialog)
+    const folder = screen.getByLabelText('Output directory')
+    fireEvent.change(folder, { target: { value: '/old' } })
+    fireEvent.click(exportButton())
+    fireEvent.change(folder, { target: { value: '/new' } })
+    fail()
+    expect(await screen.findByRole('alert')).toHaveTextContent('/old is in use.')
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+    fireEvent.click(exportButton())
+    expect(exportBag.mock.calls[1][1]).toMatchObject({ output_dir: '/new', overwrite: false })
   })
 
   it('announces a success once: the toast, not the dialog line too', async () => {

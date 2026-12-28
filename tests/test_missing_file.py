@@ -75,6 +75,7 @@ def test_which_files_are_missing(tmp_path, listed, there, gone, layout):
 
 
 @pytest.mark.parametrize("text", ["", "relative_file_paths:\n", "relative_file_paths: 3\n", "relative_file_paths: [a\n",
+                                  "relative_file_paths: trip_0.mcap\n",
                                   "rosbag2_bagfile_information:\n  relative_file_paths:\n    - 'a\n"])
 def test_a_metadata_file_that_lists_nothing_readable(tmp_path, text):
     (tmp_path / "metadata.yaml").write_text(text)
@@ -264,6 +265,52 @@ def test_no_baseline_is_made_from_it(setup, command):
     new.unlink(missing_ok=True)
     shutil.copy(files["bag"], files["bag"].with_name("trip_1.mcap"))
     assert run("benchmark {bag} --metrics {out}/metrics.json " + command).exit_code == 0
+
+
+@pytest.mark.parametrize("files_yaml", [
+    "relative_file_paths:\n    - trip_0.mcap\n    # after the camera restarted\n    - trip_1.mcap\n    - trip_2.mcap\n",
+    "relative_file_paths: [trip_0.mcap, trip_1.mcap, trip_2.mcap]",
+    "relative_file_paths: [trip_0.mcap,\n    trip_1.mcap, trip_2.mcap]\n",
+    '"relative_file_paths": ["trip_0.mcap", "trip_1.mcap", "trip_2.mcap"]\n',
+], ids=["comment", "no final newline", "wrapped list", "quoted key"])
+def test_split_checks_read_the_whole_yaml_list(trip, setup, files_yaml):
+    """A different layout of valid metadata must not turn one shard into a baseline."""
+    run, files = setup
+    (trip / "metadata.yaml").write_text(
+        'rosbag2_bagfile_information:\n  "storage_identifier": mcap\n  ' + files_yaml)
+    assert scanner.bags_at(trip) == [files["bag"], files["other"]]
+    assert scanner.missing_files(trip) == ["trip_1.mcap"]
+    result = run("benchmark {bag} --metrics {out}/metrics.json --baseline {out}/new.json --update-baseline")
+    assert result.exit_code == 1 and not (files["out"] / "new.json").exists()
+    with pytest.raises(IncompleteBagError):
+        capture_baseline(files["bag"], [MetricSpec("message_count")])
+    assert SAYS in json.dumps(tools.call("bag_summary", {"bag": str(files["bag"])}))
+    shutil.copy(files["bag"], trip / "trip_1.mcap")
+    assert scanner.missing_files(trip) == []
+    assert SAYS not in json.dumps(tools.call("bag_summary", {"bag": str(files["bag"])}))
+
+
+@pytest.mark.parametrize("build", ["2026-02-30", "!time 2026-12-26"])
+def test_unrelated_metadata_cannot_hide_a_missing_file(trip, build):
+    with (trip / "metadata.yaml").open("a") as metadata:
+        metadata.write(f"  custom_data:\n    build: {build}\n")
+    assert scanner.bags_at(trip) == [trip / "trip_0.mcap", trip / "trip_2.mcap"]
+    assert scanner.missing_files(trip) == ["trip_1.mcap"]
+
+
+@pytest.mark.parametrize("kind", ["directory", "broken symlink"])
+def test_matching_a_filename_does_not_supply_the_data(trip, kind):
+    absent = trip / "trip_1.mcap"
+    if kind == "directory":
+        absent.mkdir()
+    else:
+        try:
+            absent.symlink_to(trip / "not-here")
+        except OSError:
+            pytest.skip("Creating symlinks is unavailable")
+    with pytest.raises(IncompleteBagError):
+        capture_baseline(trip / "trip_0.mcap", [MetricSpec("message_count")])
+    assert scanner.missing_files(trip) == [absent.name]
 
 
 def test_a_contract_made_without_a_file_says_so_when_it_is_used(setup):

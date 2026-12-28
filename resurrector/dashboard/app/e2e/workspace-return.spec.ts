@@ -145,6 +145,8 @@ test('the Explorer is set up as before after a reload', async ({ page, request }
 test('cells and scenes open on a topic that has messages', async ({ page, request }) => {
   // Would catch: "/a_cam has no messages in this bag." from the first click
   // on Camera frames, beside a camera that has some.
+  // The 33 individual selections below each redraw up to 40 Plotly charts.
+  test.slow()
   await withBag(request, bag.root, 'quiet_first', 'quiet_first', async ({ id }) => {
     await page.goto(`/n/nb-bag-${id}`)
     await page.locator('.nb-chip', { hasText: 'Camera frames' }).click()
@@ -159,6 +161,10 @@ test('cells and scenes open on a topic that has messages', async ({ page, reques
     await expect(off).toHaveCount(33)
     for (let left = 33; left > 0; left--) await off.first().click()
     await expect(page.getByText('Charts for the first 40 of the 45 names picked above.')).toBeVisible()
+    // Each chart needs its own row. Invalid axis domains put all 40 on top of one another.
+    const chart = page.locator('.js-plotly-plot:has([data-subplot="xy40"])') // exclude the density ribbon
+    await expect.poll(() => chart.locator('.nsewdrag').evaluateAll(
+      rows => new Set(rows.map(row => row.getBoundingClientRect().top)).size)).toBe(40)
   })
 })
 

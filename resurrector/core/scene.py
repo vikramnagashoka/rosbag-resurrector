@@ -268,8 +268,8 @@ class TFTree:
 
 
 class TransformLog:
-    """A recording's transforms as they were at any time: the latest of each
-    child frame by then, and every static one.
+    """A recording's transforms as they were at any time. A static frame's
+    first calibration holds from the start, its updates from their log times.
 
     A time needs all of ``/tf`` before it, a second per 50,000 messages. So
     what holds is kept at up to :data:`MARKS` places on the way, and a time
@@ -285,8 +285,8 @@ class TransformLog:
         topics = parser.get_metadata().topics
         counts = {t.name: t.message_count for t in topics}
         self.left_out = tf_left_out(topics)
-        self._topics = counts.keys() & set(TF_TOPICS)
-        self._every = max(500, -(-counts.get("/tf", 0) // self.MARKS))
+        self._topics = [t for t in TF_TOPICS if counts.get(t)]
+        self._every = max(500, -(-sum(counts[t] for t in self._topics) // self.MARKS))
         self._marks: list[tuple[int, TFTree]] = []  # (time, the transforms of all messages before it)
 
     def at(self, time_ns: int) -> TFTree:
@@ -294,26 +294,31 @@ class TransformLog:
         with self._lock:
             if not self._marks:
                 tree = TFTree(max_history=1)
-                for msg in self._messages("/tf_static"):
-                    self._add(tree, "/tf_static", msg)
+                # A latched transform can arrive after the first scan. Seed only
+                # the first valid one. Count damaged messages during replay.
+                if "/tf_static" in self._topics:
+                    for msg in self._parser.read_messages(["/tf_static"]):
+                        self._add(tree, msg, initial=True)
+                    tree.ignored.clear()
+                    tree.failed = 0
                 self._marks.append((0, tree))
             i = max(bisect.bisect_right(self._marks, time_ns, key=lambda mark: mark[0]) - 1, 0)
             since, tree = self._marks[i]
             tree, new, before, count = tree.copy(), i == len(self._marks) - 1, since, 0
-            for msg in self._messages("/tf", since, int(time_ns) + 1):
+            if not self._topics:
+                return tree
+            for msg in self._parser.read_messages(self._topics, since, int(time_ns) + 1):
                 if new and count >= self._every and msg.timestamp_ns > before:
                     self._marks.append((msg.timestamp_ns, tree.copy()))
                     count = 0
-                self._add(tree, "/tf", msg)
+                self._add(tree, msg)
                 before, count = msg.timestamp_ns, count + 1
             return tree
 
-    def _messages(self, topic: str, start_ns: int | None = None, end_ns: int | None = None):
-        return self._parser.read_messages([topic], start_ns, end_ns) if topic in self._topics else ()
-
     @staticmethod
-    def _add(tree: TFTree, topic: str, msg) -> None:
+    def _add(tree: TFTree, msg, *, initial: bool = False) -> None:
         # From the decoded message: the raw bytes follow the bag's own definition.
+        topic = msg.topic
         found = msg.data.get("transforms", ())
         if "_parse_error" in msg.data:
             tree.failed += 1
@@ -322,6 +327,8 @@ class TransformLog:
             if "translation" not in t:
                 raise ValueError(f"The transforms on {topic!r} can't be placed: the bag's own definition of "
                                  "them lacks a field that a ROS 2 transform has")
+            if initial and tree.lookup_at(t["child_frame"], 0) is not None:
+                continue
             tree.add(Transform(t["parent_frame"], t["child_frame"], t["timestamp_ns"], tuple(t["translation"]),
                                tuple(t["rotation"]), topic == "/tf_static"), msg.timestamp_ns)
 
@@ -500,6 +507,19 @@ class PointCloud2Meta:
     stamp_sec: int = 0
     stamp_nsec: int = 0
 
+    @property
+    def row_stride(self) -> int:
+        """Bytes between rows. Some drivers leave row_step at zero."""
+        return max(self.row_step, self.width * self.point_step)
+
+    def recorded_points(self, raw_data: bytes) -> int:
+        """Whole points present, including invalid returns and a partial last row."""
+        if self.point_step <= 0 or self.width <= 0 or self.height <= 0:
+            return 0
+        size = max(0, min(self.data_length, len(raw_data) - self.data_offset))
+        rows, tail = divmod(size, self.row_stride)
+        return min(self.height * self.width, rows * self.width + min(self.width, tail // self.point_step))
+
 
 def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
     """Parse a ``sensor_msgs/PointCloud2`` CDR message header.
@@ -606,18 +626,23 @@ def decode_pointcloud2_xyz(
         return np.zeros((0, 3), dtype=np.float32)
 
     payload = memoryview(raw_data)[meta.data_offset:meta.data_offset + meta.data_length]
-    # What is there of a message that was cut short: whole points of one row, or whole rows.
-    height, width = meta.height, meta.width if meta.height > 1 else min(meta.width, len(payload) // meta.point_step)
-    row = width * meta.point_step
-    step = max(meta.row_step, row)
-    height = min(height, (len(payload) - row) // step + 1) if row else 0
-    if height < 1:
+    count = meta.recorded_points(raw_data)
+    if not count:
         return None
 
     point = np.dtype({"names": list("xyz"), "formats": [">f4" if meta.is_bigendian else "<f4"] * 3,
                       "offsets": offsets, "itemsize": meta.point_step})
-    cloud = np.ndarray((height, width), point, payload, strides=(step, meta.point_step))
-    out = np.stack([cloud[axis].ravel() for axis in "xyz"], axis=1).astype(np.float32, copy=False)
+    rows, tail = divmod(count, meta.width)
+    out = np.empty((count, 3), dtype=np.float32)
+    if rows:
+        cloud = np.ndarray((rows, meta.width), point, payload, strides=(meta.row_stride, meta.point_step))
+        whole = out[:rows * meta.width].reshape(rows, meta.width, 3)
+        for i, axis in enumerate("xyz"):
+            whole[:, :, i] = cloud[axis]
+    if tail:
+        last = np.frombuffer(payload, point, count=tail, offset=rows * meta.row_stride)
+        for i, axis in enumerate("xyz"):
+            out[-tail:, i] = last[axis]
     out = out[np.isfinite(out).all(axis=1)]  # unstructured sweeps are full of NaN
     return thinned(out, max_points)
 
@@ -737,19 +762,62 @@ _TOGETHER = {5: 2, 11: 3}
 _FOR_PAGE = (*(f for f in Marker.__dataclass_fields__ if f not in ("points", "colors")), "type_name", "action_name")
 
 
-def marker_for_page(marker: dict[str, Any], every: int = 1) -> dict[str, Any]:
+def markers_for_page(markers: list[dict[str, Any]], max_points: int) -> list[dict[str, Any]]:
+    """Share a single point budget across a MarkerArray, including strip ends."""
+    total = sum(len(m["points"]) for m in markers)
+    if total <= max_points:
+        return [marker_for_page(m) for m in markers]
+
+    every = -(-total // max_points)
+    # Rounding up each marker to whole primitives can still exceed the limit.
+    # Share that remainder evenly, carrying unused space to the next marker.
+    def sampled_size(m: dict[str, Any]) -> int:
+        n, kind = len(m["points"]), m["type"]
+        if not n or kind == 0:
+            return n
+        if kind in (4, 12):
+            return len(range(0, n - 1, every)) + 1
+        group = _TOGETHER.get(kind, 1)
+        return len(range(0, n // group, every)) * group
+
+    sizes = [sampled_size(m) for m in markers]
+    sampled = sum(sizes)
+    seen = used = 0
+    result = []
+    for marker, size in zip(markers, sizes):
+        seen += size
+        allowed = seen * max_points // sampled - used if sampled > max_points else size
+        item = marker_for_page(marker, every, allowed)
+        used += len(item["points"])
+        result.append(item)
+    return result
+
+
+def marker_for_page(marker: dict[str, Any], every: int = 1, allowed: int | None = None) -> dict[str, Any]:
     """A decoded marker as JSON has it: without a texture's or a mesh's bytes, and
     with one in ``every`` of the lines, triangles or cubes that its points make.
     ``n_points`` is how many points were recorded."""
     points, colors = marker["points"], marker["colors"]
-    n, together = len(points), _TOGETHER.get(marker["type"], 1)
+    n, kind = len(points), marker["type"]
+    together = _TOGETHER.get(kind, 1)
     if together == 3 and len(colors) * 3 == n:  # RViz takes one a triangle too
         colors = np.repeat(colors, 3, axis=0)
     keep = slice(None)
-    if every > 1 and marker["type"]:  # an arrow's two points are its ends
-        keep = (np.arange(0, n // together, every)[:, None] * together + np.arange(together)).ravel()
-        if marker["type"] in (4, 12) and n and keep[-1] != n - 1:  # a strip ends where it ended
-            keep = np.append(keep, n - 1)
+    if every > 1 and n:
+        if kind == 0:  # an arrow's two points are its ends
+            if allowed is not None and n > allowed:
+                keep = slice(0)
+        elif kind in (4, 12):
+            keep = np.arange(0, n, every)
+            if keep[-1] != n - 1:
+                keep = np.append(keep, n - 1)
+            if allowed is not None and len(keep) > allowed:
+                keep = np.linspace(0, n - 1, allowed if allowed >= 2 else 0, dtype=int)
+        else:
+            groups = np.arange(0, n // together, every)
+            if allowed is not None and len(groups) * together > allowed:
+                groups = np.linspace(0, n // together, allowed // together, endpoint=False, dtype=int)
+            keep = (groups[:, None] * together + np.arange(together)).ravel()
     return {**{k: marker[k] for k in _FOR_PAGE}, "n_points": n, "points": points[keep].tolist(),
             "colors": colors[keep].tolist() if len(colors) == n else []}
 

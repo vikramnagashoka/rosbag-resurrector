@@ -1068,6 +1068,22 @@ class WholeCount:
     shows: float  # see Judged
 
 
+# Messages closer than this may belong to one send.
+TOGETHER_NS = 10_000_000
+
+
+def fast_runs(intervals: np.ndarray, tail: int = 0) -> tuple[int, int]:
+    """Longest and unfinished runs of closely spaced messages in ns. A run
+    spanning blocks includes the previous block's unfinished time (``tail``)."""
+    apart = intervals >= TOGETHER_NS
+    if not apart.any():
+        total = tail + int(intervals.sum())
+        return total, total
+    cumulative = tail + np.cumsum(np.where(apart, 0, intervals))
+    runs = np.diff(np.r_[0, cumulative[apart], cumulative[-1]])
+    return int(runs.max()), int(runs[-1])
+
+
 class Tally:
     """What a topic sent in all, whatever a sample of it says: how many messages when
     (:class:`Counts`), how often a silence had which length, and the longest of them."""
@@ -1090,6 +1106,7 @@ class Tally:
         self._waiting: list[np.ndarray] = []
         self._last: int | None = None
         self._before = np.inf  # the silence before that one
+        self._longest_run = self._tail = 0  # the histogram loses the order of fast intervals
 
     def add(self, times: np.ndarray, final: bool = False) -> None:
         """Count messages with these times, sorted. The newest wait for older ones that come late."""
@@ -1105,7 +1122,7 @@ class Tally:
                 if len(self.eras) >= self._ERAS:
                     self.eras.remove(min(self.eras, key=lambda c: int(c.n.sum())))
                 self.eras.append(Counts(int(part[0])))
-                self._last, self._before = int(part[0]), np.inf
+                self._last, self._before, self._tail = int(part[0]), np.inf, 0
                 part = part[1:]
                 self.eras[-1].n[0] += 1
             if len(part):
@@ -1117,6 +1134,8 @@ class Tally:
         d = np.diff(t)
         if not len(d):
             return
+        longest, self._tail = fast_runs(d, self._tail)
+        self._longest_run = max(self._longest_run, longest)
         which = (np.log2(np.maximum(d, 1)) * _PER_OCTAVE).astype(np.int64)
         self.lengths += np.bincount(which, minlength=_LENGTHS)
         self.time += np.bincount(which, weights=d, minlength=_LENGTHS)
@@ -1172,7 +1191,7 @@ class Tally:
 
         n, time = self.lengths, self.time
         middle = np.divide(time, n, out=np.zeros(_LENGTHS), where=n > 0)
-        sent = n * (middle <= silence_from(usual_interval(middle, n)))
+        sent = n * (middle <= silence_from(usual_interval(middle, n, longest_run_ns=self._longest_run)))
         took = float((middle * sent).sum())
         return 1e9 * float(sent.sum()) / took if took else 0.0
 

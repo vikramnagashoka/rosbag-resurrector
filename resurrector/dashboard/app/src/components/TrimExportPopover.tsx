@@ -126,7 +126,7 @@ export default function TrimExportPopover({
     overwrite => api.trimRange(bagId, {
       start_sec: start, end_sec: end, topics, format, output_path: fitPath(outputPath, ending), overwrite,
     }),
-    { outputOf: r => r.output, errorPrefix: 'Trim export', form: [start, end, picked, format, outputPath] },
+    { outputOf: r => r.output, errorPrefix: 'Trim export', form: [bagId, start, end, JSON.stringify(topics), format, outputPath] },
   )
 
   // Why Export is off.

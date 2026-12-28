@@ -436,7 +436,7 @@ def _start(
                 f"Unknown {option}: {value!r}. Use {_names(_CHOICES[option], 'or')}."
             )
     tolerance_ns = _tolerance_ns(method, tolerance_ms)
-    max_lateness_ns = min(ms_to_ns(number("max_lateness_ms", max_lateness_ms)), _FOREVER_NS)
+    max_lateness_ns = min(ms_to_ns(number("max_lateness_ms", max_lateness_ms), bound="max"), _FOREVER_NS)
     anchor = anchor_name(anchor)
     if anchor is not None and topic_views and anchor not in topic_views:
         raise AnchorNotSyncedError(anchor, topic_views)
@@ -528,7 +528,7 @@ def tolerance_used(method: str, tolerance_ms: Any) -> float | str:
 
 def _tolerance_ns(method: str, tolerance_ms: float | None) -> int | None:
     ms = effective_tolerance_ms(method, tolerance_ms)
-    return None if ms is None else min(ms_to_ns(ms), _FOREVER_NS)
+    return None if ms is None else min(ms_to_ns(ms, bound="max"), _FOREVER_NS)
 
 
 # ---------------------------------------------------------------------------

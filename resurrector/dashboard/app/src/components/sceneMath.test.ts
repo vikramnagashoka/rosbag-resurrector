@@ -325,6 +325,7 @@ describe('markers', () => {
   it('says which are not drawn, or not as they are', () => {
     expect(markerNote([marker(1), marker(9, { text: 'a', scale: [0, 0, 1] }), marker(4, { points: ROW, scale: [0, 0, 0] })])).toBeNull()
     expect(markerNote([])).toBeNull()
+    expect(markerNote([marker(4, { n_points: 2 })])).toContain('point limit reached')
     expect(markerNote([
       marker(1), marker(10), marker(5), marker(8), marker(4, { points: ROW.slice(0, 1) }), marker(2, { position: [NOT, 0, 0] }),
       marker(3, { scale: [NOT, 1, 1] }), marker(1, { color: [1, 1, 1, 0] }), marker(8, { points: ROW, colors: ROW.map(() => [1, 1, 1, 0]) }),

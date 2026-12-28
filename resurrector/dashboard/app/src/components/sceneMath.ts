@@ -152,6 +152,7 @@ export function whyNotDrawn(m: SceneMarker): string | null {
   if (m.type < 0 || m.type > ARROW_STRIP) return "ROS has no such type"
   if (!finite([...m.position, ...m.orientation, ...m.scale, ...m.color])) return 'NaN or infinite numbers'
   if (ofPoints(m) && m.n_points < SHAPES[m.type][0]) return m.n_points ? 'too few points' : 'no points'
+  if (ofPoints(m) && !m.points.length) return 'point limit reached'
   if (!(m.colors.length ? m.colors.some(c => c[3] !== 0) : m.color[3])) return 'an alpha of 0'
   const sizes = m.scale.filter(Boolean).length
   if (m.type === POINTS || (ofPoints(m) && [ARROW, ARROW_STRIP].includes(m.type))) return sizes ? null : 'a scale of 0'
@@ -231,7 +232,10 @@ export function markerNote(markers: SceneMarker[]): string | null {
   const why = new Map<string, SceneMarker[]>()
   for (const m of markers) {
     const reason = whyNotDrawn(m)
-    if (reason) why.set(reason, [...why.get(reason) ?? [], m])
+    if (reason) {
+      if (!why.has(reason)) why.set(reason, [])
+      why.get(reason)!.push(m)
+    }
   }
   const of = (some: SceneMarker[]) => `${some.length} of ${markers.length}`
   const drawn = markers.filter(m => !whyNotDrawn(m)), pointed = drawn.filter(ofPoints)

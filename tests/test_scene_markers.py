@@ -475,6 +475,23 @@ class TestSceneMarkersEndpoint:
         assert "cut short" in r.json()["warning"]
         assert [m["id"] for m in r.json()["markers"]][:1] == [1]
 
+    async def test_point_limit_applies_across_markers(self, tmp_dir, monkeypatch):
+        """Would catch a limit of 10 returning all 200 points to keep each strip's ends."""
+        raw = build_marker_array([{
+            "marker_id": i, "marker_type": 4, "points": [(i, 0, 0), (i + 0.5, 0, 0)],
+            "colors": [(1, 0, 0, 1), (0, 0, 1, 1)],
+        } for i in range(100)])
+        bag_path = tmp_dir / "lines.mcap"
+        _generate_bag_with_marker(bag_path, raw, topic="/paths", msg_type="visualization_msgs/msg/MarkerArray")
+        db_path = tmp_dir / "test.db"
+        url = f"/api/bags/{index_bag(bag_path, db_path)}/scene/markers"
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            r = await client.get(url, params={"topic": "/paths", "max_points": 10})
+        assert r.status_code == 200, r.text
+        markers = r.json()["markers"]
+        assert len(markers) == 100 and sum(len(m["points"]) for m in markers) == 10
+        assert all(m["n_points"] == 2 and len(m["points"]) == len(m["colors"]) in (0, 2) for m in markers)
+
     async def test_markers_made_of_points(self, tmp_dir, monkeypatch):
         """Would catch: a path or a voxel map given without its points, one with
         a NaN failing, and one of 3,000 points sent whole when 1,000 were asked for."""

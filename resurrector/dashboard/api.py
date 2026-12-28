@@ -880,17 +880,50 @@ def _topic_called(bag: dict[str, Any], name: str) -> str:
     return name if name.startswith("/") or any(t["name"] == name for t in bag["topics"]) else "/" + name
 
 
-def _topics_asked(bag: dict[str, Any], names: str) -> list[str]:
-    """The topics in a list with commas. A topic that isn't from ROS can have one in its name."""
-    parts, found = names.split(","), []
-    whole = {t["name"] for t in bag["topics"] if "," in t["name"]}
-    while parts:
-        n = next((n for n in range(len(parts), 1, -1) if ",".join(parts[:n]).strip() in whole), 1) if whole else 1
-        found.append(",".join(parts[:n]).strip())
-        parts = parts[n:]
-    if not any(found):
+def _topics_asked(bag: dict[str, Any], names: str | None, exact: list[str] | None) -> list[str]:
+    """Prefer repeated exact names. Accept a legacy comma list if it has only one reading."""
+    if exact is not None:
+        if names is not None:
+            raise HTTPException(400, "Use either topic or topics, not both.")
+        if not exact or not all(exact):
+            raise HTTPException(400, "Give a name for each topic.")
+        return exact
+    if names is None:
+        raise HTTPException(422, "Name at least one topic.")
+    parts = names.split(",")
+    known = {t["name"] for t in bag["topics"]}
+    widths = {1} | {name.count(",") + 1 for name in known if "," in name}
+    if len(parts) > 1 and len(widths) > 1:
+        # Count ways to read each suffix, stopping at two. Greedy matching
+        # could silently substitute one unselected topic for two selected ones.
+        ways = [0] * len(parts) + [1]
+        after = [0] * len(parts)
+        for i in reversed(range(len(parts))):
+            for width in widths:
+                end = i + width
+                if end > len(parts) or not ways[end]:
+                    continue
+                name = ",".join(parts[i:end]).strip()
+                if name in known or not name:  # legacy lists skip empty entries
+                    after[i] = end
+                    ways[i] += ways[end]
+                    if ways[i] > 1:
+                        break
+        if ways[0] > 1:
+            raise HTTPException(400, "Ambiguous topic list. Repeat the topic parameter for each exact name.")
+        if ways[0]:
+            found = []
+            i = 0
+            while i < len(parts):
+                if name := ",".join(parts[i:after[i]]).strip():
+                    found.append(name)
+                i = after[i]
+            if found:
+                return found
+    found = [part.strip() for part in parts if part.strip()]
+    if not found:
         raise HTTPException(400, "Name at least one topic, separated by commas.")
-    return [name for name in found if name]
+    return found
 
 
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}")
@@ -1040,7 +1073,7 @@ def get_topic_data(
         )
         with _core_notes() as said:
             df = stream_bucketed_minmax_from_view(
-                view, num_buckets=max(1, max_points // 2), **bag_range,
+                view, max_points=max_points, **bag_range,
             )
         response = {
             "topic": topic_name,
@@ -1287,7 +1320,8 @@ def get_topic_stats(
 def get_synced_data(
     request: Request,
     bag_id: int,
-    topics: str = Query(description="Comma-separated topic names"),
+    topics: str | None = Query(default=None, description="Comma-separated topic names"),
+    topic: list[str] | None = Query(default=None, description="An exact topic name. Repeat for more topics."),
     method: str = Query(default="nearest"),
     tolerance_ms: str | None = Query(default=None, description='Milliseconds, or "no limit"'),
     limit: int = Query(default=1000, ge=1, le=10000),
@@ -1296,7 +1330,7 @@ def get_synced_data(
 ) -> dict[str, Any]:
     """Time-align multiple topics and return up to ``limit`` synced rows.
 
-    Wraps :meth:`BagFrame.sync` over the given comma-separated topics.
+    Wraps :meth:`BagFrame.sync` over the given topics.
     Backs the Sync tab on the Explorer page. ``method`` is one of
     ``nearest`` / ``interpolate`` / ``sample_and_hold``; ``tolerance_ms``
     is the largest time difference that counts as a match, in milliseconds or
@@ -1323,7 +1357,7 @@ def get_synced_data(
 
     from resurrector.core.sync import check_method, effective_tolerance_ms, tolerance_used, views_of
 
-    topic_list = _topics_asked(bag, topics)
+    topic_list = _topics_asked(bag, topics, topic)
     try:
         check_method(method)
         most_ms = effective_tolerance_ms(method, tolerance_ms)
@@ -1678,6 +1712,7 @@ def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, Any]:
 def export_bag(
     bag_id: int,
     topics: str | None = Query(default=None, description="Comma-separated topics"),
+    topic: list[str] | None = Query(default=None, description="An exact topic name. Repeat for more topics."),
     format: str | None = Query(default=None, description="Output format; overrides preset"),
     sync: bool | None = Query(default=None, description="Time-align before export; overrides preset"),
     sync_method: str | None = Query(
@@ -1736,7 +1771,7 @@ def export_bag(
 
     from resurrector.core.bag_frame import BagFrame
     bf = BagFrame(bag["path"])
-    topic_list = None if topics is None else _topics_asked(bag, topics)
+    topic_list = None if topics is None and topic is None else _topics_asked(bag, topics, topic)
     try:
         with _core_notes() as said:
             output_path = bf.export(
@@ -3695,7 +3730,7 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
                     series_json(lines, start_ns, shift_sec=offset) for lines, start_ns, offset, _ in bags
                 ],
                 "totals": [n for *_, n in bags],
-                "downsampled": [n > max(4, max_points_per_bag) for *_, n in bags],
+                "downsampled": [n > max_points_per_bag for *_, n in bags],
                 "notes": notes,
             })
         tables = of_each_bag(lambda path, offset, label: align_bags_by_offset(
@@ -3790,7 +3825,9 @@ def get_scene_tf_tree(
     """Resolve the TF tree at a given timestamp.
 
     Returns frames, root frames, and one resolved transform per known
-    edge: the latest recorded by then. ``ignored`` counts, for each child
+    edge: the latest recorded by then. A static frame's first valid calibration
+    applies from the start of the recording and subsequent changes from
+    their recording times. ``ignored`` counts, for each child
     frame, the ones left out for NaN or infinite numbers, ``failed`` the
     messages that didn't decode (what is there of one that was cut short is
     used), and ``left_out``
@@ -3822,7 +3859,8 @@ def get_scene_pointcloud(
     bounded — a 200k-point sweep at ~12 bytes/point is already 2.4 MB.
 
     Returns ``{frame_id, time_ns, t_sec, transforms, n_points, n_recorded, points: [[x,y,z],...]}``;
-    ``n_recorded`` is how many the message has, ``n_points`` how many of them are here;
+    ``n_recorded`` counts complete points, including NaN and infinite returns.
+    ``n_points`` counts the finite points sent after thinning.
     ``transforms`` is what ``/scene/tf-tree`` gives for the message's own time.
     """
     bag = _indexed_bag(bag_id)
@@ -3844,6 +3882,10 @@ def get_scene_pointcloud(
     except KeyError:
         raise HTTPException(422, f"The message on {topic!r} at this time is damaged: "
                                  f"{msg.data.get('_error') or 'it has no points'}")
+    recorded = meta.recorded_points(msg.raw_data)
+    there = max(0, len(msg.raw_data) - meta.data_offset)
+    cut = {} if there >= meta.data_length else {
+        "warning": f"This message was cut short: {there:,} of its {meta.data_length:,} bytes of points are there"}
     cloud = decode_pointcloud2_xyz(msg.raw_data, meta)
     if cloud is None:
         return {
@@ -3851,20 +3893,17 @@ def get_scene_pointcloud(
             "time_ns": msg.timestamp_ns,
             **_transforms_then(bf, msg),
             "n_points": 0,
-            "n_recorded": 0,
+            "n_recorded": recorded,
             "points": [],
-            "warning": "No xyz float32 fields found — non-standard layout",
+            **(cut or {"warning": "No xyz float32 fields found — non-standard layout"}),
         }
     pts = thinned(cloud, max_points)
-    there = max(0, len(msg.raw_data) - meta.data_offset)
-    cut = {} if there >= meta.data_length else {
-        "warning": f"This message was cut short: {there:,} of its {meta.data_length:,} bytes of points are there"}
     return {
         "frame_id": meta.frame_id,
         "time_ns": msg.timestamp_ns,
         **_transforms_then(bf, msg),
         "n_points": len(pts),
-        "n_recorded": len(cloud),
+        "n_recorded": recorded,
         "points": pts.tolist(),
         **cut,
     }
@@ -4028,7 +4067,7 @@ def get_scene_markers(
     if msg is None:
         raise HTTPException(404, f"No marker messages on {topic!r}")
 
-    from resurrector.core.scene import marker_for_page, parse_marker, parse_marker_array
+    from resurrector.core.scene import markers_for_page, parse_marker, parse_marker_array
 
     markers, cut = [msg.data["marker"]] if "marker" in msg.data else msg.data.get("markers"), {}
     if "_cut_short" in msg.data:
@@ -4042,14 +4081,13 @@ def get_scene_markers(
     if not all("type_name" in m for m in markers):
         raise HTTPException(422, f"The markers on {topic!r} can't be drawn: the bag's own definition of them lacks a "
                                  "field that a ROS 2 marker has")
-    every = -(-sum(len(m["points"]) for m in markers) // max_points)
     return {
         "topic": topic,
         "time_ns": msg.timestamp_ns,
         **_transforms_then(bf, msg),
         "n_messages": topic_info.message_count,
         "n_markers": len(markers),
-        "markers": [marker_for_page(m, every) for m in markers],
+        "markers": markers_for_page(markers, max_points),
         **cut,
     }
 

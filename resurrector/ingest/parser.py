@@ -46,7 +46,7 @@ from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.latched import LATCHED_QOS, LatchedMessages, is_latched
-from resurrector.ingest.pace import RUN_MESSAGES, RUNS
+from resurrector.ingest.pace import RUN_MESSAGES, RUNS, TOGETHER_NS, fast_runs
 from resurrector.ingest.ros2msg import (
     CDRDecodeError, FIELD_LESS_MAX, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
     ROW_LIST_MAX, parse_definitions, payload_column, row_list_max, split_definitions,
@@ -432,8 +432,9 @@ def _windows(topics: Iterable[TopicInfo]) -> tuple[dict, dict]:
         if n <= EXACT_MESSAGES or first is None:
             continue
         first = max(1, first)  # 0: the recorder had no clock yet
-        if n <= RUNS * RUN_MESSAGES or last <= first:
-            windows[topic.name], ranges[topic.name] = [(first, last)], [(0, n)]
+        if n <= _MOST or last <= first:
+            # A stopped clock can put the whole topic at one time.
+            windows[topic.name], ranges[topic.name] = [(first, last)], [(0, min(n, _MOST))]
             continue
         width = (last - first) * RUN_MESSAGES // n
         starts = [first + k * (last - width - first) // (RUNS - 1) for k in range(RUNS)]
@@ -864,11 +865,18 @@ class MCAPParser:
             summary = _summary(f, _reader(f))
             if fast_mcap.has_message_index(summary):
                 with suppress(ValueError, KeyError, struct.error):  # a damaged index: read the messages
+                    # The index uses closed windows, but a caller's end is exclusive.
+                    # Without slice metadata these windows cover the whole recording.
+                    start = max(1, start_time_ns or 1)
+                    end = fast_mcap.TIME_LIMIT if end_time_ns is None else end_time_ns
+                    if start_time_ns is not None or end_time_ns is not None:
+                        windows = {t: [(max(start, a), min(end - 1, b)) for a, b in spans]
+                                   for t, spans in windows.items()}
                     by_time = fast_mcap.timing_in_windows(f, summary, windows, _MOST)
                     if silent := {t: ranges[t] for t, parts in by_time.items()
                                   if len(ranges[t]) > 1 and not _enough(parts)}:
                         by_time |= fast_mcap.timing_by_count(
-                            f, summary, silent, start_time_ns or 1, end_time_ns or fast_mcap.TIME_LIMIT)
+                            f, summary, silent, start, end)
                     found = by_time
         if found is None:
             found = self._timing_by_reading(windows, ranges, start_time_ns, end_time_ns, progress)
@@ -1523,32 +1531,39 @@ def _ros1_header_stamp_ns(data: bytes) -> int:
     return sec * 1_000_000_000 + nanosec
 
 
-# Messages closer than this were sent together: a receiver's packets, or the
-# nodes that share a topic.
-_TOGETHER_NS = 10_000_000
-
-
-def between_sends(intervals: np.ndarray, times: np.ndarray | None = None) -> np.ndarray:
-    """``intervals`` (ns), or of messages that come a few at once only those
-    from one send to the next: else each pause between two would be a silence.
-    ``times``: how often there was each. Then returns how often each is one of them."""
+def between_sends(
+    intervals: np.ndarray, times: np.ndarray | None = None, *, longest_run_ns: int | None = None,
+) -> np.ndarray:
+    """Intervals (ns) from one send to the next. For a histogram (``times``),
+    return counts and take the longest fast run from the original order."""
     from resurrector.core.streaming import SHORTEST_GAP_NS
 
     n = np.ones(len(intervals), dtype=np.int64) if times is None else times
-    apart = n * (intervals >= _TOGETHER_NS)
-    # Under ten are a fast topic's outages, and what lasts longer isn't one send.
-    if (many := apart.sum()) >= 10 and (intervals * (n - apart)).sum() / many < SHORTEST_GAP_NS:
-        n = apart
+    apart = n * (intervals >= TOGETHER_NS)
+    if (many := apart.sum()) >= 10:
+        # A sustained fast run isn't a burst, even if a later slow mode
+        # brings the average burst length down.
+        longest = longest_run_ns
+        if longest is None:
+            longest = fast_runs(intervals)[0] if times is None else (intervals * (n - apart)).sum() / many
+        if longest < SHORTEST_GAP_NS:
+            n = apart
     return intervals[n > 0] if times is None else n
 
 
-def usual_interval(intervals: np.ndarray, times: np.ndarray | None = None) -> float:
+def usual_interval(
+    intervals: np.ndarray, times: np.ndarray | None = None, *, longest_run_ns: int | None = None,
+) -> float:
     """The mean time between sends, without the silences among ``intervals``
     (ns); 0 for none. The plain mean has the outages in it, so after a long
     one it calls the others normal. ``times``: how often there was each."""
     from resurrector.core.streaming import GAP_INTERVALS
 
-    n = between_sends(intervals, np.ones(len(intervals), dtype=np.int64) if times is None else times)
+    if times is None:
+        intervals = between_sends(intervals)
+        n = np.ones(len(intervals), dtype=np.int64)
+    else:
+        n = between_sends(intervals, times, longest_run_ns=longest_run_ns)
     before, mean = -1, 0.0
     while n.any() and n.sum() != before:
         before, mean = n.sum(), float((intervals * n).sum() / n.sum())

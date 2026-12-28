@@ -1082,7 +1082,7 @@ class BagFrame:
         if any(t.message_count > EXACT_MESSAGES for t in self.metadata.topics):
             for topic, sample in self._parser.iter_samples(self._start_ns, self._end_ns, progress, self.metadata.topics):
                 states[topic].judge_by(*sample)
-        clock = Clock(ms_to_ns(config.out_of_order_error_min_ms))
+        clock = Clock(ms_to_ns(config.out_of_order_error_min_ms, bound="min"))
 
         def last_of(topic: str) -> int | None:
             state = states.get(topic)

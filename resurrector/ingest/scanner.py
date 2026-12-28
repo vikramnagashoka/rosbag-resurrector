@@ -50,8 +50,8 @@ class ScannedFile:
 
     The ``fingerprint`` field is a fast change-detection hash computed
     from the first 1 MB plus the file size — NOT a real cryptographic
-    digest of the file's full contents. Bag files are typically large
-    and write-once, so the fingerprint is enough for cache invalidation.
+    digest of the file's full contents. Two copies with identical
+    fingerprints can have different frames beyond that prefix.
     Users who need a real SHA256 (reproducibility, supply-chain audit)
     must opt in via ``resurrector scan --full-hash``, which populates
     ``sha256_full`` in the index.
@@ -75,6 +75,9 @@ class ScannedFile:
         return "unknown"
 
 
+FINGERPRINT_BYTES = 1024 * 1024
+
+
 def _fingerprint_fast(path: Path, chunk_size: int = 8192) -> str:
     """Compute a fast change-detection fingerprint.
 
@@ -88,10 +91,9 @@ def _fingerprint_fast(path: Path, chunk_size: int = 8192) -> str:
     """
     h = hashlib.sha256()
     bytes_read = 0
-    max_bytes = 1024 * 1024  # 1 MB
     with open(path, "rb") as f:
-        while bytes_read < max_bytes:
-            chunk = f.read(chunk_size)
+        while bytes_read < FINGERPRINT_BYTES:
+            chunk = f.read(min(chunk_size, FINGERPRINT_BYTES - bytes_read))
             if not chunk:
                 break
             h.update(chunk)
@@ -125,7 +127,21 @@ def is_ros2_bag_directory(path: Path) -> bool:
     return path.is_dir() and (path / ROS2_BAG_MARKER).is_file()
 
 
-_MCAP_STORAGE = re.compile(r"storage_identifier:\s*['\"]?mcap\b")
+def _recording_info(folder: Path) -> dict:
+    """Read rosbag2 metadata, including quoted keys and multiline YAML lists."""
+    import yaml
+
+    try:
+        text = (folder / ROS2_BAG_MARKER).read_text(encoding="utf-8", errors="replace")
+        # Only strings and lists are needed. Never construct types (e.g.
+        # dates) or interpret tags from the recorder's custom_data.
+        data = yaml.load(text, Loader=yaml.BaseLoader)
+    except (OSError, yaml.YAMLError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    info = data.get("rosbag2_bagfile_information", data)
+    return info if isinstance(info, dict) else {}
 
 
 def ros2_mcap_files(path: Path) -> list[Path]:
@@ -135,13 +151,7 @@ def ros2_mcap_files(path: Path) -> list[Path]:
     an ``.mcap`` converted from it. MCAP is rosbag2's default storage since
     Iron; such a directory is opened through its MCAP files directly.
     """
-    if not is_ros2_bag_directory(path):
-        return []
-    try:
-        metadata = (path / ROS2_BAG_MARKER).read_text(errors="replace")
-    except OSError:
-        return []
-    if not _MCAP_STORAGE.search(metadata):
+    if not is_ros2_bag_directory(path) or _recording_info(path).get("storage_identifier") != "mcap":
         return []
     return sorted(p for p in path.glob("*.mcap") if p.is_file())
 
@@ -152,9 +162,6 @@ def ros2_shards(path: Path) -> list[Path]:
     beside them was converted from them, so it isn't listed."""
     return sorted(p for pattern in ("*.db3", "*.db3.zstd", "*.mcap.zstd") for p in path.glob(pattern)
                   if p.is_file())
-
-
-_LISTED = re.compile(r"^(\s*)relative_file_paths:.*\n(?:\1\s*-.*\n?)*", re.MULTILINE)
 
 
 def _bare(name: str) -> str:
@@ -168,18 +175,21 @@ def _files(path: Path) -> tuple[list[str], set[str]]:
     """The names that the ``metadata.yaml`` of the rosbag2 recording at ``path`` (its folder, or
     one of its files) lists, in order, and those in its folder, as :func:`_bare` has them: a listed
     file may have been compressed, decompressed or converted since."""
-    import yaml
-
     folder = path if path.is_dir() else path.parent
-    try:
-        block = _LISTED.search((folder / ROS2_BAG_MARKER).read_text(errors="replace"))
-        # Foxy and earlier list trip/trip_0.db3, with the folder's name at the time.
-        listed = [Path(str(p)).name for p in yaml.safe_load(block[0])["relative_file_paths"] or ()] if block else []
-        there = {_bare(name) for name in os.listdir(folder)}
-    except (OSError, yaml.YAMLError, TypeError):
+    names = _recording_info(folder).get("relative_file_paths")
+    if not isinstance(names, list):
         return [], set()
-    if path != folder and _bare(path.name) not in map(_bare, listed):
-        return [], there  # beside the recording, not of it
+    # Foxy and earlier list trip/trip_0.db3, with the folder's name at the time.
+    listed = [Path(p).name for p in names if isinstance(p, str) and p]
+    wanted = {_bare(name) for name in listed}
+    if path != folder and _bare(path.name) not in wanted:
+        return [], set()  # beside the recording, not of it
+    try:
+        # A directory or a dangling symlink doesn't supply a recording.
+        with os.scandir(folder) as entries:
+            there = {name for entry in entries if (name := _bare(entry.name)) in wanted and entry.is_file()}
+    except OSError:
+        return [], set()
     return listed, there
 
 

@@ -82,7 +82,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     }),
     {
       outputOf: r => r.output_path, errorPrefix: 'Export failed',
-      form: [selectedTopics.join(), format, outputDir, sync, ...Object.values(settings), downsampleHz, selectedPreset],
+      form: [bagId, JSON.stringify(selectedTopics), format, outputDir, sync, ...Object.values(settings), downsampleHz, selectedPreset],
     },
   )
   const presetId = useId()

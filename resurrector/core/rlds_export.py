@@ -695,14 +695,25 @@ def export_rlds(
         write(folder, ((i, topic_chunks(bf[topics[0]], downsample_hz)) for i, (bf, _) in enumerate(bags)),
               lambda column: topics[0] in action_topics)
     elif sync:
-        columns = safe_names(topics, quiet=True)
+        columns = safe_names(topics)
 
         def table(at: int, bf, chosen: list[str]) -> Iterable[pl.DataFrame]:
             if len(chosen) > 1:
-                return synced_chunks(
+                chunks = synced_chunks(
                     bf, chosen, sync_method, downsample_hz, sync_tolerance_ms,
                     sync_anchor if sync_anchor in chosen else None, sync_boundary,
                     on_anchor and (lambda anchor: on_anchor(anchor, called[at])))
+                # Sync names the topics of one bag. A clash elsewhere in the
+                # dataset can give an action a different prefix here.
+                local = safe_names(chosen, quiet=True)
+                if all(local[t] == columns[t] for t in chosen):
+                    return chunks
+
+                def shared_name(column: str) -> str:
+                    topic = topic_of_column(column, local)
+                    return column if topic is None else columns[topic] + column[len(local[topic]):]
+
+                return (chunk.rename(shared_name) for chunk in chunks)
             # Named as the other bags' synced tables name them.
             return (
                 chunk.rename({c: f"{columns[chosen[0]]}__{c}" for c in chunk.columns if c != "timestamp_ns"})

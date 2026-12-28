@@ -71,7 +71,7 @@ class BagRef:
         BagRef(path="session_001.mcap")
         BagRef(path="long_run.mcap", topics=["/imu/data"], start_time="10s", end_time="60s")
     """
-    path: str
+    path: str | os.PathLike[str]
     topics: list[str] | None = None  # None = all topics
     start_time: str | float | None = None  # time slice start
     end_time: str | float | None = None  # time slice end
@@ -394,7 +394,7 @@ class DatasetManager:
         _check_given(bag_refs, sync_config, metadata)
         topics = topic_list(topics)
         action_topics = topic_list(action_topics, "action_topics", may_be_empty=True) or []
-        bag_refs = [replace(br, topics=topic_list(br.topics)) for br in bag_refs]
+        bag_refs = [replace(br, path=os.fspath(br.path), topics=topic_list(br.topics)) for br in bag_refs]
         # Each of these would otherwise be stored and fail only at export.
         missing = [br.path for br in bag_refs if not user_path(br.path).exists()]
         format_ok = export_format in EXPORT_FORMATS
@@ -586,6 +586,7 @@ class DatasetManager:
         """
         from resurrector.core.dataset_readme import generate_dataset_readme, read_metadata
         from resurrector.core.export import (
+            check_actions,
             export_about,
             export_names,
             export_tables,
@@ -629,10 +630,16 @@ class DatasetManager:
             ref |= _missing_part(Path(ref["path"]))
         with settings_of_a_new_version():
             episodes = _open_episodes(config, skip_undecodable)
+            topics = list(dict.fromkeys(t for _, chosen in episodes for t in chosen))
+            if skip_undecodable and export_format in ("lerobot", "rlds") and config.get("action_topics"):
+                # Keep the original version intact. Only the surviving actions
+                # go to the writer, its checks and the dataset card.
+                config = {**config, "action_topics": [t for t in config["action_topics"] if t in topics]}
+            check_actions(episodes, config.get("action_topics"), export_format, config.get("allow_any_action") or False,
+                          (config.get("sync_config") or {}).get("anchor"))
 
         synced = config.get("sync_config") is not None
         folders = None if export_format in ("lerobot", "rlds") else bag_folder_names(config["bag_refs"])
-        topics = list(dict.fromkeys(t for _, chosen in episodes for t in chosen))
         if folders:
             writes = [f"{folder}/{name}" for folder, (_, chosen) in zip(folders, episodes)
                       for name in export_names(chosen, export_format, synced)]
@@ -1052,7 +1059,8 @@ def changed_since(ref: dict[str, Any], now: dict[str, Any] | None = None) -> str
 
 def _file_state(ref: dict[str, Any]) -> str | None:
     """``"missing"``, ``"changed"`` (:func:`_check_unchanged` refuses it) or
-    None, for lists: a file with the recorded size and time isn't read."""
+    None, for lists. A copy can preserve the size and modification time.
+    Skip the fingerprint only when the system's change time agrees too."""
     from resurrector.ingest.indexer import is_missing
 
     path = Path(ref["path"])
@@ -1060,7 +1068,8 @@ def _file_state(ref: dict[str, Any]) -> str | None:
         return "missing"
     try:
         now = path.stat()
-        if path.is_file() and (now.st_size, now.st_mtime_ns) == (ref.get("size"), ref.get("mtime_ns")):
+        if (path.is_file() and now.st_ctime_ns == ref.get("ctime_ns")
+                and (now.st_size, now.st_mtime_ns) == (ref.get("size"), ref.get("mtime_ns"))):
             return None
         return "changed" if changed_since(ref) == "replaced" else None
     except OSError:  # one this user may not read
@@ -1109,10 +1118,11 @@ def _check_lerobot_topics(config: dict[str, Any]) -> None:
     """Raise ValueError if a LeRobot version's bags take different topics."""
     if config.get("export_format") != "lerobot":
         return
-    chosen = {ref["path"]: ref.get("topics") or config.get("topics") for ref in config["bag_refs"]}
-    if len({tuple(sorted(t)) if t else None for t in chosen.values()}) > 1:
-        names = short_names(chosen)
-        shown = "; ".join(f"{names[p]}: {', '.join(t) if t else 'all'}" for p, t in chosen.items())
+    # Two slices of the same path are separate episodes.
+    chosen = [(ref["path"], ref.get("topics") or config.get("topics")) for ref in config["bag_refs"]]
+    if len({frozenset(t) if t else None for _, t in chosen}) > 1:
+        names = short_names(p for p, _ in chosen)
+        shown = "; ".join(f"{names[p]}: {', '.join(t) if t else 'all'}" for p, t in chosen)
         raise ValueError(
             f"Every episode of a LeRobot dataset has the same features, so its bags can't take different "
             f"topics ({shown}). Give one list for the whole version: topics=[...] (--topic)."
@@ -1121,8 +1131,13 @@ def _check_lerobot_topics(config: dict[str, Any]) -> None:
 
 def _plain(value: Any) -> Any:
     """A NumPy number or a ``timedelta`` as JSON has it."""
+    import numpy as np
+
     from resurrector.core.bag_frame import _parse_time
 
+    if isinstance(value, np.timedelta64):
+        # At nanosecond resolution .item() gives a count of ns, read back as seconds.
+        return _parse_time(value)
     return value.item() if hasattr(value, "item") else _parse_time(value)
 
 
@@ -1219,7 +1234,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     Every bag is checked here, before any is written, so a topic missing
     from the last one doesn't fail an export that is nearly done.
     """
-    from resurrector.core.export import check_actions, check_anchor, check_export
+    from resurrector.core.export import check_anchor, check_export
 
     if not config["bag_refs"]:  # one from before that was checked
         raise ValueError(NO_BAGS)
@@ -1244,8 +1259,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
             logger.warning("%s", went_without(undecodable, names[ref["path"]]))
         episodes.append((bf, check_export(bf, topics, export_format, config.get("downsample_hz"),
                                           sync=sync_cfg is not None, anchor=anchor, action_topics=actions,
-                                          allow_any_action=True)))  # checked below, to name every bag at once
-    check_actions(episodes, config.get("action_topics"), export_format, config.get("allow_any_action") or False, anchor)
+                                          allow_any_action=True)))  # checked together once the selection is known
     return episodes
 
 
@@ -1344,7 +1358,7 @@ def _settings_record(
     def dropped(stored: dict[str, Any], kept: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
         return {k: stored[k] for k in keys if stored.get(k) not in (None, "", [], kept.get(k))}
 
-    left = dropped(recorded, made, ("downsample_hz",))
+    left = dropped(recorded, made, ("downsample_hz", "action_topics"))
     if stored := recorded.get("sync_config"):
         if not sync:
             left["sync_config"] = stored

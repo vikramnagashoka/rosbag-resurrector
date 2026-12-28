@@ -78,8 +78,8 @@ for (const path of ['/n/datasets', '/classic/datasets']) {
       await page.getByRole('button', { name: new RegExp(`^${name}`) }).click()
       await page.getByRole('button', { name: 'New version' }).click()
       const form = page.getByRole('dialog', { name: `New version of ${name}` })
-      // Another spec uploads a copy, so two buttons have its name.
-      await form.locator('button[title$="/scene_demo.mcap"]:not([title*="/uploads/"])').click()
+      // A prior upload may have the same basename as the seeded recording.
+      await form.getByTitle(join(bag.root, 'scene_demo.mcap'), { exact: true }).click()
       await form.getByLabel('Format').selectOption('lerobot')
       const actions = form.getByRole('group', { name: 'Action topics' })
       const cloud = actions.getByRole('checkbox', { name: '/lidar/points' })

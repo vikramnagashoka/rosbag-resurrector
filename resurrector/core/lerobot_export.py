@@ -115,8 +115,8 @@ DEFAULT_FPS = 30
 # the frame name is text. README says so, so nothing names it as left out.
 _HEADER = ("header.stamp_sec", "header.stamp_nsec", "header.frame_id")
 
-# PX4 messages have no header: their own times are fields of this name.
-_OWN_TIME = re.compile(r"(^|\.)timestamp(_\w+)?$")
+# PX4's two clocks. Other fields such as timestamp_valid are signals.
+_OWN_TIME = ("timestamp", "timestamp_sample")
 
 # What a stamp cut to whole nanoseconds or microseconds can be early by.
 _STAMP_ROUNDING_NS = 1_000
@@ -270,7 +270,9 @@ def build_grid(start_ns: int, end_ns: int, fps: int) -> np.ndarray:
 
 
 def _is_stamp(name: str, dtype: pl.DataType) -> bool:
-    return name.endswith(_HEADER) or dtype.is_integer() and bool(_OWN_TIME.search(name))
+    if name == "timestamp_ns" or name.endswith(_HEADER):
+        return True
+    return dtype.is_integer() and name.rsplit(".", 1)[-1] in _OWN_TIME
 
 
 def numeric_columns(schema: pl.Schema) -> list[str]:
@@ -303,7 +305,8 @@ def asof_on_grid(
     :meth:`TopicView.to_polars` does (a column a chunk lacks is null in
     its rows), but holds only the current chunk plus a one-row carry from
     the previous chunk, so memory is bounded by chunk size rather than
-    topic size. A grid point is resolved once a chunk ends at or after it.
+    topic size. A grid point is resolved once a chunk ends after it or
+    the topic ends. The last sample at that time wins, even across chunks.
 
     ``value_cols`` names the columns to resample; one a chunk lacks is
     null at the grid points whose latest sample is in that chunk. With
@@ -336,9 +339,9 @@ def asof_on_grid(
                 for c in wanted
             ])
             .with_columns(pl.col("timestamp_ns").cast(pl.Int64))
-            .sort("timestamp_ns")
+            .sort("timestamp_ns", maintain_order=True)
         )
-        hi = int(np.searchsorted(grid, chunk["timestamp_ns"][-1], side="right"))
+        hi = int(np.searchsorted(grid, chunk["timestamp_ns"][-1], side="left"))
         if hi > gi:
             src = chunk if carry is None else concat_chunks([carry, chunk])
             _resolve(hi, src)
@@ -566,6 +569,20 @@ def _labels(topics: Sequence[str]) -> dict[str, str]:
     return {t: f"{name}/" for t, name in safe_names(topics, flatten=_label).items()}
 
 
+def _episode_labels(
+    episodes: Sequence[tuple["BagFrame", Sequence[str]]], action_topics: Sequence[str],
+) -> dict[str, str]:
+    """Choose prefixes once. A text topic present in only one bag can
+    change another topic's prefix and prevent matching its field order."""
+    from resurrector.core.export import check_topics
+
+    names = dict.fromkeys(action_topics)
+    for bf, topics in episodes:
+        check_topics(bf, topics)
+        names.update(dict.fromkeys(t for t in topics if not bf[t].is_image_topic))
+    return _labels(list(names))
+
+
 # --------------------------------------------------------------- episodes
 
 @dataclass
@@ -720,12 +737,12 @@ def _spill(ep: _Episode, folder: Path) -> _Episode:
 
 def _plan_episode(
     bf: "BagFrame", topics: Sequence[str], action_topics: Sequence[str], fps: int, use_videos: bool,
+    labels: dict[str, str] | None = None,
 ) -> _Episode:
-    from resurrector.core.export import bag_label, check_topics
+    from resurrector.core.export import bag_label
 
-    # A topic or action topic missing from this bag used to be skipped,
-    # giving that episode different features than the others.
-    check_topics(bf, [*topics, *action_topics])
+    if labels is None:
+        labels = _episode_labels([(bf, [*topics, *action_topics])], action_topics)
     image_views = [bf[t] for t in cameras(bf, topics, action_topics)]
     with_pictures = {v.name for v in image_views}
     state_topics = [t for t in topics if t not in with_pictures and t not in action_topics]
@@ -754,8 +771,6 @@ def _plan_episode(
 
     grid = build_grid(*_grid_bounds(bf, list(spans.values())), fps)
 
-    # Of every topic asked for, so that each bag's names are the same.
-    labels = _labels([t for t in [*topics, *action_topics] if t in action_topics or t not in with_pictures])
     rounded: list[str] = []
     state, state_names = _resample_topics(bf, state_topics, grid, labels, rounded)
     action, action_names = (None, [])
@@ -916,7 +931,8 @@ def export_lerobot(
             must produce the same feature set (same topics/fields/cameras).
             Of several, one with no messages on the topics is left out, with
             a warning.
-        topics: Topics to include; ``None`` = every topic in the first bag.
+        topics: Topics to include. With ``None``, each bag contributes its
+            own topics. Their numeric and image features must agree.
         output_dir: Dataset root. May hold an earlier export, but no files
             of your own.
         fps: Frame rate of the uniform grid, a whole number.
@@ -979,9 +995,10 @@ def export_lerobot(
         check_one_bag(bf, "LeRobot export", LEROBOT_BAGS)
     topics, action_topics = topic_list(topics), topic_list(action_topics, "action_topics", may_be_empty=True) or []
     root = user_path(output_dir)
-    chosen = with_action_topics(topics or bags[0].topic_names, action_topics, "lerobot", True)
-    # A camera among the action topics is an observation too, as in every other way to export.
-    episodes = [(bf, list(dict.fromkeys([*(topics or bf.topic_names), *action_topics]))) for bf in bags]
+    # A text-only or empty topic can be in just one bag. List it for that
+    # episode without looking it up in any of the others after encoding.
+    episodes = [(bf, with_action_topics(topics or bf.topic_names, action_topics, "lerobot", True)) for bf in bags]
+    chosen = list(dict.fromkeys(t for _, names in episodes for t in names))
     for bf, wanted in episodes:
         check_topics(bf, wanted)
     check_actions(episodes, action_topics, "lerobot", allow_any_action)
@@ -995,8 +1012,8 @@ def export_lerobot(
             repo_id=repo_id, robot_type=robot_type, use_videos=use_videos,
         )
         result.list_in(about)
-        about["fields_left_out"] = left_out_of([(bf, chosen) for bf in bags], "lerobot", about)
-        about["skipped_topics"] = skipped_by_bag([(bf, chosen) for bf in bags], result.no_numbers)
+        about["fields_left_out"] = left_out_of(episodes, "lerobot", about)
+        about["skipped_topics"] = skipped_by_bag(episodes, result.no_numbers)
     result.path = root
     return result
 
@@ -1059,11 +1076,15 @@ class LeRobotWriter:
         skipped = []
         no_numbers: dict[int, dict[str, str]] = {}
         left_out: dict[str, dict[str, str]] = {}
+        labels = _episode_labels(episodes, action_topics)
         for i, (bag, (bf, topics)) in enumerate(zip(episode_names(episodes), episodes)):
             this = {"split": split} if split else {"bag": bag if len(episodes) > 1 else ""}
             try:
                 with naming(**this):
-                    ep = _plan_episode(bf, topics, action_topics, self.fps, use_videos)
+                    # A version may have omitted an undecodable action in this
+                    # episode. Compare its actual features with the others.
+                    actions = [t for t in action_topics if t in topics]
+                    ep = _plan_episode(bf, topics, actions, self.fps, use_videos, labels)
             except EmptyExportError as e:
                 if len(episodes) == 1:
                     raise
