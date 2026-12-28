@@ -249,7 +249,8 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     // breaking — a blank notebook must be attachable by uploading a file,
     // not only by picking an already-indexed bag.
     const bags = await request.get('/api/bags').then(r => r.json())
-    const bagPath = bags[0].path as string   // a real bag file on this machine
+    // This one, not the first: which that is differs between CI and a Mac, and later specs meet the copy.
+    const bagPath = bags.find((b: { path: string }) => b.path.endsWith('/scene_demo.mcap')).path as string
 
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })

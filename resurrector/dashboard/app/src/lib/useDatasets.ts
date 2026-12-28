@@ -6,7 +6,7 @@ import { useBags } from './useBags'
 import type { ExportProblem } from './useExport'
 import { useAddress } from './useKept'
 import { useOnReturn } from './useOnReturn'
-import { suggestedFolder, useSystemPaths } from './useSystemPaths'
+import { suggestedFolder, useSteady, useSystemPaths } from './useSystemPaths'
 
 // What the two Datasets pages (classic and notebook) do; they differ in looks.
 
@@ -26,7 +26,8 @@ export function useDatasets() {
   const paths = useSystemPaths()
   // Null until it's edited.
   const [typedPath, setTypedPath] = useState<string | null>(null)
-  const exportPath = typedPath ?? suggestedFolder(paths, 'datasets')
+  const { shown, hold: holdExportPath } = useSteady(suggestedFolder(paths, 'datasets'))
+  const exportPath = typedPath ?? shown
   const [exporting, setExporting] = useState(false)
   // Kept on the page, whichever dataset is selected: a failed-columns error
   // lists each column and what to do.
@@ -115,6 +116,7 @@ export function useDatasets() {
     datasets, bags, loadError, select, create, addVersion, remove, removeVersion, exportVersion, exporting, exported, failed, added,
     selected: datasets.find(d => d.name === selectedName) ?? null,
     exportPath,
+    holdExportPath,
     // Another folder: whether to overwrite the last one is no longer the question.
     setExportPath: (path: string) => { setTypedPath(path); setFailed(f => (f?.inUse ? null : f)) },
     // Sends the export that was refused again, to replace what's there.

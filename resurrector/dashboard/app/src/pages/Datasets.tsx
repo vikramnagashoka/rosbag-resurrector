@@ -238,6 +238,7 @@ export default function Datasets() {
                 <input
                   id="dataset-export-dir"
                   value={ds.exportPath}
+                  {...ds.holdExportPath}
                   onChange={e => ds.setExportPath(e.target.value)}
                   style={{
                     background: '#0d1117',

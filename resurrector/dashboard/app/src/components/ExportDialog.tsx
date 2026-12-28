@@ -10,6 +10,7 @@ import { SYNC_DEFAULTS } from '../lib/syncSettings'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder, useTicked } from '../lib/useExport'
+import { useSteady } from '../lib/useSystemPaths'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -67,7 +68,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const [sync, setSync] = useState(false)
   const [settings, setSettings] = useState(SYNC_DEFAULTS)
   const [downsampleHz, setDownsampleHz] = useState<string>('') // string for empty-state UX
-  const folder = useExportFolder(bagId)
+  const { shown: folder, hold } = useSteady(useExportFolder(bagId))
   const [typedDir, setTypedDir] = useState<string | null>(null)
   const outputDir = typedDir ?? folder
   const noFolder = !outputDir.trim()
@@ -256,6 +257,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
             id={outputDirId}
             type="text"
             value={outputDir}
+            {...hold}
             onChange={e => setTypedDir(e.target.value)}
             aria-invalid={noFolder || undefined}
             aria-describedby={noFolder ? folderNoteId : undefined}
