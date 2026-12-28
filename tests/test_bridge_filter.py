@@ -157,7 +157,7 @@ def test_an_expression_nested_too_deep_is_refused_at_once(expr):
     with pytest.raises(ValueError, match=r"nested too deep to be read\. .* use one \.is_in\(\[\.\.\.\]\)"):
         filter_message({"x": 1.0}, expr)
     assert _invalid_filters({"/a": expr})[0][0] == "/a"
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 60  # takes 2 s; a busy CI machine took 11
 
 
 @pytest.mark.parametrize("expr", [
