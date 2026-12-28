@@ -309,6 +309,7 @@ def test_example_27_calls_the_tools_from_python_and_over_mcp(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     out = proc.stdout
     assert "code: bad_expression" in out
-    assert "truncated; hint: Pass limit=" in out
+    assert "Pass offset=5" in out
+    assert "Read 5 more intervals at offset 5." in out
     assert "13 tools (9 read-only)" in out
     assert "13 tools over stdio; health_check score" in out

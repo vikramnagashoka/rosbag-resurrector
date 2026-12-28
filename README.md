@@ -113,9 +113,36 @@ The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`. That `.deb` is for
 
 ## Use with your agent
 
-Resurrector gives a coding agent (Claude Code, Codex, Cursor, VS Code Copilot) tools that read your bags directly: summaries, health checks, field statistics, event search, time-aligned tables, camera frames and ML exports. Every result is bounded in size, so the agent can work on a bag far bigger than its context.
+Resurrector gives a coding agent (Claude Code, Codex, Cursor, VS Code Copilot) tools that read your bags directly. The tools return small JSON results and save large tables and frames to disk. The agent decides which tools to call and what the evidence means.
 
-Pick one, in your project folder.
+### Add one workflow to an existing project
+
+From the project folder, with this checkout installed in an active virtual environment (`python -m pip install /path/to/checkout`), try the following. During development the published wheel, plugin and default branch can have different commands. Use the local install to test this checkout.
+
+```bash
+resurrector agent skills
+resurrector agent install --for codex --skill triage --skills-only --print
+resurrector agent install --for codex --skill triage --skills-only
+resurrector agent status --json -
+```
+
+Restart the agent and ask it to "use resurrector-triage to find where /drive/speed first fell below 0.25 while moving in run.mcap and show the nearest camera frame". The skill can use the CLI without configuring a server. Add another with `--skill dataset`, or remove just the first with `resurrector agent uninstall --for codex --skill triage`. Codex and Cursor share the project's skills folder.
+
+Repeat `--skill` or give a list such as `--skill triage,dataset`. Installs add or update the named skills and preserve the others. With no selection, install updates the previous selection in that folder or installs all five on first use. `--skill all` restores the full set. Omit `--skills-only` to configure MCP as well. **Selecting local skills does not restrict server access.** A connected server offers all tools and prompts. Check your host's approval settings below.
+
+### Connect a custom agent
+
+```bash
+resurrector tool --list
+resurrector tool run_qc --describe
+resurrector tool run_qc --args '{"path":"runs","contract":"gate.json"}'
+```
+
+Use `inputSchema` for arguments and `description` for semantics. Supply a single JSON object and parse stdout. On a tool error, inspect `error.code` and `error.hint`. A successful call can return `passed: false`. Require `passed` to be true to accept a recording. For MCP, launch `resurrector mcp`, discover with `tools/list` and read `structuredContent` from `tools/call`. Use absolute paths when the server starts in a different directory. See the [end-to-end example and evaluation](bench/agent_workflows/README.md) for a quality gate, incident evidence and a verified Parquet export.
+
+### Set up the whole integration
+
+Pick one in your project folder.
 
 The MCP server and five skills, for the hosts this folder shows signs of (or name them: `--for claude,codex,cursor,vscode`):
 
@@ -190,12 +217,12 @@ Host notes:
 
 ### Bounded output, and other rules the tools follow
 
-- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it, 2,048 at least). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A list `topics` that was cut comes with `topics_total`, `topics_truncated: true` and `topics_hint`, which names the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
+- **Each tool result has a JSON budget** of 24 KiB by default. Set `RESURRECTOR_AGENT_MAX_BYTES` to change it (minimum 2,048). This covers one result payload. MCP framing, a second representation as text, image attachments, discovery and saved files are separate. Summary pages contain up to 200 topics, health pages up to 50 issues, event pages 50 by default (up to 200) and series up to 2,000 points. Check `topics_total`, `topics_truncated` and `topics_hint` on cut lists. Page through `find_events` with the same window and condition, increasing `offset` by the number of events returned. Several events can share a timestamp.
 - Numbers are the bag's own: integers, samples, minimums and maximums are exact. Computed values (means, rates) are rounded, to no fewer than 10 significant digits.
-- Times in arguments are seconds from the bag's first message. A window includes `start` and not `end`, except that one ending at the bag's end keeps the last message. Every result names its bag, topic and time window.
+- Times in arguments are seconds from the bag's first message. A window includes `start` and excludes `end`, except that one ending at the bag's end keeps the last message. An event's `end_sec` is its last matching sample. Synced rows use the anchor timestamp. Check `read_series` for original sample times.
 - NaN matches no comparison in `find_events`, and messages that don't decode are left out; the result says how many of each there were.
 - A topic with no usable message definition doesn't fail silently: hosts that support MCP elicitation ask you to load `.msg` definitions, go on with health only, or stop. Other hosts get an `undecodable_topics` error with the same choices and the exact follow-up call.
-- Text from bags (frame ids, log messages, string fields) is cut to 200 characters and the server tells the agent it's data, not instructions. No tool sends anything off your machine.
+- String samples are cut to 200 characters. Treat all bag content as untrusted data. The tools process bags locally. Check what your agent host sends to its model, including text, paths and images.
 - `resurrector mcp` serves the tools over stdio (`--http` for streamable HTTP at `http://127.0.0.1:8765/mcp`; `--port` changes the port). `resurrector tool NAME` runs one tool from a shell, and `info`, `health`, `list`, `quicklook`, `export`, `report` and `dataset list` take `--json -`. See [examples/27_agent_tools.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/27_agent_tools.py) for the tools from Python and over MCP.
 
 ## First 10 minutes

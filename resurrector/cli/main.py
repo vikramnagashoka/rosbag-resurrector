@@ -4248,6 +4248,16 @@ def _demo_download(
         raise typer.Exit(1)  # its message says why
 
 
+def _unique_tool_keys(pairs: list[tuple[str, object]]) -> dict:
+    """A repeated JSON key would silently replace a setting, even inside sync."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Repeated argument {key!r}")
+        result[key] = value
+    return result
+
+
 def _parse_tool_args(raw: list[str], fn=None) -> dict:
     """``--key value`` pairs into a dict. Values parse as JSON when they can
     (numbers, true/false, null, lists); a repeated key collects a list.
@@ -4270,10 +4280,14 @@ def _parse_tool_args(raw: list[str], fn=None) -> dict:
             value = "true"  # a bare flag
             i += 1
         try:
-            parsed = json.loads(value)
-        except ValueError:
+            parsed = json.loads(value, object_pairs_hook=_unique_tool_keys)
+        except json.JSONDecodeError:
             parsed = value
-        if key in text and isinstance(parsed, (int, float)):  # bool is an int
+        except (ValueError, RecursionError) as e:
+            raise typer.BadParameter(str(e)) from None
+        # A named contract must be checked. Reading --contract null as
+        # omission let the gate pass without checking any requirements.
+        if key in text and (isinstance(parsed, (int, float)) or (key == "contract" and parsed is None)):
             parsed = value
         if key in out:
             prev = out[key]
@@ -4348,10 +4362,10 @@ def _listify(fn, flags: dict) -> dict:
 def tool_cmd(
     ctx: typer.Context,
     name: Annotated[Optional[str], typer.Argument(help="Tool name; --list shows them all.")] = None,
-    args_json: Annotated[Optional[str], typer.Option("--args", help="All arguments as one JSON object.")] = None,
+    args_json: Annotated[Optional[list[str]], typer.Option("--args", help="One JSON object. Give each argument once, in JSON or flags.")] = None,
     out: Annotated[Optional[Path], typer.Option("--out", help="Output folder for exports, syncs and frames. Default ./resurrector_out.")] = None,
     list_tools: Annotated[bool, typer.Option("--list", help="List the tools and exit.")] = False,
-    describe: Annotated[bool, typer.Option("--describe", help="Show the tool's full description and arguments.")] = False,
+    describe: Annotated[bool, typer.Option("--describe", help="Show the description, JSON input schema and tool annotations.")] = False,
 ):
     """Run one agent tool and print its JSON result on stdout.
 
@@ -4373,42 +4387,53 @@ def tool_cmd(
     import inspect as _inspect
     import sys as _sys
 
-    from resurrector.agent import tools as agent_tools
+    from resurrector.agent import budget, tools as agent_tools
+
+    def reject(message: str, hint: str, code: str = "invalid_arguments"):
+        payload = budget.finalize_error({"error": {"code": code, "message": message, "hint": hint}})
+        _sys.stdout.write(json.dumps(payload) + "\n")
+        raise typer.Exit(1)
 
     if list_tools:
         _sys.stdout.write(json.dumps({"tools": agent_tools.tool_list()}) + "\n")
         raise typer.Exit(0)
     if not name:
-        err_console.print("Name a tool, or pass --list.")
-        raise typer.Exit(1)
+        reject("Name a tool, or pass --list.", "Use resurrector tool --list to discover tool names.")
     spec = agent_tools.REGISTRY.get(name)
     if describe:
         if spec is None:
-            raise _stop(f"Unknown tool {name!r}. Tools: {', '.join(sorted(agent_tools.REGISTRY))}")
+            reject(f"Unknown tool {name!r}.", "Tools: " + ", ".join(sorted(agent_tools.REGISTRY)), "not_found")
+        from pydantic import TypeAdapter
         params = [
             {"name": p.name, "default": None if p.default is _inspect.Parameter.empty else p.default,
              "required": p.default is _inspect.Parameter.empty, "type": str(p.annotation)}
             for p in _inspect.signature(spec.fn).parameters.values()
         ]
-        _sys.stdout.write(json.dumps({"name": name, "description": spec.description, "arguments": params}, default=str) + "\n")
+        # Keep the human-readable type strings for existing clients. A
+        # generic tool runner shouldn't have to interpret Python annotations.
+        _sys.stdout.write(json.dumps({
+            "name": name, "description": spec.description, "arguments": params,
+            "inputSchema": TypeAdapter(spec.fn).json_schema(),
+            "read_only": spec.read_only, "long_running": spec.long_running,
+        }, default=str) + "\n")
         raise typer.Exit(0)
     try:
-        args = json.loads(args_json) if args_json else {}
+        if args_json and len(args_json) != 1:
+            raise ValueError("Pass --args only once")
+        args = json.loads(args_json[0], object_pairs_hook=_unique_tool_keys) if args_json else {}
         if not isinstance(args, dict):
             raise ValueError("not a JSON object")
-    except ValueError as e:
-        _sys.stdout.write(json.dumps({"error": {
-            "code": "invalid_arguments", "message": f"--args can't be read: {e}.",
-            "hint": 'Pass one JSON object in single quotes, e.g. --args \'{"bag": "run.mcap"}\'.'}}) + "\n")
-        raise typer.Exit(1)
+    except (ValueError, RecursionError) as e:
+        reject(f"--args can't be read: {e}.",
+               'Pass one JSON object in single quotes, e.g. --args \'{"bag": "run.mcap"}\'.')
     try:
         flags = _parse_tool_args(list(ctx.args), spec.fn if spec is not None else None)
+        if repeated := args.keys() & flags.keys():
+            reject("Repeated arguments: " + ", ".join(sorted(repeated)) + ".",
+                   "Give each argument once, in --args or as a flag. For lists use one JSON array or repeat a flag.")
         args.update(_listify(spec.fn, flags) if spec is not None else flags)
     except typer.BadParameter as e:
-        _sys.stdout.write(json.dumps({"error": {
-            "code": "invalid_arguments", "message": f"{e}.",
-            "hint": _tool_args_hint(name, spec.fn if spec else None, list(ctx.args))}}) + "\n")
-        raise typer.Exit(1)
+        reject(f"{e}.", _tool_args_hint(name, spec.fn if spec else None, list(ctx.args)))
     result = agent_tools.call(name, args, agent_tools.make_context(out, surface="cli"))
     _sys.stdout.write(json.dumps(result, default=str) + "\n")
     err = result.get("error")

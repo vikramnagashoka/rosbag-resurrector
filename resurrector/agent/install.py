@@ -37,11 +37,12 @@ What one install writes:
 - **Codex** gets ``startup_timeout_sec``, ``tool_timeout_sec`` (default 900,
   raised for big bags) and every tool approved (:data:`CODEX_PROMPT_TOOLS`
   lists tools that ask first; none by default).
-- **Skills**: every folder in ``resurrector/agent/skills/``, copied with a
+- **Skills**: the selected folders in ``resurrector/agent/skills/`` (all by default), copied with a
   ``.resurrector-managed`` file (version and content hash). An edited copy,
   a link, or a folder something else wrote is left as it is (the rest is
   installed, and the plan's ``kept`` says what was left); ``--force``
-  replaces it.
+  replaces it. Codex and Cursor share a selection. ``--skills-only``
+  skips server configuration and writes the CLI command into each skill.
 
 Merge rules: JSON configs keep every other key (and every other key of our
 own entry, and env vars we don't manage), and only our entry's text is put
@@ -249,18 +250,23 @@ def detect_hosts(workspace: Path, scope: str) -> list[str]:
 def present_hosts(workspace: Path, scope: str) -> list[str]:
     """Hosts whose config has an entry this installer wrote, or whose skills folder has our skills.
 
-    Shared files count for each host that reads them.
+    Attribute a shared skills folder to its recorded hosts when known. Otherwise
+    a Cursor skills-only install would make uninstall parse Codex's config.
     """
-    return [h for h in HOSTS
-            if our_entry(target(h, scope, workspace)) is not None
-            or managed_skills(target(h, scope, workspace).skills)]
+    hosts = []
+    for h in HOSTS:
+        t = target(h, scope, workspace)
+        owners = _choices(t).hosts
+        if our_entry(t) is not None or ((not owners or h in owners) and managed_skills(t.skills)):
+            hosts.append(h)
+    return hosts
 
 
 def installed_hosts(workspace: Path, scope: str) -> list[str]:
     """Hosts that have our server entry or our skills in ``scope``.
 
-    Shared files can't say which host wrote them, so a host counts by what
-    is its own: Claude Code and VS Code by their skills folder (they share
+    When there is no record of which host owns a shared file, a host counts
+    by what is its own: Claude Code and VS Code by their skills folder (they share
     ``.mcp.json``), Codex and Cursor by their config (they share
     ``.agents/skills``). Where nothing is shared (most user-scope paths),
     either counts.
@@ -271,8 +277,11 @@ def installed_hosts(workspace: Path, scope: str) -> list[str]:
         own_config = len(_sharers(t, workspace, "config")) == 1
         own_skills = len(_sharers(t, workspace, "skills")) == 1
         has_entry = our_entry(t) is not None
-        has_skills = bool(managed_skills(t.skills) or (has_entry and other_skills(t.skills)))
-        if (own_config and has_entry) or (own_skills and has_skills):
+        choices = _choices(t)
+        has_skills = bool(managed_skills(t.skills) or ((has_entry or h in choices.hosts) and other_skills(t.skills)))
+        if (own_config and has_entry) or (own_skills and has_skills) or (
+            h in choices.hosts and (has_skills or (choices.hosts[h] and has_entry))
+        ):
             out.append(h)
     return out
 
@@ -1202,6 +1211,23 @@ def skill_sources() -> dict[str, Path]:
     return {p.name: p for p in sorted(root.iterdir()) if p.is_dir() and (p / "SKILL.md").is_file()}
 
 
+def _skill_names(values: list[str] | None, sources: dict[str, Path]) -> set[str] | None:
+    """Resolve CLI and API choices against the package. No user input becomes a path."""
+    if not values:
+        return None
+    if not sources:
+        raise InstallError("Cannot use --skill because this build ships no skills. Reinstall Resurrector.")
+    names = {s.strip() for v in values for s in v.split(",")}
+    if names == {"all"}:
+        return set(sources)
+    aliases = {k.removeprefix("resurrector-"): k for k in sources}
+    aliases.update({k: k for k in sources})
+    if unknown := names - aliases.keys():
+        raise InstallError(f"Unknown --skill {', '.join(map(repr, sorted(unknown)))}. "
+                           "Run `resurrector agent skills` to see the choices, or use --skill all.")
+    return {aliases[n] for n in names}
+
+
 _IGNORED = {MANAGED_FILE, ".DS_Store", "__pycache__"}
 
 
@@ -1247,15 +1273,22 @@ def install_note(launch: list[str], posix: bool = False) -> str:
         cmd = invocation.shell_line([*launch, "tool"])
     return (
         "\n\n## This install\n\n"
-        f"`resurrector agent install` put this skill here for Resurrector {__version__}. When "
-        f"`resurrector` isn't on the shell's PATH, run the tools as `{cmd} <name> ...`.\n"
+        f"`resurrector agent install` put this skill here for Resurrector {__version__}. "
+        f"Use `{cmd} <name> ...` for shell calls, even if another version is on PATH. "
+        "For other commands, replace `tool` and its arguments with the command shown above.\n"
     )
 
 
-def rendered_skill(src: Path, launch: list[str], posix: bool = False) -> dict[str, bytes]:
+def rendered_skill(src: Path, launch: list[str], posix: bool = False, dest: Path | None = None) -> dict[str, bytes]:
     """The files to install for one skill: the shipped ones, with the install note on SKILL.md."""
     files = _read_tree(src)
     text = files["SKILL.md"].decode("utf-8").rstrip("\n")
+    if dest is not None:
+        # A host runs example commands in the user's workspace. The template is in the installed skill.
+        for rel in files:
+            if rel.startswith("scripts/"):
+                path = dest / rel
+                text = text.replace(f"python {rel} ", f"python {invocation.quote_arg(path.as_posix() if posix else str(path))} ")
     files["SKILL.md"] = (text + install_note(launch, posix)).encode("utf-8")
     return files
 
@@ -1274,11 +1307,13 @@ def skill_state(dest: Path) -> SkillState:
     if not dest.exists():
         return SkillState(dest.name, dest, "absent")
     marker = dest / MANAGED_FILE
+    if marker.is_symlink() or not marker.is_file():
+        return SkillState(dest.name, dest, "foreign")
     try:
         meta = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return SkillState(dest.name, dest, "foreign")
-    if not isinstance(meta, dict):
+    if not isinstance(meta, dict) or meta.get("managed_by") != INSTALLED_BY or meta.get("package") != DIST:
         return SkillState(dest.name, dest, "foreign")
     version = meta.get("version") if isinstance(meta.get("version"), str) else None
     try:
@@ -1296,7 +1331,9 @@ def managed_skills(folder: Path) -> list[SkillState]:
     out = []
     for p in sorted(folder.iterdir()):
         if p.is_dir() and not p.is_symlink() and (p / MANAGED_FILE).is_file():
-            out.append(skill_state(p))
+            st = skill_state(p)
+            if st.state in ("managed", "edited"):
+                out.append(st)
     return out
 
 
@@ -1317,7 +1354,7 @@ def _write_skill(dest: Path, files: dict[str, bytes]) -> None:
             p = tmp / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data)
-        meta = {"managed_by": "resurrector agent install", "package": DIST, "version": __version__,
+        meta = {"managed_by": INSTALLED_BY, "package": DIST, "version": __version__,
                 "sha256": tree_hash(files), "files": {rel: _sha(d) for rel, d in sorted(files.items())}}
         (tmp / MANAGED_FILE).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         _remove_path(dest)
@@ -1494,6 +1531,8 @@ class InstallOptions:
     bags: list[Path] = field(default_factory=list)
     agents_md: bool = False
     force: bool = False
+    skills: list[str] | None = None
+    skills_only: bool = False
 
 
 def _claude_exe() -> str | None:
@@ -1610,7 +1649,25 @@ def plan_install(o: InstallOptions) -> Plan:
     scope = "user" if o.user else "project"
     ws = Path(_abs(o.workspace))
     plan = Plan(hosts=list(o.hosts), scope=scope)
+    if o.skills_only and (o.allow or o.decoders or o.out or o.tool_timeout or o.bags or o.agents_md):
+        raise InstallError("--skills-only leaves server settings and instructions alone. Remove --allow, --decoders, "
+                           "--out, --tool-timeout, --bags and --agents-md, or omit --skills-only.")
+    sources = skill_sources()
+    selected = _skill_names(o.skills, sources)
+    if o.skills_only and not sources:
+        raise InstallError("Cannot use --skills-only because this build ships no skills. Reinstall Resurrector.")
     launch, command = _launcher_for(o, plan)
+    plan.after.append(lambda m=[d for d in host_folders(ws, scope) if not d.exists()]: _record_created(m))
+    if o.skills_only:
+        if command == "uvx":
+            check = [*launch, "tool", "--list"]
+            plan.actions.append(Action(f"check `{invocation.shell_line(check)}`", "", lambda: _prewarm(check)))
+        _plan_skill_folders(plan, ws, sources, selected, launch, o)
+        plan.notes.append("Use `resurrector tool` in a shell or connect an existing server. "
+                          "Each skill names the command for this install.")
+        if scope == "project":
+            plan.notes.append(_machine_paths_note(o, ws, None))
+        return plan
 
     allow, unlisted = [], []
     # --bags names where the bags are, so the tools may read there too.
@@ -1661,11 +1718,8 @@ def plan_install(o: InstallOptions) -> Plan:
             "", lambda argv=prewarm: _prewarm(argv)))
 
     claude_had_entry = scope == "project" and our_entry(target("claude", scope, ws)) is not None
-    plan.after.append(lambda m=[d for d in host_folders(ws, scope) if not d.exists()]: _record_created(m))
     # Hosts that share a config file get one entry written once.
     done_configs: set[Path] = set()
-    done_skills: set[Path] = set()
-    sources = skill_sources()
     if not sources:
         # A build that lost its skills folder (a frozen app missing the data
         # files, say): installing nothing beats retiring every skill on disk.
@@ -1677,9 +1731,7 @@ def plan_install(o: InstallOptions) -> Plan:
         if t.config not in done_configs:
             done_configs.add(t.config)
             _plan_entry(plan, t, s, ws, o)
-        if t.skills not in done_skills:
-            done_skills.add(t.skills)
-            _plan_skills(plan, t, sources, launch, o, ws)
+    _plan_skill_folders(plan, ws, sources, selected, launch, o)
 
     if o.agents_md:
         if scope == "user":
@@ -1731,21 +1783,23 @@ def _install_command(o: InstallOptions, host: str, *flags: str) -> str:
     return invocation.command_line("agent", "install", *where, "--for", host, *flags)
 
 
-def _machine_paths_note(o: InstallOptions, ws: Path, out_dir: str) -> str:
+def _machine_paths_note(o: InstallOptions, ws: Path, out_dir: str | None) -> str:
     """Every file a project install writes that holds this machine's absolute paths (DA-E2E-21):
     server entries, and skills (their "This install" section names this install's command)."""
     paths: list[str] = []
     for host in o.hosts:
         t = target(host, "project", ws)
-        paths += [_rel(t.config, ws), f"{_rel(t.skills, ws)}/resurrector-*/"]
+        if not o.skills_only:
+            paths.append(_rel(t.config, ws))
+        paths.append(f"{_rel(t.skills, ws)}/resurrector-*/")
     if o.agents_md:
         paths += (["CLAUDE.md"] if "claude" in o.hosts else []) + \
             (["AGENTS.md"] if {"codex", "cursor", "vscode"} & set(o.hosts) else [])
     listed = ", ".join(_dedupe(paths))
-    inside = ws in Path(out_dir).parents
+    inside = out_dir and ws in Path(out_dir).parents
     outputs = f" and {_rel(Path(out_dir), ws)}/ (where the tools write their outputs)" if inside else ""
-    return (f"These now hold absolute paths from this machine: {listed}. Don't commit them, or teammates get a "
-            f"server that can't start; they can run `resurrector agent install` themselves. Add them{outputs} "
+    return (f"These hold absolute paths from this machine: {listed}. Don't commit them. "
+            f"Teammates can run the same install command themselves. Add them{outputs} "
             f"to .gitignore.")
 
 
@@ -1762,7 +1816,7 @@ def _prewarm(argv: list[str]) -> None:
             from resurrector import __version__
 
             raise InstallError(f"`{invocation.shell_line(argv)}` exited {r.returncode}: {' '.join(tail)}. The "
-                               f"{DIST}=={__version__} that uvx gets from PyPI has no `mcp` command (that version "
+                               f"{DIST}=={__version__} that uvx gets from PyPI has no `{argv[-2]}` command (that version "
                                f"isn't published yet, or predates the server). Use --command auto.")
         raise InstallError(f"`{invocation.shell_line(argv)}` exited {r.returncode}: {' '.join(tail)}. "
                            f"Check the network, or use --command auto.")
@@ -1924,21 +1978,54 @@ def _claude_add(exe: str, argv: list[str], old: dict | None) -> None:
 _WHY_KEPT = {"edited": "edited after it was installed", "link": "a link", "foreign": "not written by `agent install`"}
 
 
+def _plan_skill_folders(plan: Plan, ws: Path, sources: dict[str, Path], selected: set[str] | None,
+                        launch: list[str], o: InstallOptions) -> None:
+    """Apply selection once per shared folder. A named update never retires or replaces unrelated skills."""
+    done: set[Path] = set()
+    for host in o.hosts:
+        t = target(host, plan.scope, ws)
+        if not sources or t.skills in done:
+            continue
+        done.add(t.skills)
+        choices = _choices(t)
+        if selected is not None:
+            if selected == set(sources):
+                choices.names = None
+            elif not choices.hosts:
+                choices.names = selected | {s.name for s in managed_skills(t.skills)}
+            elif choices.names is not None:
+                choices.names.update(selected)
+        for h in _sharers(t, ws, "skills"):
+            if h not in o.hosts:
+                continue
+            if not o.skills_only:
+                choices.hosts[h] = True
+            elif h not in choices.hosts:
+                # Older installs didn't record hosts. A shared .mcp.json alone
+                # can belong to the other host, so look for this host's skills too.
+                previous = target(h, plan.scope, ws)
+                choices.hosts[h] = our_entry(previous) is not None and (
+                    len(_sharers(previous, ws, "config")) == 1 or bool(managed_skills(previous.skills)))
+        active = selected if selected is not None else choices.names
+        _plan_skills(plan, t, sources, launch, o, ws, active)
+        plan.after.append(lambda t=t, c=choices: _remember_choices(t, c))
+
+
 def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[str], o: InstallOptions,
-                 ws: Path) -> None:
+                 ws: Path, active: set[str] | None) -> None:
     """Add or update the shipped skills. One the user edited, or something else wrote, is left (``plan.kept``)."""
     from resurrector import __version__
 
     force = o.force
     kept: list[SkillState] = []
 
-    if not sources:
-        return  # see plan_install: no shipped skills never retires installed ones
     where = _rel(t.skills, ws)
     label = " and ".join(HOST_NAMES[h] for h in _sharers(t, ws, "skills") if h in plan.hosts) or t.label
     for name, src in sources.items():
+        if active is not None and name not in active:
+            continue
         dest = t.skills / name
-        files = rendered_skill(src, launch, posix=t.host == "claude")  # only Claude Code reads its folder
+        files = rendered_skill(src, launch, posix=t.host == "claude", dest=dest)
         st = skill_state(dest)
         if st.state == "managed" and dest.is_dir():
             try:
@@ -1955,7 +2042,7 @@ def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[s
         plan.actions.append(Action(f"{verb} skill {where}/{name} ({label})", "",
                                    lambda d=dest, f=files: _write_skill(d, f)))
     # Managed skills a newer version no longer ships.
-    for old in managed_skills(t.skills):
+    for old in managed_skills(t.skills) if active is None else ():
         if old.name in sources:
             continue
         if old.state == "edited" and not force:
@@ -1966,13 +2053,15 @@ def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[s
     if kept:
         listed = ", ".join(f"{st.name} ({_WHY_KEPT[st.state]})" for st in kept)
         it, they = ("it", "it is") if len(kept) == 1 else ("them", "they are")
+        flags = ["--skills-only", "--skill", ",".join(st.name for st in kept), "--force"]
         plan.kept.append(f"{label}: left in {where} as {they}: {listed}. To replace {it} with this version's, run "
-                         f"`{_install_command(o, t.host, '--force')}`.")
+                         f"`{_install_command(o, t.host, *flags)}`.")
 
 
 def _is_same_skill(dest: Path, src: Path) -> bool:
     try:
-        return _read_tree(dest) == _read_tree(src)
+        marker = dest / MANAGED_FILE
+        return not (marker.exists() or marker.is_symlink()) and _read_tree(dest) == _read_tree(src)
     except OSError:
         return False
 
@@ -1983,6 +2072,8 @@ class UninstallOptions:
     hosts: list[str]
     user: bool = False
     force: bool = False
+    skills: list[str] | None = None
+    skills_only: bool = False
 
 
 def plan_uninstall(o: UninstallOptions) -> Plan:
@@ -1990,14 +2081,18 @@ def plan_uninstall(o: UninstallOptions) -> Plan:
     scope = "user" if o.user else "project"
     ws = Path(_abs(o.workspace))
     plan = Plan(hosts=list(o.hosts), scope=scope)
+    selected = _skill_names(o.skills, skill_sources())
+    skills_only = o.skills_only or selected is not None
     remaining = [h for h in installed_hosts(ws, scope) if h not in o.hosts]
     done_configs: set[Path] = set()
     done_skills: set[Path] = set()
     for host in o.hosts:
         t = target(host, scope, ws)
-        if t.config not in done_configs:
+        choices = _choices(t)
+        if not skills_only and t.config not in done_configs and choices.hosts.get(host, True):
             done_configs.add(t.config)
-            keep = [h for h in _sharers(t, ws, "config") if h in remaining]
+            keep = [h for h in _sharers(t, ws, "config") if h in remaining
+                    and _choices(target(h, scope, ws)).hosts.get(h, True)]
             if keep:
                 plan.notes.append(f"{_rel(t.config, ws)} kept: {HOST_NAMES[keep[0]]} still uses it.")
             else:
@@ -2008,13 +2103,25 @@ def plan_uninstall(o: UninstallOptions) -> Plan:
             if keep:
                 plan.notes.append(f"{_rel(t.skills, ws)} kept: {HOST_NAMES[keep[0]]} still uses it.")
             else:
+                removed = set()
                 for st in managed_skills(t.skills):
+                    if selected is not None and st.name not in selected:
+                        continue
                     if st.state == "edited" and not o.force:
                         plan.notes.append(f"{_rel(st.path, ws)} kept: edited after install (--force removes it).")
                         continue
                     plan.actions.append(Action(f"remove skill {_rel(st.path, ws)}", "",
                                                lambda p=st.path: _remove_path(p)))
-    if scope == "project":
+                    removed.add(st.name)
+                if skills_only and removed:
+                    names = choices.names if choices.names is not None else set(skill_sources())
+                    choices.names = names - removed
+            if not skills_only or choices.names == set():
+                for h in o.hosts:
+                    if not skills_only or not choices.hosts.get(h):
+                        choices.hosts.pop(h, None)
+            plan.after.append(lambda t=t, c=choices: _remember_choices(t, c))
+    if scope == "project" and not skills_only:
         for name, hosts in (("CLAUDE.md", {"claude"}), ("AGENTS.md", {"codex", "cursor", "vscode"})):
             if not hosts & set(o.hosts) or hosts & set(remaining):
                 continue
@@ -2142,9 +2249,9 @@ def host_folders(workspace: Path, scope: str) -> set[Path]:
 def _created() -> dict:
     try:
         data = json.loads((resurrector_home() / CREATED_FILE).read_text(encoding="utf-8"))
-        return {"folders": set(data["folders"]), "configs": dict(data["configs"])}
+        return {"folders": set(data["folders"]), "configs": dict(data["configs"]), "skills": dict(data.get("skills", {}))}
     except (OSError, ValueError, TypeError, KeyError):
-        return {"folders": set(), "configs": {}}
+        return {"folders": set(), "configs": {}, "skills": {}}
 
 
 def _save_created(created: dict) -> None:
@@ -2153,6 +2260,34 @@ def _save_created(created: dict) -> None:
                     json.dumps({**created, "folders": sorted(created["folders"])}, indent=2) + "\n")
     except OSError:
         pass  # no record: uninstall keeps what it isn't sure of, the safe side
+
+
+@dataclass
+class _SkillChoices:
+    """One physical skills folder, possibly shared. None means follow the full package, [] means server only."""
+
+    names: set[str] | None = None
+    hosts: dict[str, bool] = field(default_factory=dict)  # host -> expects a server entry
+
+
+def _choices(t: Target) -> _SkillChoices:
+    try:
+        record = _created()["skills"][str(t.skills.resolve())]
+        names = record["names"]
+        return _SkillChoices(set(names) if names is not None else None, dict(record["hosts"]))
+    except (KeyError, TypeError, ValueError):
+        return _SkillChoices()
+
+
+def _remember_choices(t: Target, choices: _SkillChoices) -> None:
+    created = _created()
+    key = str(t.skills.resolve())
+    before = created["skills"].pop(key, None)
+    if choices.hosts:
+        created["skills"][key] = {"names": sorted(choices.names) if choices.names is not None else None,
+                                  "hosts": choices.hosts}
+    if created["skills"].get(key) != before:
+        _save_created(created)
 
 
 def _record_made(config: Path, made: str) -> None:
@@ -2362,10 +2497,12 @@ def status(workspace: Path, probe: bool = True) -> dict:
             if not shown & (set(_sharers(t, ws, "config")) | set(_sharers(t, ws, "skills"))):
                 shown.add(host)
         for host in HOSTS:
-            if host not in shown:
-                continue
             t = target(host, scope, ws)
+            choices = _choices(t)
+            if host not in shown and host not in choices.hosts:
+                continue
             entry = read_entry(t)
+            options = InstallOptions(workspace=ws, hosts=[host], user=scope == "user")
             skills = managed_skills(t.skills)
             info: dict[str, Any] = {"config": str(t.config), "skills_dir": str(t.skills),
                                     "entry": None, "skills": []}
@@ -2384,25 +2521,32 @@ def status(workspace: Path, probe: bool = True) -> dict:
                     if problem == "missing":
                         report["problems"].append(
                             f"{where}: the server command {argv[0]} no longer exists (a rebuilt or deleted "
-                            f"environment?). Run `{invocation.command_line('agent', 'install', '--for', host, *(['--user'] if scope == 'user' else []))}`.")
+                            f"environment?). Run `{_install_command(options, host)}`.")
                     elif version is not None and version != __version__:
                         report["problems"].append(f"{where}: the server runs {version}, this is {__version__}.")
                 info["entry"] = e_info
-            else:
+            elif choices.hosts.get(host, True):
                 report["problems"].append(f"{where}: skills are installed but the MCP server entry is missing.")
             others = other_skills(t.skills)
-            if not (skills or others):
+            if host in choices.hosts:
+                expected = set(skill_sources()) if choices.names is None else choices.names & skill_sources().keys()
+                missing = expected - {st.name for st in skills + others}
+                if missing:
+                    fix = _install_command(options, host, "--skills-only", "--skill", ",".join(sorted(missing)))
+                    report["problems"].append(f"{where}: missing skills {', '.join(sorted(missing))}. Run `{fix}`.")
+            elif not (skills or others):
                 report["problems"].append(f"{where}: the server entry is there but the skills are missing.")
             for st in skills:
                 info["skills"].append({"name": st.name, "version": st.version, "edited": st.state == "edited",
                                        "managed": True})
                 if st.version != __version__:
                     edited = st.state == "edited"
-                    flags = ["--for", host, *(["--user"] if scope == "user" else []), *(["--force"] if edited else [])]
+                    fix = _install_command(options, host, "--skills-only", "--skill", st.name,
+                                           *(["--force"] if edited else []))
                     report["problems"].append(
                         f"{where}: skill {st.name} is {st.version}, this is {__version__}. "
                         + ("It was edited, so install leaves it; to replace it, run " if edited else "To update it, run ")
-                        + f"`{invocation.command_line('agent', 'install', *flags)}`.")
+                        + f"`{fix}`.")
             for st in others:
                 info["skills"].append({"name": st.name, "version": None, "edited": False, "managed": False})
             hosts[host] = info

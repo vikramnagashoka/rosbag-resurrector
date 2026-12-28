@@ -71,15 +71,19 @@ def from_python(bag: str, out: str) -> None:
 
     # Lists are capped; a capped list says so, with the total and how to get the rest.
     threshold = round(z["mean"] + z["std"], 3)
-    events = tools.call("find_events", {
+    query = {
         "bag": bag, "topic": "/imu/data", "where": f"linear_acceleration.z > {threshold}", "limit": 5,
-    }, ctx)
+    }
+    events = tools.call("find_events", query, ctx)
     print(f"  find_events: {len(events['events'])} of {events['events_total']} intervals where "
           f"linear_acceleration.z > {threshold}, {size(events)}")
     for e in events["events"][:3]:
         print(f"    {e['start_sec']:.3f} s to {e['end_sec']:.3f} s")
     if events.get("events_truncated"):
-        print(f"    truncated; hint: {events['events_hint']}")
+        print(f"    {events['events_hint']}")
+        # Keep the original window. Two events can share one timestamp.
+        page = tools.call("find_events", {**query, "offset": len(events["events"])}, ctx)
+        print(f"    Read {len(page['events'])} more intervals at offset {page['offset']}.")
 
     section("2. Errors come back as data, with a code and a hint")
     bad = tools.call("find_events", {"bag": bag, "topic": "/imu/data", "where": "open('x')"}, ctx)

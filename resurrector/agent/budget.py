@@ -40,6 +40,7 @@ MAX_BYTES_ENV = "RESURRECTOR_AGENT_MAX_BYTES"
 # exempt, since cutting them breaks the follow-up call.
 STRING_CAP = 200
 _EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason",
+                       "topic", "topics", "anchor", "silent_topics", "topics_added", "topics_removed", "no_messages",
                        "notes",  # our text, cut to 500 where it is made
                        "payload_note",  # export: our text plus the bag path
                        "root", "a", "b", "bag_a", "bag_b", "contract",  # paths: find_bags, compare_bags, run_qc
@@ -86,12 +87,15 @@ def cap_list(items: list, cap: int, hint: str) -> tuple[list, dict[str, Any]]:
 
 
 def put_list(result: dict[str, Any], key: str, items: list | dict, cap: int | None,
-             hint: str | Callable[[int], str], reserve: int | None = None) -> int:
+             hint: str | Callable[[int], str], reserve: int | None = None, *, keep_one: bool = False) -> int:
     """Set ``result[key]`` to the first ``items`` (a list, or a mapping's entries) with its count.
 
     At most ``cap`` of them (None: no cap). With ``reserve``, also no more
     than fit the byte budget next to what ``result`` holds already, leaving
-    ``reserve`` bytes for what comes after. ``<key>_total`` is always set;
+    ``reserve`` bytes for what comes after. With ``keep_one``, leave the
+    first entry for finalize to size, so that the page advances even if
+    that entry (e.g. a bag with 50 issues) needs trimming of its own.
+    ``<key>_total`` is always set;
     a cut list also gets ``<key>_truncated`` and ``<key>_hint``. ``hint``
     may be a function of the number kept, for hints such as
     ``offset=<the next one>``. Returns the number kept.
@@ -108,9 +112,9 @@ def put_list(result: dict[str, Any], key: str, items: list | dict, cap: int | No
         used = _size(clip_strings({**result, key: [], f"{key}_total": total, **cut}))
         room = max_bytes() - reserve
         for n, item in enumerate(pairs[:kept]):
-            used += _size(clip_strings(item)) + 2  # ", " (a mapping's braces are its margin)
+            used += _size(clip_strings(item, key)) + 2  # ", " (a mapping's braces are its margin)
             if used > room:
-                kept = n
+                kept = max(1, n) if keep_one else n
                 break
     result[key] = dict(list(items.items())[:kept]) if isinstance(items, dict) else items[:kept]
     result[f"{key}_total"] = total
@@ -182,6 +186,20 @@ def _size(obj: Any) -> int:
     return len(json.dumps(obj, default=str))
 
 
+def _short_text(text: str, room: int) -> str:
+    """Shorten a message to fit its JSON-encoded byte allowance, including escapes."""
+    if _size(text) <= room:
+        return text
+    lo, hi = 0, min(len(text), room)
+    while lo < hi:
+        n = (lo + hi + 1) // 2
+        if _size(text[:n] + "...") <= room:
+            lo = n
+        else:
+            hi = n - 1
+    return text[:lo] + "..."
+
+
 # A dict of scalars with at least this many keys is a mapping of like items
 # (topic -> score) and may lose entries; smaller ones are records (a window).
 MAPPING_MIN_KEYS = 8
@@ -216,7 +234,8 @@ def _halve(v: Any) -> Any:
 def _candidates(result: dict[str, Any]) -> list[tuple[str, Any]]:
     """Trimmable top-level values: lists, column dicts and mappings, each with more than one item."""
     return [(k, v) for k, v in result.items()
-            if ((isinstance(v, list) and len(v) > 1) or _is_columns(v) or _is_mapping(v))]
+            if ((isinstance(v, list) and len(v) > 1) or _is_columns(v) or _is_mapping(v)
+                or (isinstance(v, dict) and len(v) > 1 and f"{k}_total" in result))]
 
 
 def _nested(obj: Any, path: tuple = ()) -> list[tuple[tuple, Any]]:
@@ -295,7 +314,29 @@ def finalize(result: dict[str, Any], budget: int | None = None, hint: TrimHint =
         info["kept"] = _length(parent[path[-1]])
         if isinstance(parent, dict) and not _is_columns(parent):
             mark(parent, path[-1], _length(value))
-    return with_record(force=_size(result) > budget)
+    if _size(with_record()) > budget:
+        # One grouped issue can quote ten very long topic names. Keep its
+        # severity, check and times and shorten only its explanatory text.
+        excess = _size(with_record(force=True)) - budget
+
+        def shorten_messages(obj: Any) -> None:
+            nonlocal excess
+            if excess <= 0:
+                return
+            if isinstance(obj, dict):
+                if isinstance(obj.get("message"), str):
+                    before = _size(obj["message"])
+                    obj["message"] = _short_text(obj["message"], max(64, before - excess))
+                    excess -= before - _size(obj["message"])
+                for v in obj.values():
+                    shorten_messages(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    shorten_messages(v)
+
+        shorten_messages(result)
+        return with_record(force=True)
+    return with_record()
 
 
 def finalize_error(result: dict[str, Any], budget: int | None = None) -> dict[str, Any]:
@@ -308,7 +349,8 @@ def finalize_error(result: dict[str, Any], budget: int | None = None) -> dict[st
     health-check follow-ups are halved (fewer topics is still a valid call);
     ``follow_up`` is dropped (export and sync follow-ups repeat the agent's
     own arguments, which can't be cut without changing the call; the hint
-    still says what to call); long strings are cut to 1,000 characters.
+    still says what to call). If the error itself is very long, bound its
+    text by encoded bytes and keep only the diagnosis and recovery steps.
     """
     budget = budget or max_bytes()
     err = result.get("error")
@@ -347,14 +389,36 @@ def finalize_error(result: dict[str, Any], budget: int | None = None) -> dict[st
         while (isinstance(args, dict) and isinstance(args.get("topics"), list) and len(args["topics"]) > 1
                and size() > budget):
             halve(args, "topics", f"follow_up.{choice}.args.topics")
+    if size() > budget and isinstance(err.get("message"), str):
+        message = err["message"]
+        short = _short_text(message, budget // 4)
+        if message != short:
+            err["message"] = short
+            trimmed["message"] = {"total": len(message), "kept": len(short) - 3}
     if size() > budget and "follow_up" in err:
         del err["follow_up"]
         trimmed["follow_up"] = {"total": 1, "kept": 0}
+        if "follow_up." in (err.get("hint") or ""):
+            err["hint"] = err["hint"].partition("Or go on without")[0].strip()
     if size() > budget:
-        for k, v in list(err.items()):
-            if isinstance(v, str) and len(v) > 1000:
-                err[k] = v[:997] + "..."
-                trimmed[k] = {"total": len(v), "kept": 1000}
+        # A single detail (e.g. one very long topic or a nested health
+        # report) can exceed the remaining room. Never return a partial
+        # command or a broken follow-up call.
+        keep = {"code", "message", "hint", "choices", "truncated"}
+        for k in sorted(err.keys() - keep, key=lambda k: (_size(err[k]), k), reverse=True):
+            if size() <= budget:
+                break
+            old = err.pop(k)
+            trimmed.setdefault(k, {"total": len(old) if isinstance(old, list) else 1})["kept"] = 0
+            if k.endswith("_command") and k in (err.get("hint") or ""):
+                err["hint"] = f"Raise {MAX_BYTES_ENV} and repeat the call for the complete command."
+    if size() > budget:
+        err["hint"] = f"Raise {MAX_BYTES_ENV} and repeat the call for the complete error."
+        trimmed["hint"] = {"total": 1, "kept": 0}
+    if size() > budget:
+        # Even the per-field trim history can be larger than the error.
+        trimmed = {"details": {"total": len(trimmed), "kept": 0}}
+        result = {"error": err}
     if trimmed or prior is not None or _size(result) > budget:
         err["truncated"] = True
         err["budget"] = {"max_bytes": budget, "trimmed": trimmed, "hint": _ERROR_TRIM_HINT}
@@ -362,3 +426,26 @@ def finalize_error(result: dict[str, Any], budget: int | None = None) -> dict[st
 
 
 _ERROR_TRIM_HINT = "This error was trimmed to fit the agent budget; the hint still says what to do."
+
+
+def enforce(result: dict[str, Any], *, wrote: bool) -> dict[str, Any]:
+    """Last guard after sizing and any transport notes. Never cut an identifier
+    or return an empty page that tells the caller to repeat the same call.
+    A write that succeeded must still say so, even if its summary cannot fit.
+    """
+    limit = max_bytes()
+    size = _size(result)
+    if size <= limit:
+        return result
+    if "error" in result:
+        return finalize_error(result)
+    hint = f"Raise {MAX_BYTES_ENV} to at least {size} bytes for a result this large."
+    if wrote:
+        brief = {"truncated": True, "path": result.get("path"), "note": "The tool finished. " + hint,
+                 "budget": {"max_bytes": limit, "trimmed": {"details": {"total": len(result), "kept": 1}}}}
+        if "image_note" in result and _size({**brief, "image_note": result["image_note"]}) <= limit:
+            brief["image_note"] = result["image_note"]
+        if _size(brief) <= limit:
+            return brief
+    what = "The tool finished but its output path" if wrote else "Even the shortest result"
+    return {"error": {"code": "tool_failed", "message": f"{what} exceeds the {limit}-byte limit.", "hint": hint}}

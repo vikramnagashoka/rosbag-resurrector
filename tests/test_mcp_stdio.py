@@ -188,6 +188,27 @@ def test_stdout_carries_only_protocol_while_tools_print_log_and_warn(tmp_path, b
     assert not any("noise" in line for line in srv.lines)
 
 
+def test_qc_checks_the_named_contract_even_if_its_name_is_json(tmp_path, bags):
+    """An MCP string is a filename here. A second JSON parse used to turn "null"
+    into no contract, passing a recording that was missing a required topic."""
+    srv = RawServer(tmp_path, env=_env(tmp_path))
+    try:
+        srv.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                   "clientInfo": {"name": "stdio-test", "version": "0"}})
+        srv.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        args = {"path": str(bags["und"])}
+        plain, _ = srv.call("run_qc", {**args, "contract": None})
+        assert plain["passed"] is True
+        for name in ("null", "[]", "{}"):
+            (tmp_path / name).write_text('{"topics": {"/required": {}}}')
+            checked, _ = srv.call("run_qc", {**args, "contract": name})
+            assert checked["passed"] is False, checked
+            assert checked["contract"] == str((tmp_path / name).resolve())
+            assert checked["bags"][0]["contract_violations"][0]["topic"] == "/required"
+    finally:
+        srv.close()
+
+
 def test_undecodable_question_over_stdio_without_the_noisy_decoder(tmp_path, bags):
     """A clean server (no decoder for /gizmo): export with skip_undecodable logs a warning
     naming the topic left out; the stream stays clean."""

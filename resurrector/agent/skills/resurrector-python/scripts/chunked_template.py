@@ -12,9 +12,9 @@ Usage::
 ``--start``/``--end`` are seconds from the bag's first message, the time
 base the agent tools use; a message at ``--end`` isn't in the window (unless
 the bag ends there). Output: count, rate (null under 2 messages), and per
-numeric field its count, min, max, mean, std, nulls and infinite values:
-the same numbers as the ``topic_stats`` tool, which also refuses the same
-windows and unknown fields (exit 1, reason on stderr).
+numeric field its count, min, max, mean, std, nulls and infinite values.
+Only fields seen inside the window are counted. For a list field whose
+first value comes later, use ``topic_stats`` to check the declared type.
 """
 
 from __future__ import annotations
@@ -69,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--end", type=float, help="seconds from the bag's first message")
     ap.add_argument("--chunk-size", type=int, default=50_000, help="rows per chunk (memory bound)")
     args = ap.parse_args(argv)
+    if args.chunk_size < 1:
+        return fail("--chunk-size must be at least 1.")
 
     bf = BagFrame(args.bag)  # reads the bag's summary, not its messages
     if args.topic not in bf.topic_names:
@@ -105,7 +107,8 @@ def main(argv: list[str] | None = None) -> int:
     # Only now: a list that fills up late has no column before.
     if count and (missing := [f for f in fields if f not in stats]):
         return fail(f"No numeric field(s) {missing} on {args.topic} from {start:.9g} to {end:.9g} s. "
-                    f"Numeric fields include: {', '.join(list(columns)[:30])}")
+                    f"Numeric fields include: {', '.join(list(columns)[:30])}. "
+                    "If a list field has no values in this window, check topic_stats or widen the window.")
 
     print(json.dumps({
         "bag": str(bf.path), "topic": args.topic,

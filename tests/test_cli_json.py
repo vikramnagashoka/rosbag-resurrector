@@ -490,9 +490,7 @@ def test_every_json_option_routes_stdout():
         "qc", "diff", "benchmark", "contract check",
     ]
     if "agent" in getattr(group, "commands", {}):
-        # #46's `resurrector agent status --json`, listed here so #46 doesn't
-        # edit this file (a squash merge after this one would conflict).
-        expected.append("agent status")
+        expected.extend(("agent skills", "agent status"))
     assert sorted(found) == sorted(expected)
 
 

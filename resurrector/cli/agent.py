@@ -1,4 +1,4 @@
-"""``resurrector agent install / uninstall / status``.
+"""``resurrector agent skills / install / uninstall / status``.
 
 The work lives in :mod:`resurrector.agent.install`; this module is the
 command line around it. Every command builds the full plan first, so a
@@ -30,6 +30,29 @@ out = Console(soft_wrap=True, highlight=False)
 err = Console(stderr=True, soft_wrap=True, highlight=False)
 
 FOR_HELP = "Hosts: claude, codex, cursor, vscode (comma-separated or repeated). Default: the hosts this folder shows signs of."
+SKILL_HELP = "Choose skills by short or full name. Repeat or comma-separate. See `agent skills`."
+
+
+@agent_app.command("skills")
+def skills_cmd(
+    json_out: Annotated[Optional[Path], json_option("Write the skill catalog as JSON.")] = None,
+):
+    """List the workflows you can install and the names of their MCP prompts."""
+    from resurrector.agent.install import skills_source
+    from resurrector.agent.server import load_skill_prompts
+
+    skills = [{"name": p.name, "id": p.source.parent.name, "title": p.title, "description": p.description}
+              for p in load_skill_prompts(skills_source())]
+    if json_out:
+        emit_json({"skills": skills}, json_out, "Skills")
+    elif skills:
+        for skill in skills:
+            out.print(f"[bold]{escape(skill['name'])}[/bold]  {escape(skill['title'] or skill['description'])}")
+        out.print(f"Example: resurrector agent install --for codex --skill {escape(skills[0]['name'])} --skills-only")
+        out.print("Omit --skills-only to configure the MCP server too. It exposes the full set of tools and prompts.")
+    else:
+        err.print("This build ships no skills. Reinstall Resurrector.")
+        raise typer.Exit(1)
 
 
 def _hosts(values: list[str] | None, detected: list[str], verb: str) -> list[str]:
@@ -81,6 +104,8 @@ def _kept(plan) -> None:
 @agent_app.command("install")
 def install_cmd(
     for_: Annotated[Optional[list[str]], typer.Option("--for", help=FOR_HELP)] = None,
+    skill: Annotated[Optional[list[str]], typer.Option("--skill", help=SKILL_HELP + " Default: previous selection or all. Use --skill all to restore the full set.")] = None,
+    skills_only: Annotated[bool, typer.Option("--skills-only", help="Copy skills for use with the CLI or an existing server. Leave MCP settings alone.")] = False,
     user: Annotated[bool, typer.Option("--user", help="Install for your user (every project) instead of this folder.")] = False,
     command: Annotated[str, typer.Option("--command", help="auto: this install's resurrector by full path (uvx when this copy runs from uv's cache). uvx: `uvx --from rosbag-resurrector==<this version>`.")] = "auto",
     allow: Annotated[Optional[list[Path]], typer.Option("--allow", help="A folder the tools may read bags from, besides home, temp and this folder. Repeatable; earlier ones are kept.")] = None,
@@ -100,10 +125,13 @@ def install_cmd(
     under home, temp, this folder and each `--allow` folder. Running it
     again updates everything and keeps earlier `--allow` folders, `--out`,
     `--tool-timeout` and `--decoders`. A skill you edited stays as it is
-    unless you pass `--force`.
+    unless you pass `--force`. Use `--skill` to add or update specific
+    workflows. Other workflows stay in place. This controls local skills
+    only. The MCP server provides its complete tool and prompt catalog.
 
     Examples:
       resurrector agent install
+      resurrector agent install --for codex --skill triage,python --skills-only
       resurrector agent install --for claude,codex --allow /data/bags
       resurrector agent install --print
     """
@@ -122,7 +150,7 @@ def install_cmd(
     hosts = _hosts(for_, detect_hosts(ws, scope), "install into")
     opts = InstallOptions(workspace=ws, hosts=hosts, user=user, command=command, allow=list(allow or []),
                           decoders=list(decoders or []), out=output, tool_timeout=tool_timeout, bags=list(bags or []),
-                          agents_md=agents_md, force=force)
+                          agents_md=agents_md, force=force, skills=skill, skills_only=skills_only)
     with contextlib.nullcontext() if print_only else install_lock(_waiting):  # --print writes nothing
         _install(opts, print_only)
 
@@ -159,7 +187,8 @@ def _install(opts, print_only: bool) -> None:
     _show(plan, dry_run=False)
     _notes(plan)
     if plan.actions:
-        out.print("Restart the agent (or reload its MCP servers) to pick this up.")
+        out.print("Restart the agent to pick up the skills." if opts.skills_only else
+                  "Restart the agent (or reload its MCP servers) to pick this up.")
     else:
         out.print("Already installed; nothing changed.")
     _kept(plan)
@@ -173,6 +202,9 @@ def _show_partial_failure(plan, e: BaseException) -> None:
 @agent_app.command("uninstall")
 def uninstall_cmd(
     for_: Annotated[Optional[list[str]], typer.Option("--for", help="Hosts to remove from. Default: every host Resurrector is installed in here.")] = None,
+    skill: Annotated[Optional[list[str]], typer.Option("--skill", help=SKILL_HELP + " Keep the server and instruction files.")] = None,
+    skills_only: Annotated[bool, typer.Option("--skills-only", help="Remove managed skills and keep the server and instruction files.")] = False,
+    workspace: Annotated[Optional[Path], typer.Option("--workspace", exists=True, file_okay=False, help="Remove from this project folder. Default: this folder.")] = None,
     user: Annotated[bool, typer.Option("--user", help="Remove the user-scope install instead of this folder's.")] = False,
     force: Annotated[bool, typer.Option("--force", help="Also remove skills that were edited after install.")] = False,
     print_only: Annotated[bool, typer.Option("--print", help="Show what would be removed and remove nothing.")] = False,
@@ -184,24 +216,34 @@ def uninstall_cmd(
     Examples:
       resurrector agent uninstall
       resurrector agent uninstall --for cursor
+      resurrector agent uninstall --skill triage
     """
     from resurrector.agent.install import InstallError, install_lock, parse_hosts
 
-    ws = Path.cwd()
+    if user and workspace is not None:
+        err.print("Pass either --workspace or --user.")
+        raise typer.Exit(1)
+    ws = (workspace or Path.cwd()).resolve()
     try:
         hosts = parse_hosts(for_)
     except InstallError as e:
         err.print(escape(str(e)))
         raise typer.Exit(1)
     with contextlib.nullcontext() if print_only else install_lock(_waiting):
-        _uninstall(ws, hosts, user, force, print_only)
+        _uninstall(ws, hosts, user, force, print_only, skill, skills_only)
 
 
-def _uninstall(ws: Path, hosts: list[str], user: bool, force: bool, print_only: bool) -> None:
+def _uninstall(ws: Path, hosts: list[str], user: bool, force: bool, print_only: bool,
+               skills: list[str] | None, skills_only: bool) -> None:
     from resurrector.agent.install import InstallError, UninstallOptions, plan_uninstall, present_hosts
 
     hosts = hosts or present_hosts(ws, "user" if user else "project")
-    plan = plan_uninstall(UninstallOptions(workspace=ws, hosts=hosts, user=user, force=force))
+    try:
+        plan = plan_uninstall(UninstallOptions(workspace=ws, hosts=hosts, user=user, force=force,
+                                               skills=skills, skills_only=skills_only))
+    except InstallError as e:
+        err.print(escape(str(e)))
+        raise typer.Exit(1)
     if plan.refusals:
         for r in plan.refusals:
             err.print("[red]" + escape(r) + "[/red]")
@@ -223,6 +265,7 @@ def _uninstall(ws: Path, hosts: list[str], user: bool, force: bool, print_only: 
 @agent_app.command("status")
 def status_cmd(
     json_out: Annotated[Optional[Path], json_option("Write the report as JSON to this path.")] = None,
+    workspace: Annotated[Optional[Path], typer.Option("--workspace", exists=True, file_okay=False, help="Inspect this project folder. Default: this folder.")] = None,
 ):
     """Show what's installed here and for your user, and what's out of date.
 
@@ -237,7 +280,7 @@ def status_cmd(
     """
     from resurrector.agent.install import HOST_NAMES, status
 
-    report = status(Path.cwd())
+    report = status(workspace or Path.cwd())
     if json_out:
         emit_json(report, json_out, "Status")
         raise typer.Exit(1 if report["problems"] else 0)

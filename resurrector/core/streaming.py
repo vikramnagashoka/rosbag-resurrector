@@ -342,9 +342,19 @@ class FieldStats:
     m2: float = 0.0
     min: float = math.inf  # an int for a column of 64-bit integers
     max: float = -math.inf
+    integer_sum: int | None = 0  # None after the first finite float
 
     @property
-    def mean(self) -> float:
+    def mean(self) -> float | int:
+        """Divide the exact integer sum before rounding large means to whole ticks."""
+        if self.count and self.integer_sum is not None:
+            # Opposite int64 extremes average -0.5. Converting an absolute
+            # 64-bit counter to float can put its mean outside its own range.
+            if abs(self.integer_sum) >= 10**15 * self.count:
+                from fractions import Fraction
+
+                return round(Fraction(self.integer_sum, self.count))
+            return self.integer_sum / self.count
         return self.base + self.offset
 
     @property
@@ -356,6 +366,8 @@ class FieldStats:
         """Fold in 64-bit integers exactly: as steps up from the lowest one."""
         values = values.drop_nulls()
         if len(values):
+            if self.integer_sum is not None:
+                self.integer_sum += values.cast(pl.Int128).sum()
             low = int(values.min())
             # Wraps around twice and lands right, even over the full range.
             steps = values.to_numpy().astype(np.uint64) - np.uint64(low % 2**64)
@@ -366,6 +378,7 @@ class FieldStats:
         self.infinite += int(np.isinf(values).sum())
         values = values[np.isfinite(values)]
         if len(values):
+            self.integer_sum = None
             self._add(values, 0, (float(values.min()), float(values.max())))
 
     def _add(self, values: np.ndarray, base: int, ends: tuple[float, float]) -> None:

@@ -315,6 +315,14 @@ class TestFieldStats:
         df = pl.DataFrame({"timestamp_ns": [0, 1, 2], "v": [-(2**63), None, 2**63 - 1]})
         v = stream_field_stats([df])[1]["v"]
         assert (v.count, v.std, v.min, v.max) == (2, 2.0**63, -(2**63), 2**63 - 1)
+        assert v.mean == -0.5
+
+    @pytest.mark.parametrize("rows", [1, 2, 16])
+    def test_counter_mean_within_the_readings(self, rows):
+        df = pl.DataFrame({"ticks": pl.Series([2**60 + i for i in range(144, 160)], dtype=pl.UInt64)})
+        ticks = stream_field_stats(_chunks(df, rows))[1]["ticks"]
+        assert ticks.min <= ticks.mean <= ticks.max
+        assert ticks.mean == 2**60 + 152
 
     def test_missing_and_infinite_values_are_left_out(self):
         df = pl.DataFrame({"timestamp_ns": range(5), "v": [1.0, None, float("nan"), float("inf"), 3.0]})

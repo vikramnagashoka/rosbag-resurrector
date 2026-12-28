@@ -49,7 +49,7 @@ import time
 import traceback
 import unicodedata
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, Field
 
@@ -146,19 +146,24 @@ def _undecodable_for(name: str, args: dict[str, Any], ctx: tools.AgentContext):
     one its preset takes. Raises whatever opening the bag raises; callers
     leave those errors to the tool body.
     """
-    from resurrector.core.export import chosen_topics, resolve_preset
+    from resurrector.core.exceptions import UndecodableTopicError
 
     tools.refresh_decoders(ctx)
     bf = tools._open_bag(args["bag"])
     if DECODER_TOOLS[name] == "topic":
         selected = [args["topic"]]
+        tools._topic_info(bf, args["topic"])
+    elif name == "sync_topics":
+        selected, _ = tools._sync_inputs(bf, args["topics"], args["method"], args["tolerance_ms"], args["anchor"])
+        if args["anchor"] is not None and args["anchor"] not in selected:
+            return [], bf.path, selected  # the tool reports the anchor error
     else:
-        preset = args.get("preset")
-        selected = chosen_topics(bf, resolve_preset(preset, topics=args.get("topics") or None), preset)
-    if name == "export" and args.get("skip_undecodable"):
-        return [], bf.path, selected
-    if not set(selected) <= set(bf.topic_names):
-        return [], bf.path, selected  # the tool reports not_found
+        if args["skip_undecodable"] or args["topics"] == []:
+            return [], bf.path, []
+        try:
+            _, selected, _ = tools._export_inputs(bf, args["topics"], args["format"], args["preset"], args["sync"])
+        except UndecodableTopicError as e:  # the anchor alone prevents a sync
+            return e.topics, bf.path, [t.topic for t in e.topics]
     return bf.undecodable_topics(selected), bf.path, selected
 
 
@@ -252,7 +257,8 @@ def _decoder_resolver(name: str, ctx: tools.AgentContext):
     from mcp.server.mcpserver import Context
     from mcp.server.mcpserver.resolve import Elicit
 
-    arg_names = ["bag", DECODER_TOOLS[name]] + (["skip_undecodable", "preset"] if name == "export" else [])
+    # The follow-up depends on the anchor too (nested in sync for export).
+    arg_names = inspect.signature(tools.REGISTRY[name].fn).parameters
 
     def check_decoders(mcp_context, **args):
         if not _can_elicit(mcp_context):
@@ -299,10 +305,10 @@ def _refusal(name: str, args: dict, ctx: tools.AgentContext, choice: str | None,
     came back with no pick.
     """
     try:
-        und, _, _ = _undecodable_for(name, args, ctx)
+        und, _, selected = _undecodable_for(name, args, ctx)
     except Exception:  # noqa: BLE001
-        und = []
-    err = tools._undecodable_error(und, call=(name, args)).to_dict() if und else {
+        und, selected = [], []
+    err = tools._undecodable_error(und, call=(name, args), selected=selected).to_dict() if und else {
         "error": {"code": "undecodable_topics", "choices": list(tools.UNDECODABLE_CHOICES)}}
     body = err["error"]
     body["message"] = message
@@ -393,24 +399,22 @@ def _health_only(name: str, args: dict, ctx: tools.AgentContext) -> dict[str, An
     budget.put_list(skipped, "skipped_undecodable", budget.clip_strings(names), tools.UNDECODABLE_CAP,
                     "bag_summary(offset=...) marks every such topic with decodable: false.")
     note = "Left out the topics in skipped_undecodable: no message definition, and the user chose health only."
-    # export's selection defaults to every topic; with nothing decodable in it,
-    # there is nothing to export: same answer as a single-topic tool.
+    # Execute the same follow-up the question described and a headless client gets.
+    follow = tools._undecodable_follow_up(name, args, und, selected).get("health_only")
+    if follow and follow["tool"] in ("export", "sync_topics"):
+        return _with_note(name, tools.call(name, follow["args"], ctx), **skipped, note=note)
     anchor = tools.anchor_of(args)
     if anchor in names:
         return _refusal(name, args, ctx, "health_only",
                         f"The user chose health only, but the anchor {_one_line(anchor)} is one of the topics "
                         f"that can't be decoded, so it can't set the rows; {name} didn't run.",
-                        hint=f"Call {name} again with a decodable anchor, or none (the topic with the most messages).")
-    if name == "export" and not set(selected) <= set(names):
-        return _with_note(name, tools.call(name, {**args, "skip_undecodable": True}, ctx), **skipped, note=note)
+                        hint=f"Call {name} again with a decodable anchor, or none (the topic with the most messages).",
+                        health=_health_summary(args["bag"], checked, ctx))
     if name == "sync_topics":
-        rest = [t for t in selected if t not in set(names)]
-        if len(rest) < 2:
-            return _refusal(name, args, ctx, "health_only",
-                            f"The user chose health only, which leaves {len(rest)} decodable topic(s); "
-                            f"sync_topics needs two, so it didn't run.",
-                            health=_health_summary(args["bag"], checked, ctx))
-        return _with_note(name, tools.call(name, {**args, "topics": rest}, ctx), **skipped, note=note)
+        return _refusal(name, args, ctx, "health_only",
+                        f"The user chose health only, which leaves {len(set(selected) - set(names))} decodable topic(s); "
+                        f"sync_topics needs two, so it didn't run.",
+                        health=_health_summary(args["bag"], checked, ctx))
     what = ("nothing it would export can be decoded, so it exported nothing" if name == "export"
             else f"{name} didn't read {'it' if len(names) == 1 else 'them'}")
     return _refusal(name, args, ctx, "health_only",
@@ -555,7 +559,8 @@ def _wrapper(spec: tools.ToolSpec, ctx: tools.AgentContext):
         except anyio.get_cancelled_exc_class():
             call_ctx.cancel.set()  # the worker stops at its next tick, and logs the cancel
             raise
-        return _tool_result(result, image)
+        # Image and decoder notes can push a finished tool result over its limit.
+        return _tool_result(budget.enforce(result, wrote=not spec.read_only), image)
 
     params = list(inspect.signature(spec.fn).parameters.values())
     params.append(inspect.Parameter("mcp_context", inspect.Parameter.KEYWORD_ONLY, annotation=Context))
@@ -601,7 +606,10 @@ def _server_class():
                                      "; ".join(f"{k}: Unexpected keyword argument" for k in unexpected),
                                      f"{name} takes {params}. Its input schema lists them.")
             if spec is not None:
-                arguments = tools.given(spec, arguments)
+                try:
+                    arguments = tools.given(spec, arguments)
+                except tools.ToolError as e:
+                    return _error_result(e.code, e.message, f"The {name} tool's input schema lists its arguments.")
             state = {"asked": False, "started": False}
             token = _CALL_STATE.set(state)
             started = time.monotonic()
@@ -848,9 +856,24 @@ def _shell_instructions(out_dir) -> str:
 
 def build_server(out_dir: str | None = None, skills_dir: Path = SKILLS_DIR):
     """Build the MCPServer: every registered tool, and a prompt per skill."""
+    from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
     from mcp_types import ToolAnnotations
 
     from resurrector import __version__
+
+    class ToolMetadata(FuncMetadata):
+        def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+            # Keep support for hosts that stringify arrays and objects. Never
+            # turn a string into null (e.g. run_qc would skip a contract named
+            # "null"), or reinterpret a valid text argument as a container.
+            parsed = super().pre_parse_json(data)
+            for key, value in data.items():
+                if not isinstance(value, str):
+                    continue
+                annotation = self.arg_model.model_fields[key].annotation
+                if parsed[key] is None or annotation is str or str in get_args(annotation):
+                    parsed[key] = value
+            return parsed
 
     ctx = tools.make_context(out_dir, surface="mcp")
     server = _server_class()(
@@ -876,7 +899,9 @@ def build_server(out_dir: str | None = None, skills_dir: Path = SKILLS_DIR):
             ),
         )
         # call_tool refuses other keys; say so in the schema hosts show the model.
-        server._tool_manager.get_tool(spec.name).parameters["additionalProperties"] = False
+        registered = server._tool_manager.get_tool(spec.name)
+        registered.parameters["additionalProperties"] = False
+        registered.fn_metadata = ToolMetadata(**registered.fn_metadata.model_dump())
     for skill in load_skill_prompts(skills_dir):
         server.add_prompt(_prompt(skill))
     return server

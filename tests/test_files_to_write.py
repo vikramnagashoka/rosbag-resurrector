@@ -39,7 +39,8 @@ _ARGS = {
     ("scan",): ["{bag}"], ("info",): ["{bag}"], ("health",): ["{bag}"], ("qc",): ["{bag}"], ("list",): [],
     ("export",): ["{bag}", "-t", "/imu/data", "-o", "{dir}/new"], ("benchmark",): ["{bag}", "--metrics", "{spec}"],
     ("diff",): ["{bag}", "{bag2}"], ("report",): ["{bag}"], ("quicklook",): ["{bag}"], ("contract", "init"): ["{bag}"],
-    ("contract", "check"): ["{bag}", "-c", "{contract}"], ("agent", "status"): [], ("dataset", "list"): [],
+    ("contract", "check"): ["{bag}", "-c", "{contract}"], ("agent", "status"): [], ("agent", "skills"): [],
+    ("dataset", "list"): [],
 }
 _NAMES = {"--json", "--log-file", "--baseline", "--output"}
 _FOLDERS_OR_BAGS = {("export", "--output"), ("export-frames", "--output"), ("demo", "--output"), ("dataset export", "--output"),

@@ -33,10 +33,10 @@ resurrector tool export --bag run.mcap --topics /camera/image_raw --topics /join
   `/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector`, or ask
   the user to run `command -v resurrector` in a terminal where it works.
 
-**Version.** These steps need resurrector 0.10.0 or newer. If
-`resurrector tool --list` fails, or `resurrector --version` prints an
-older version, tell the user to upgrade Resurrector the way they
-installed it, and stop: retrying won't help.
+**Version.** Released packages need resurrector 0.10.0 or newer.
+For an unreleased source build, the version number can lag. Check that
+`resurrector tool --list` includes the tools you need before continuing.
+If the command or tools are missing, stop and ask the user to upgrade.
 
 ## Steps
 
@@ -52,7 +52,8 @@ installed it, and stop: retrying won't help.
    user which ones and why. With a contract file from
    the user, `run_qc(path, contract)`
    (`resurrector tool run_qc --path ~/recordings --contract contract.yaml`)
-   also checks required topics and rates. For every bag's full report in a
+   also checks required topics and rates. Exit 0 means the call worked.
+   Require `passed` to be true for each bag you export. For the health report in a
    file: `resurrector qc ~/recordings --json qc.json`.
 3. **Pick the topics.** `bag_summary(bag)`
    (`resurrector tool bag_summary --bag run.mcap`) on one bag. Agree with
@@ -66,7 +67,10 @@ installed it, and stop: retrying won't help.
    `match_rate` near 1.0 per topic means they line up within `tolerance_ms`,
    50 ms for `nearest`. The other methods have no limit unless you pass one,
    and then it says little: read the `notes` for rows that show an old value.
-   If it's low, say so before exporting. The sync you settle on goes into
+   If it's low, say so before exporting. Each row's `timestamp_ns` comes
+   from the anchor. For the original times of another signal, use
+   `read_series` on a short window and check for `kind: samples`.
+   The sync you settle on goes into
    step 5; `lerobot` samples every topic at its fps instead.
 5. **Export each bag.** `export(bag, topics, format)` with `format` set to
    `lerobot`, `rlds` or `parquet`

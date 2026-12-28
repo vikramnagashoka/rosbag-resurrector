@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Can a new agent use Resurrector? | PR #54 field review</title>
+<style>
+:root{--ink:#152c35;--muted:#4a6269;--sea:#006b5b;--light:#f2f5f4;--line:#cad8d6;--gold:#f9c468}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#fff;font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.wrap{width:min(1100px,91%);margin:auto}header{background:#112d36;color:#fff;padding:2rem 0 2.5rem}
+h1,h2,h3{line-height:1.16;letter-spacing:-.025em;margin:0 0 .7em}h1{font-size:clamp(2.3rem,5vw,4.2rem);max-width:17em;margin:1.55rem 0 1rem}
+h2{font-size:clamp(1.65rem,3vw,2.2rem)}h3{font-size:1.21rem}p{margin:.4rem 0 1rem;max-width:80ch}
+header p{font-size:1.13rem;color:#daecea}header a{color:#b1f1da}header nav{display:flex;gap:.5rem 1.4rem;flex-wrap:wrap;margin-top:1.4rem}a{color:var(--sea);text-underline-offset:3px}
+.label,.severity,small,code,pre{font-family:ui-monospace,"SFMono-Regular",Consolas,monospace}
+.label,.severity{font-size:.78rem;letter-spacing:.08em;text-transform:uppercase;font-weight:650;color:var(--sea)}
+header .label{color:var(--gold)}section{padding:2.3rem 0;border-bottom:1px solid var(--line)}section>.label{display:block;margin-bottom:.55rem}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:1.2rem;margin:2rem 0 0}
+.metrics div{border-left:2px solid #72cebb;padding-left:1rem;color:#dcebea;font-size:.92rem}.metrics b{display:block;color:white;font-size:1.65rem}
+figure{background:var(--light);margin:1.5rem 0 1rem;padding:1.2rem;border-radius:.6rem}figcaption,small{font-size:.85rem;color:var(--muted);overflow-wrap:anywhere}
+.trace{margin:.6rem 0 1.2rem;display:grid;grid-template-columns:7rem 1fr;gap:.6rem 1rem;align-items:center}
+.track{background:#dfe9e7;height:1.5rem;border-radius:.15rem;position:relative}
+.bar{background:#006958;height:100%;position:absolute;border-radius:.15rem}
+.camera{position:absolute;border-left:3px solid #ba4726;height:100%;padding-left:.35rem;color:#842d19;font-weight:650;font-size:.9rem}
+article{padding:1.25rem;border:1px solid var(--line);border-radius:.6rem;overflow-wrap:anywhere}
+article p{font-size:.965rem}article small{display:block}.correct{border-left:3px solid var(--sea);padding-left:.75rem}
+.severity{margin:0 0 .6rem}.High{color:#9c3925}.Medium{color:#7b540a}
+.controls{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:1.15rem 0}
+button{border:1px solid #95aca9;background:#fff;color:var(--ink);padding:.4rem .85rem;font:inherit;font-size:.9rem;border-radius:2rem;cursor:pointer}
+button[aria-pressed=true]{background:var(--sea);border-color:var(--sea);color:white}
+output{color:var(--muted);font-size:.88rem;margin-left:auto}
+dl{margin:1rem 0}dt{font-weight:700;margin-top:1.1rem}dd{margin:.25rem 0;max-width:90ch}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#17363e;color:#edfaf7;padding:1rem;border-radius:.4rem;font-size:.9rem}
+code{font-size:.9em;overflow-wrap:anywhere}li+li{margin-top:.6rem}footer{padding:2rem 0 3rem}
+@media(max-width:730px){.grid{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr)}.trace{grid-template-columns:4rem 1fr;font-size:.85rem}output{margin-left:.3rem}section{padding:1.7rem 0}}
+@media print{header{background:white}header,header p,header a,header .label,.metrics b,.metrics div{color:var(--ink)}article,figure{break-inside:avoid}.controls,nav{display:none!important}article[hidden]{display:block}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="label">RosBag Resurrector / Review of PR #54 / 28 Dec 2026</div>
+<h1>Can a new agent turn a bag into usable evidence?</h1>
+<p>Yes, for the workflow tested here. Both agents delivered a reusable script, a JSON handoff and a verified Parquet table. The original PR still had ways to pass a bad gate, lose evidence or write more data than requested. Merge the follow-up before relying on automation.</p>
+<div class="metrics">
+<div><b>13 / 13</b>tools called over both interfaces</div>
+<div><b>5</b>skills used in first-use trials</div>
+<div><b>3</b>new synthetic ROS 2 recordings</div>
+<div><b>160 / 160</b>aligned rows verified</div>
+</div>
+<nav><a href="#experiment">Robot incident</a><a href="#review">Findings</a><a href="#agents">First use</a><a href="#adopt">Adoption guide</a><a href="#limits">Evidence limits</a></nav>
+</div></header>
+<main class="wrap">
+<section id="experiment">
+<span class="label">01 / Ground truth</span><h2>A healthy recording caught a slowdown</h2>
+<p>Two runs carried identical commands. In run 14, feedback fell to 0.125 while the target stayed at 1.0. In run 15, 41 readings were missing. The contract required at least 18 Hz. Run 14 passed at 20 Hz and run 15 failed at 14.8 Hz with a 2.1 s gap.</p>
+<figure>
+<strong>Run 14 · 2.100 to 2.600 seconds after the first record</strong>
+<div class="trace" role="img" aria-label="Nine low-speed readings span 2.158 to 2.558 seconds. Their nine target anchors are eight milliseconds earlier. The closest frame is at 2.200 seconds.">
+<div>Anchors</div><div class="track"><div class="bar" style="left:10%;width:80%;background:#486a7e"></div></div>
+<div>Feedback</div><div class="track"><div class="bar" style="left:11.6%;width:80%"></div></div>
+<div>Camera</div><div class="track"><div class="camera" style="left:20%">2.200 s</div></div></div>
+<figcaption>Bars span the first and last qualifying samples. Target anchors run from 2.150 to 2.550 s. Feedback runs from 2.158 to 2.558 s. The nearest JPEG is 42 ms after the first low reading. Its header stamp is zero, so exposure time and cause remain unknown.</figcaption>
+</figure>
+<p><strong>Boundary check.</strong> Nearest alignment accepts every pair at 8 ms and none at 7.99 ms. The replay reads the saved Parquet and compares it with the synced table. It checks the returned image bytes, the nine rows and their original times. A third recording exercises a missing custom decoder. Loading the local definition recovered 20 torque readings with a maximum of 475.</p>
+</section>
+<section id="review"><span class="label">02 / Decision log</span><h2>What changed and why it matters</h2>
+<p>Each entry groups a failure mode or adoption gap. High impact means an incorrect decision, lost evidence, unintended changes or a blocked workflow. Medium impact means a misleading result or extra integration work.</p>
+<div class="controls" role="group" aria-label="Show findings by area">
+<button data-filter="all" aria-pressed="true">All</button><button data-filter="quality" aria-pressed="false">Quality gates</button><button data-filter="data" aria-pressed="false">Data</button><button data-filter="client" aria-pressed="false">Clients</button><button data-filter="skills" aria-pressed="false">Skills</button>
+<output aria-live="polite">12 findings</output></div>
+<div class="grid"><article data-group="quality">
+<div class="severity High">High · quality</div><h3>A required contract could disappear</h3>
+<p>A file literally named null required a missing brake topic. Both a CLI flag and MCP turned its name into an omitted contract. The recording passed.</p><p class="correct">Keep the string path. Only an omitted argument or JSON null requests no contract. The same recording now fails the supplied rule.</p><small>test_tool_discovery.py · test_mcp_stdio.py</small></article>
+<article data-group="quality">
+<div class="severity High">High · quality</div><h3>Invalid selections could write a whole table</h3>
+<p>An empty topic list plus a decoder question and a health-only answer could select every decodable topic and start a sync.</p><p class="correct">Validate selection before asking. Reject empty, repeated-only and invalid requests without making output. Keep the requested subset in follow-up calls.</p><small>test_mcp_server.py</small></article>
+<article data-group="data">
+<div class="severity High">High · data</div><h3>Several events can have the same time</h3>
+<p>Resuming 1 ns past the previous interval could discard other events. A cut list of changes could repeat its last timestamp indefinitely.</p><p class="correct">Page events by cumulative offset in the original window. For changes sharing one time, the hint points to a lossless unsynced export.</p><small>test_agent_results.py</small></article>
+<article data-group="data">
+<div class="severity High">High · data</div><h3>Two frames could share a filename</h3>
+<p>Frames just 200 µs apart could overwrite the evidence cited by an earlier call. Long multibyte names could exceed file limits.</p><p class="correct">Name files with the exact relative nanosecond time and bound name components by bytes. Keep both frames for the incident record.</p><small>test_agent_results.py</small></article>
+<article data-group="data">
+<div class="severity High">High · data</div><h3>A mean could exceed the largest reading</h3>
+<p>The Python skill reported 1,152,921,504,606,847,232 for 16 ticks whose maximum was 1,152,921,504,606,847,135. Opposite signed limits also lost half a tick.</p><p class="correct">Use a shared streaming accumulator with an exact integer sum. The rounded mean is 1,152,921,504,606,847,128. The signed-limit pair averages −0.5.</p><small>test_stream_bucketed_minmax.py · hosts.py</small></article>
+<article data-group="data">
+<div class="severity Medium">Medium · data</div><h3>Window explanations could blame another topic</h3>
+<p>An unrelated group of bad channels could appear in the selected topic's explanation, potentially steering diagnosis toward the wrong sensor.</p><p class="correct">Filter grouped issues consistently across health and window results. Keep genuine recording-wide problems and leave the cache unchanged.</p><small>test_agent_results.py</small></article>
+<article data-group="client">
+<div class="severity High">High · client</div><h3>A short output budget could stall a client</h3>
+<p>One window produced 69,239 bytes on a 24,576-byte budget. A 2,048-byte summary with many undecodable channels could return no next topic.</p><p class="correct">Reserve room for progress. Keep identifiers intact and check final size after adding transport notes. An oversized write summary still identifies its output when the path fits.</p><small>test_agent_results.py · test_mcp_server.py</small></article>
+<article data-group="client">
+<div class="severity Medium">Medium · client</div><h3>Invalid calls could hide or replace settings</h3>
+<p>Repeated JSON keys silently replaced a value. An unknown description had no JSON error. A malformed invocation produced more than 54 KB.</p><p class="correct">Reject duplicate values, including nested sync settings. Return bounded, structured tool errors with a repair hint. Check the process status as well as stdout.</p><small>test_tool_discovery.py</small></article>
+<article data-group="client">
+<div class="severity Medium">Medium · client</div><h3>Tool discovery needed Python knowledge</h3>
+<p>A shell client saw type strings. It had to guess which lists, nullable arguments and required keys corresponded to the MCP schema.</p><p class="correct">Expose inputSchema while retaining arguments. Compare all 13 against live MCP discovery. Interpret units, valid options and cross-field constraints using descriptions.</p><small>replay.py · test_tool_discovery.py</small></article>
+<article data-group="skills">
+<div class="severity High">High · skills</div><h3>Installation could affect unrelated work</h3>
+<p>An invalid ownership marker risked removal of an unrelated folder. A skills-only update over a legacy installation could leave the old server registered on uninstall.</p><p class="correct">Require a valid ownership marker, preserve edits and check upgrades for four host layouts. Keep unrelated config intact on scoped removal.</p><small>test_agent_install.py</small></article>
+<article data-group="skills">
+<div class="severity Medium">Medium · skills</div><h3>A single workflow required manual setup</h3>
+<p>The native installer offered the whole bundle. The Python template could point at the wrong working folder. Source builds could stop solely on the version string.</p><p class="correct">List skills, preview a selection, install without server changes and remove one at a time. Resolve the script location and check capabilities on an unreleased build.</p><small>test_agent_install.py · test_skills.py · hosts.py</small></article>
+<article data-group="quality">
+<div class="severity High">High · quality</div><h3>A green command could mean failed quality</h3>
+<p>A folder with a failed recording produced exit 0 on run_qc. Treating command success as a CI gate would promote bad data.</p><p class="correct">Preserve the tool protocol. The new CI example checks the tool status and the passed field. For a single contract use --fail-on-violation.</p><small>test_skills.py · replay.py</small></article></div></section>
+<section id="agents"><span class="label">03 / Independent trials</span><h2>What a first-time user could finish</h2>
+<p>Four fresh agents worked in isolated folders. They saw the installed CLI and their inputs. The three skill trials also had local instructions or were asked to discover and install them. No agent received the expected answers or repository source.</p>
+<dl>
+<dt>Original #54 · CLI alone</dt><dd>Found the contract result, qualified the event across topics and checked all rows with PyArrow. Compared all 40 camera times. The script expects individual samples and would need paging for longer runs.</dd>
+<dt>Follow-up · Triage and dataset</dt><dd>Delivered the same correct incident times and gate decisions. Verified the full aligned artifact, export and original source timestamps. Its script also ran on a fresh follow-up build. The skill guidance now calls out anchor time and the separate quality decision.</dd>
+<dt>Follow-up · Custom messages and Python</dt><dd>Found and loaded the missing definition. Reproduced the speed statistics in chunks of two and three. Removed only custom-message guidance, retaining the Python skill and byte-identical Codex config. Its extra counter check exposed the numerical bug above. The updated installed template passed that check.</dd>
+<dt>Follow-up · CI gate</dt><dd>Installed only the CI skill for Claude Code. Built a gate with exit 0 for a passing run, 1 for the failing folder and 2 for a malformed contract. Flagged the exit-code trap, which now has a tested example.</dd>
+</dl>
+</section>
+<section id="adopt"><span class="label">04 / Use it in another project</span><h2>Choose the smallest integration you need</h2>
+<div class="grid"><div><h3>For a person adding a skill</h3>
+<pre>resurrector agent skills
+resurrector agent install --for codex --skill triage --skills-only --print
+resurrector agent install --for codex --skill triage --skills-only
+resurrector agent status --json -</pre>
+<p>Restart the host. Add <code>dataset</code>, <code>custom-messages</code>, <code>python</code> or <code>ci-gate</code> the same way. To undo the example, use <code>resurrector agent uninstall --for codex --skill triage</code>. Codex and Cursor share a project skills folder.</p></div>
+<div><h3>For a custom agent</h3>
+<pre>resurrector tool --list
+resurrector tool run_qc --describe
+resurrector tool run_qc --args '{"path":"line A","contract":"gate.json"}'</pre>
+<p>Use <code>inputSchema</code>, read the description, check <code>error</code>, then inspect <code>passed</code>. Follow truncation hints. Verify saved files. MCP clients can launch <code>resurrector mcp</code> and use <code>structuredContent</code>. Preserve 64-bit timestamps with an integer-safe JSON reader.</p></div></div>
+<p><strong>Permissions.</strong> Skills teach workflows. A connected server still exposes the complete catalog. The generated Codex configuration defaults to approving tools, including writes. Review roots, approvals, output folders and what the host sends to its model. Use an isolated workspace and avoid committing machine paths.</p>
+</section>
+<section id="limits"><span class="label">05 / What the evidence supports</span><h2>Scope and remaining uncertainty</h2>
+<ul>
+<li><strong>Baseline.</strong> The <a href="https://github.com/vikramnagashoka/rosbag-resurrector/pull/54">#54</a> review covers the merged stack at <a href="https://github.com/vikramnagashoka/rosbag-resurrector/commit/e113a23ced0237f45207015cd3033b4898180bc8">e113a23</a>, 557 changed files relative to main. The two scripted missions already passed there. Generic schema discovery and selective installation failed. Both now pass.</li>
+<li><strong>Host compatibility.</strong> A fresh wheel supplied three distinct configuration files for four hosts. The SDK launched each entry and verified 13 tools, five prompts and the gate result. Editor trust dialogs, automatic skill routing and hosted model behavior need separate checks.</li>
+<li><strong>Versioning.</strong> This checkout reports 0.9.0. The skills target a future 0.10.0 release. Install the reviewed checkout or its wheel. Plugin and registry installs can resolve a different build.</li>
+<li><strong>Output and scale.</strong> The default 24 KiB budget applies to one result's JSON. Attachments, duplicate protocol fields, tool definitions and saved artifacts have separate costs. Follow hints or export if individual samples do not fit. The small incident does not measure fleet throughput.</li>
+<li><strong>Evaluation.</strong> These are individual attempts with different inputs or guidance. They establish feasibility for this incident. Comparing quality, cost or speed requires repeated model runs on a fixed build. The prior 334-item audit used several levels of evidence. Its historical counts remain separate.</li>
+</ul>
+<h3>Reproduce from a development checkout</h3>
+<pre>PYTHONPATH="$PWD" python -m pytest -q bench/agent_workflows/replay.py
+python bench/agent_workflows/recordings.py "$(mktemp -d)"</pre>
+<p>See <a href="README.md">the procedure and blind prompt</a>, <a href="recordings.py">generator</a>, <a href="replay.py">transport checks</a> and <a href="hosts.py">wheel and host checks</a>. Run the host check outside the source checkout in an environment containing the installed wheel.</p>
+</section></main>
+<footer class="wrap">Resurrector · Robotics workflow review · Local artifacts only</footer>
+<script>
+const cards = Array.from(document.querySelectorAll('article'));
+const filters = Array.from(document.querySelectorAll('button[data-filter]'));
+for (const button of filters) button.addEventListener('click', () => {
+  for (const other of filters) other.setAttribute('aria-pressed', String(other === button));
+  for (const card of cards) card.hidden = button.dataset.filter !== 'all' && card.dataset.group !== button.dataset.filter;
+  document.querySelector('output').textContent = cards.filter(c => !c.hidden).length + ' findings';
+});
+</script>
+</body>
+</html>
