@@ -1,12 +1,15 @@
 """A generic client can discover a tool and safely replay its arguments."""
 
+import asyncio
 import json
 
 import pytest
 from mcap_ros2.writer import Writer
+from mcp import Client
 from typer.testing import CliRunner
 
 from resurrector.agent import tools
+from resurrector.agent.server import build_server
 from resurrector.cli.main import app
 
 
@@ -25,6 +28,7 @@ def wheel(tmp_path, monkeypatch):
         for i in range(100):
             t = 1_780_000_000_000_000_123 + i * 100_000_000
             w.write_message("/wheel", encoder, {"data": i}, log_time=t, publish_time=t)
+            w.write_message("/arm", encoder, {"data": i}, log_time=t, publish_time=t)
     return "wheel.mcap"
 
 
@@ -73,6 +77,79 @@ def test_contract_path_named_null_does_not_turn_off_the_gate(wheel, tmp_path):
     assert not tool("run_qc", "--args", json.dumps(args))["passed"]
     assert not tools.call("run_qc", args)["passed"]
     assert tool("run_qc", "--args", '{"contract":null}', "--path", wheel)["passed"]
+
+
+def over_mcp(name, args):
+    async def go():
+        async with Client(build_server("out")) as client:
+            return (await client.call_tool(name, args)).structured_content
+    return asyncio.run(go())
+
+
+#: One valid call per tool, to change one argument of.
+CALLS = {
+    "bag_summary": {}, "compare_bags": {}, "find_bags": {}, "health_check": {}, "load_definitions": {},
+    "run_qc": {"path": "wheel.mcap"}, "explain_window": {"start": 0, "end": 1}, "export": {"topics": ["/wheel"]},
+    "find_events": {"topic": "/wheel", "where": "data > 3"}, "get_frame": {"topic": "/wheel", "time_sec": 1},
+    "read_series": {"topic": "/wheel", "fields": ["data"]}, "topic_stats": {"topic": "/wheel"},
+    "sync_topics": {"topics": ["/wheel", "/arm"]},
+}
+ARGUMENTS = [(name, arg) for name, spec in sorted(tools.REGISTRY.items()) for arg in tools.param_types(spec.fn)]
+
+
+def by_every_route(name, arg, text):
+    """The call with ``arg`` set to ``text``, as a flag, in --args, over MCP and from Python."""
+    given = {"a": "wheel.mcap", "b": "wheel.mcap"} if name == "compare_bags" else {"bag": "wheel.mcap"}
+    args = {**{k: v for k, v in given.items() if k in tools.param_types(tools.REGISTRY[name].fn)}, **CALLS[name]}
+    args.pop(arg, None)
+    runner = CliRunner()
+    argv = ["tool", name, "--args"]
+    yield "flag", json.loads(runner.invoke(app, [*argv, json.dumps(args), f"--{arg.replace('_', '-')}", text]).stdout)
+    args[arg] = text
+    yield "--args", json.loads(runner.invoke(app, [*argv, json.dumps(args)]).stdout)
+    yield "mcp", over_mcp(name, args)
+    yield "python", tools.call(name, args)
+
+
+@pytest.mark.parametrize("name,arg", ARGUMENTS)
+def test_text_that_reads_as_nothing_is_not_an_argument_left_out(name, arg, wheel):
+    """`--topics null` exported every topic, `--anchor null` synced to another one, and
+    `find_bags --path null` listed the default folder. `jq -r` prints null for a missing key."""
+    for route, result in by_every_route(name, arg, "null"):
+        if (name, arg) == ("find_bags", "query"):
+            assert result["bags_total"] == 0, route  # a search for "null" (the temp folder is named after this test)
+        else:
+            assert result["error"]["code"] in ("not_found", "invalid_arguments", "bad_expression"), (route, result)
+
+
+@pytest.mark.parametrize("name,arg", [(n, a) for n, a in ARGUMENTS if a in ("topics", "fields")])
+def test_a_list_sent_as_text_is_that_list(name, arg, wheel):
+    """Some MCP hosts send lists as JSON text. sync_topics and read_series, where the list is required, refused it."""
+    text = json.dumps(["data"] if arg == "fields" else ["/wheel", "/arm"])
+    for route, result in by_every_route(name, arg, text):
+        assert "error" not in result, (route, result)
+
+
+@pytest.mark.parametrize("text,value", [
+    ("2026", "2026"), ("true", "true"), ("[1]", "[1]"), ('"a"', '"a"')])
+def test_text_is_kept_where_the_argument_takes_text(text, value):
+    assert tools.from_text((str, type(None)), text) == value
+
+
+@pytest.mark.parametrize("accepts,text,value", [
+    ((float, str, type(None)), "7.5", 7.5), ((float, str, type(None)), "no limit", "no limit"),
+    ((float, str, type(None)), "true", "true"), ((int,), "5", 5), ((int,), "5.5", 5.5), ((bool,), "false", False),
+    ((bool,), "1", "1"), ((list[str],), '["/a"]', ["/a"]), ((list[str], type(None)), '{"a": 1}', '{"a": 1}'),
+    ((dict[str, object], type(None)), '{"a": null}', {"a": None}),
+    pytest.param((dict[str, object],), "[" * 9000, "[" * 9000, id="nested too deep")])
+def test_text_is_read_as_the_type_the_argument_takes(accepts, text, value):
+    read = tools.from_text(accepts, text)
+    assert read == value and type(read) is type(value)
+
+
+def test_a_setting_repeated_inside_sync_is_refused_by_every_route(wheel):
+    for route, result in by_every_route("export", "sync", '{"method":"nearest","method":"interpolate"}'):
+        assert "Repeated argument 'method'" in result["error"]["message"], (route, result)
 
 
 def test_combine_distinct_flags_with_json_and_keep_a_one_item_list(wheel):

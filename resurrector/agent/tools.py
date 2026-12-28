@@ -54,6 +54,8 @@ import sys
 import threading
 import time
 import traceback
+import types
+import typing
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -790,11 +792,55 @@ class CoreNotes(_CoreWarnings):
         ]
 
 
+def param_types(fn: Callable) -> dict[str, tuple]:
+    """The types each of ``fn``'s parameters takes: ``list[str] | None`` is two."""
+    return {
+        name: typing.get_args(tp) if typing.get_origin(tp) in (typing.Union, types.UnionType) else (tp,)
+        for name, tp in typing.get_type_hints(fn).items() if name != "return"
+    }
+
+
+def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object's pairs as a dict. A repeated key would silently replace a setting, even inside sync."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Repeated argument {key!r}")
+        result[key] = value
+    return result
+
+
+def from_text(accepts: tuple, text: str) -> Any:
+    """What ``text`` means for a parameter that takes the types ``accepts``: the number, true/false, list
+    or object it spells where the parameter takes one, else the text as it came.
+
+    So ``null``, ``2026`` and ``[1]`` can name a folder, and ``null`` is never "not given": read that way,
+    a ``topics`` of ``null`` exported every topic. A command-line flag is always text, and some MCP hosts
+    send lists and objects as text.
+    """
+    kinds = {typing.get_origin(t) or t for t in accepts} & {int, float, bool, list, dict}
+    if not kinds:
+        return text
+    try:
+        value = json.loads(text, object_pairs_hook=unique_keys)
+    except (json.JSONDecodeError, RecursionError):
+        return text
+    if type(value) in (int, float):
+        return value if kinds & {int, float} else text
+    return value if type(value) in kinds else text
+
+
 def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
-    """``args`` without the nulls that stand for an argument's default, which many hosts send for each one
-    they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed.
-    So is ``true`` for a number, which pydantic reads as 1."""
+    """``args`` as the tool takes them: text read by :func:`from_text`, and without the nulls that stand for
+    an argument's default, which many hosts send for each one they leave out. An empty text is refused:
+    ``run_qc`` with ``contract=""`` checked no contract, and passed. So is ``true`` for a number, which
+    pydantic reads as 1."""
     params = inspect.signature(spec.fn).parameters
+    accepts = param_types(spec.fn)
+    try:
+        args = {k: from_text(accepts[k], v) if isinstance(v, str) and k in accepts else v for k, v in args.items()}
+    except ValueError as e:
+        raise ToolError("invalid_arguments", f"{e}.", hint=_arguments_hint()) from None
     for name, value in args.items():
         if value == "" and name in params and params[name].default != "":
             needed = params[name].default is inspect.Parameter.empty
