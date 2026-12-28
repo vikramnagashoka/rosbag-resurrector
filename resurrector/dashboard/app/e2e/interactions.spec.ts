@@ -19,6 +19,7 @@ import {
 import { quoteArg, type CliShell } from '../src/lib/cliCommand'
 import { axeFindings } from './axe'
 import { CAMERA, mockFrameSearch } from './frameSearchMock'
+import { scenePath } from './knownBag'
 
 // Behavioural tests for interactions that screenshot diffs can't
 // reliably capture (clicks, state changes, WebGL canvas content,
@@ -249,7 +250,8 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     // breaking — a blank notebook must be attachable by uploading a file,
     // not only by picking an already-indexed bag.
     const bags = await request.get('/api/bags').then(r => r.json())
-    const bagPath = bags[0].path as string   // a real bag file on this machine
+    // Upload the same seed regardless of index order or prior uploads.
+    const bagPath = scenePath(bags)
 
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })

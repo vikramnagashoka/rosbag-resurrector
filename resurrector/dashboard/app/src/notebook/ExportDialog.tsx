@@ -9,7 +9,8 @@ import SyncSettings from '../components/SyncSettings'
 import { SYNC_DEFAULTS } from '../lib/syncSettings'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
-import { useExport, useExportDirectory, useTicked } from '../lib/useExport'
+import { useExport, useExportFolder, useTicked } from '../lib/useExport'
+import { useSteady } from '../lib/useSystemPaths'
 import CopyCommand from './CopyCommand'
 import {
   LEROBOT_DEFAULT_FPS,
@@ -68,8 +69,9 @@ export default function ExportDialog({
   const [sync, setSync] = useState(false)
   const [settings, setSettings] = useState(SYNC_DEFAULTS)
   const [downsampleHz, setDownsampleHz] = useState('')
-  const directory = useExportDirectory(bagId)
-  const outputDir = directory.value
+  const { shown: folder, hold } = useSteady(useExportFolder(bagId))
+  const [typedDir, setTypedDir] = useState<string | null>(null)
+  const outputDir = typedDir ?? folder
   const noFolder = !outputDir.trim()
   const { run, exporting, result, problem } = useExport(
     overwrite => api.exportBag(bagId, {
@@ -242,7 +244,9 @@ export default function ExportDialog({
           <label htmlFor={folderId}>Output directory</label>
           <input
             id={folderId}
-            {...directory}
+            value={outputDir}
+            {...hold}
+            onChange={e => setTypedDir(e.target.value)}
             aria-invalid={noFolder || undefined}
             aria-describedby={noFolder ? folderNoteId : undefined}
           />

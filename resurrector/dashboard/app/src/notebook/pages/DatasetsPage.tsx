@@ -112,7 +112,7 @@ export default function DatasetsPage() {
 
               <label className="nb-ds-exportrow">
                 <span>Export output dir</span>
-                <input className="nb-scan-input" value={ds.exportPath} onChange={e => ds.setExportPath(e.target.value)} />
+                <input className="nb-scan-input" value={ds.exportPath} {...ds.holdExportPath} onChange={e => ds.setExportPath(e.target.value)} />
               </label>
 
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

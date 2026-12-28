@@ -20,7 +20,7 @@ input,select{font:inherit;border-radius:7px;background:#fff;color:inherit;paddin
 </style></head>
 <body><main><nav><div>Rosbag Resurrector &nbsp; / &nbsp; Engineering review</div><a href="comparison.csv">Results CSV</a></nav>
 <h1>Can we trust the recording?</h1>
-<p class="lead">The same 26 checks failed on <a href="https://github.com/vikramnagashoka/rosbag-resurrector/pull/55">PR #55</a> at <code>e1ac14c</code> and <code>e6f17a8</code>. PR #56 incorporates both revisions and fixes those failures. Fresh recordings exercise analysis, synchronization and export.</p>
+<p class="lead">The same 26 checks failed on <a href="https://github.com/vikramnagashoka/rosbag-resurrector/pull/55">PR #55</a> at <code>e1ac14c</code>, <code>e6f17a8</code> and <code>9aa7035</code>. PR #56 incorporates these changes and fixes those failures. Fresh recordings exercise analysis, synchronization and export.</p>
 <div class="score"><div><strong>10 / 36</strong>Passed on #55</div><div><strong>36 / 36</strong>Passed after fixes</div><div><strong>3 / 3</strong>Offline writer checks</div></div>
 <aside class="update">
 <b>Second review &nbsp; / &nbsp; 27 December 2026</b>
@@ -35,6 +35,8 @@ input,select{font:inherit;border-radius:7px;background:#fff;color:inherit;paddin
 <dt>Training data</dt><dd>Topics that differed only by case could swap LeRobot features or move RLDS actions into observations. Episode order and optional fields now preserve the assigned columns. Skipping an undecodable action also removes it from the exported action list. A 1.5 s NumPy duration stays 1.5 s when saved.</dd>
 <dt>Dashboard exports</dt><dd>A delayed overwrite warning could apply to a different destination. Both interfaces now discard stale responses. Repeated legacy topic lists receive an error with guidance on exact selection. Small chart budgets retain extrema where possible.</dd>
 </dl>
+<h3>One more dashboard change · <code>9aa7035</code></h3>
+<p>PR #55 now waits until the operator leaves a focused field before updating the suggested destination. In both dataset views, the old <strong>Overwrite</strong> offer could then apply to the newly displayed folder. PR #56 retires the offer when the folder changes. Two tests reproduce the sequence, including the moment focus leaves the field. The five upstream tests for keeping text steady while editing also pass.</p>
 </aside>
 <h2>Original 36 checks</h2><p>18 findings needed changes. Three controls track behavior that #55 already got right. Expand a finding for individual results.</p>
 <form onsubmit="return false"><input id="filter" type="search" placeholder="Search tests or findings" aria-label="Search tests or findings"><select aria-label="Outcome" id="outcome"><option value="">All findings</option><option>Fixed</option><option>Control</option></select><output id="count" aria-live="polite">21 findings</output></form>

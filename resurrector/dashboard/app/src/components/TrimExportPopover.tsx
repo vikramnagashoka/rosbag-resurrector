@@ -10,7 +10,7 @@ import { hoverDigits, timeDigits } from '../lib/format'
 import { NO_FOLDER } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
-import { useSystemPaths } from '../lib/useSystemPaths'
+import { useSteady, useSystemPaths } from '../lib/useSystemPaths'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 import { NumberField } from './NumberField'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
@@ -118,7 +118,8 @@ export default function TrimExportPopover({
     ending)
   // Null until the path is edited: the suggestion follows the form.
   const [typedPath, setTypedPath] = useState<string | null>(null)
-  const outputPath = typedPath ?? suggested
+  const { shown, hold } = useSteady(suggested)
+  const outputPath = typedPath ?? shown
   useEffect(() => { setTypedPath(p => p && fitPath(p, ending)) }, [ending])
 
   const { run, exporting, result, problem } = useExport(
@@ -236,7 +237,8 @@ export default function TrimExportPopover({
             type="text"
             value={outputPath}
             onChange={e => setTypedPath(e.target.value)}
-            onBlur={() => setTypedPath(p => p && fitPath(p, ending))}
+            onFocus={hold.onFocus}
+            onBlur={() => { hold.onBlur(); setTypedPath(p => p && fitPath(p, ending)) }}
             placeholder={suggested}
             style={{ ...inputStyle, width: '100%', marginTop: 4 }}
           />

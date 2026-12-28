@@ -1,6 +1,12 @@
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { expect, type APIRequestContext } from '@playwright/test'
+
+export function scenePath(bags: { path: string }[]): string {
+  const scenes = bags.filter(b => basename(b.path) === 'scene_demo.mcap' && !/[/\\]uploads[/\\]/.test(b.path))
+  expect(scenes, 'one seeded scene, excluding uploaded copies').toHaveLength(1)
+  return scenes[0].path
+}
 
 // The bag whose values say when they were recorded: /ramp's value is its
 // time in seconds, /late_ramp is the same from 8 s on. See
@@ -11,9 +17,8 @@ import { expect, type APIRequestContext } from '@playwright/test'
 // visual.spec.ts, whose baselines show the list of bags.
 export async function knownBag(request: APIRequestContext): Promise<{ id: number; root: string }> {
   const bags = await (await request.get('/api/bags')).json() as { id: number; path: string }[]
-  const scene = bags.find(b => b.path.endsWith('/scene_demo.mcap') && !b.path.includes('/uploads/'))!
-  const root = dirname(scene.path)
-  const known = bags.find(b => b.path.endsWith('/known_values.mcap'))
+  const root = dirname(scenePath(bags))
+  const known = bags.find(b => basename(b.path) === 'known_values.mcap')
   if (known) return { id: known.id, root }
   const uploaded = await request.post('/api/bags/upload?filename=known_values.mcap', {
     data: readFileSync(join(root, 'known_values.fixture')),

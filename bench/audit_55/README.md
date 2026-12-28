@@ -1,8 +1,8 @@
 # Replaying the PR #55 review
 
-Open [index.html](index.html) locally for the reasons behind the fixes. [comparison.csv](comparison.csv) compares [PR #55 at e1ac14c](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e1ac14c180b371659f1156597ef1c16a741fc308), [the next 54 commits through e6f17a8](https://github.com/vikramnagashoka/rosbag-resurrector/compare/e1ac14c...e6f17a8) and PR #56 with those changes incorporated.
+Open [index.html](index.html) locally for the reasons behind the fixes. [comparison.csv](comparison.csv) compares [PR #55 at e1ac14c](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e1ac14c180b371659f1156597ef1c16a741fc308), [the next 54 commits through e6f17a8](https://github.com/vikramnagashoka/rosbag-resurrector/compare/e1ac14c...e6f17a8), the dashboard follow-up at `9aa7035` and PR #56 with those changes incorporated.
 
-Of 36 targeted checks, the same 10 passed on both revisions of #55 and 36 passed on the follow-up. Several cases cover the same finding. The optional writer repeats three scenarios on disk. These checks target specific failure modes and cannot estimate a failure rate for real deployments.
+Of 36 targeted checks, the same 10 passed on all three revisions of #55 and 36 passed on the follow-up. Several cases cover the same finding. The optional writer repeats three scenarios on disk. These checks target specific failure modes and cannot estimate a failure rate for real deployments.
 
 ## Run on fresh recordings
 
@@ -36,6 +36,8 @@ python -m pytest -q tests/test_missing_file.py tests/test_same_size_and_time.py 
 ```
 
 ## Browser checks
+
+The next [dashboard commit on #55](https://github.com/vikramnagashoka/rosbag-resurrector/commit/9aa70355b755e3a45edb812d39ad2eb9fec3dbf9) delays folder suggestions until the input loses focus. On both dataset pages an earlier overwrite offer could then stay visible for the newly suggested directory. The two regression cases in `src/exportFailures.test.tsx` verify that changing the suggestion on blur also removes the old offer. The five focus cases in `src/lib/suggestedPath.test.tsx` cover both export dialogs, trim and both dataset pages. Run `npm test -- src/exportFailures.test.tsx src/lib/suggestedPath.test.tsx` from `resurrector/dashboard/app`.
 
 Run `npm run e2e:behavioural` from `resurrector/dashboard/app` after the dashboard build. The classic and notebook dialogs must preserve the operator's edits when a suggested directory arrives late. The wide-topic test selects 45 fields and checks that the first 40 charts occupy separate rows. A fixed gap previously consumed an entire row at 25 or more panels, making several signals appear on top of one another. The overview ribbon has its own chart and is excluded from this count.
 

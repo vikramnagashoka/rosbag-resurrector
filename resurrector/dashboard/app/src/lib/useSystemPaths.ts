@@ -25,6 +25,14 @@ export function joinPath(dir: string, name: string): string {
   return `${dir.replace(/[/\\]$/, '')}${sep}${name}`
 }
 
+// A suggested path that stays as it is while its field has the focus. One that
+// arrived then took the selection away: what was typed over the old path ended
+// up behind the new one.
+export function useSteady(suggested: string) {
+  const [held, setHeld] = useState<string | null>(null)
+  return { shown: held ?? suggested, hold: { onFocus: () => setHeld(suggested), onBlur: () => setHeld(null) } }
+}
+
 // "./export" beside the dashboard, or the same name in a folder it may write
 // when that one isn't allowed.
 export function suggestedFolder(paths: SystemPaths | null, name: string): string {

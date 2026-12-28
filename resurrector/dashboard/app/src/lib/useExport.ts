@@ -1,4 +1,4 @@
-import { type ChangeEvent, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api, bagLabel, Bag, isOutputInUse, type ExportLeftovers } from '../api'
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
@@ -85,18 +85,4 @@ export function useExportFolder(bagId: number): string {
     return () => { live = false }
   }, [bagId])
   return suggestedFolder(paths, folder)
-}
-
-// A suggestion can arrive between selecting the text and replacing it.
-// Hold the value steady during editing. On blur, keep any explicit edit.
-export function useExportDirectory(bagId: number) {
-  const suggestion = useExportFolder(bagId)
-  const [focused, setFocused] = useState<string | null>(null)
-  const [typed, setTyped] = useState<string | null>(null)
-  return {
-    value: typed ?? focused ?? suggestion,
-    onFocus: () => setFocused(suggestion),
-    onBlur: () => setFocused(null),
-    onChange: (e: ChangeEvent<HTMLInputElement>) => setTyped(e.currentTarget.value),
-  }
 }
