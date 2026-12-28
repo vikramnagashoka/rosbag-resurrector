@@ -226,6 +226,25 @@ class TestAllExportsExtra:
             assert bool(applicable) == expected, (minor, system, machine)
             assert len(applicable) <= 1, (minor, system, machine)  # never two ranges at once
 
+    def test_tensorflow_numpy_guard_only_applies_to_the_affected_extra(self):
+        """TF 2.22.1 cannot decorate numpy.issubdtype in NumPy 2.6.
+        A Zarr-only installation must still be free to use that NumPy.
+        """
+        from packaging.markers import default_environment
+
+        requirements = _all_exports_requirements()
+        for minor, (system, machine) in itertools.product(range(10, 15), [
+            ("Linux", "x86_64"), ("Linux", "aarch64"), ("Darwin", "arm64"), ("Darwin", "x86_64"),
+            ("Windows", "AMD64"), ("Windows", "x86_64"), ("Windows", "ARM64"), ("Linux", "ppc64le"),
+        ]):
+            env = default_environment() | dict(python_version=f"3.{minor}", python_full_version=f"3.{minor}.0",
+                                               platform_system=system, platform_machine=machine)
+            active = [r for r in requirements if r.marker is None or r.marker.evaluate(env)]
+            modern_tf = any(r.name == "tensorflow" and "2.22.1" in r.specifier for r in active)
+            constraints = [r.specifier for r in active if r.name == "numpy"]
+            assert all("2.5.5" in spec for spec in constraints)
+            assert any("2.6.0" not in spec for spec in constraints) == modern_tf, (minor, system, machine)
+
     def test_no_prerelease_only_python_is_admitted(self):
         """tensorflow 2.21 (latest stable) ships cp310-cp313. On 3.14 pip
         would silently fall back to a release candidate, so 3.14 stays out

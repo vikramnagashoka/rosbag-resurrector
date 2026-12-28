@@ -138,7 +138,7 @@ resurrector tool run_qc --describe
 resurrector tool run_qc --args '{"path":"runs","contract":"gate.json"}'
 ```
 
-Use `inputSchema` for arguments and `description` for semantics. Supply a single JSON object and parse stdout. On a tool error, inspect `error.code` and `error.hint`. A successful call can return `passed: false`. Require `passed` to be true to accept a recording. For MCP, launch `resurrector mcp`, discover with `tools/list` and read `structuredContent` from `tools/call`. Use absolute paths when the server starts in a different directory. See the [end-to-end example and evaluation](bench/agent_workflows/README.md) for a quality gate, incident evidence and a verified Parquet export.
+Use `inputSchema` for arguments and `description` for semantics. Supply a single JSON object and parse stdout. On a tool error, inspect `error.code` and `error.hint`. A successful call can return `passed: false`. Require `passed` to be true to accept a recording. For MCP, launch `resurrector mcp`, discover with `tools/list` and read `structuredContent` from `tools/call`. Use absolute paths when the server starts in a different directory. See the [end-to-end example and evaluation](https://github.com/vikramnagashoka/rosbag-resurrector/blob/fe47198fc41cb3dec3a70341e7096ec91a812f2f/bench/agent_workflows/README.md) for a quality gate, incident evidence and a verified Parquet export.
 
 ### Set up the whole integration
 
