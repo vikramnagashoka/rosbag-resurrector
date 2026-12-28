@@ -22,7 +22,7 @@ from httpx import ASGITransport, AsyncClient
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.scene import (
-    MARKER_TYPES, Marker, parse_marker, parse_marker_array,
+    parse_marker, parse_marker_array,
 )
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag

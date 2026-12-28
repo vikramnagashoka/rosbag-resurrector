@@ -12,13 +12,13 @@ from __future__ import annotations
 import errno
 import os
 import shlex
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from resurrector.core.bag_text import sec_text
 from resurrector.core.invocation import command_line
-from resurrector.core.topic_names import comma_note
+from resurrector.core.topic_names import comma_note, not_synced
 
 
 class ResurrectorError(Exception):
@@ -200,23 +200,49 @@ class TopicNotFoundError(ResurrectorError, KeyError, ValueError):
         return self.message
 
 
+class AnchorNotSyncedError(ResurrectorError, KeyError, ValueError):
+    """The anchor of a sync isn't one of the topics synced to it.
+
+    A ``KeyError`` (what ``bf.sync`` raised for it) and a ``ValueError``
+    (what an export did).
+    """
+
+    def __init__(self, anchor: str, topics: Iterable[str]):
+        self.anchor = anchor
+        self.topics = list(dict.fromkeys(topics))
+        self.message = not_synced(anchor, self.topics)
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        # KeyError's own __str__ would quote the whole message.
+        return self.message
+
+
 class EmptyExportError(ResurrectorError, ValueError):
     """Every topic selected for an export has no messages (in the bag, or
     in the exported time range), so no file was written.
 
     A topic with no messages is skipped (with a warning) when other topics
     have data; this is raised only when nothing at all could be written,
-    instead of reporting a successful export of nothing.
+    instead of reporting a successful export of nothing. ``anchor`` is the
+    topic without a message when the others of a synced table have some, and
+    ``outcome`` what didn't happen.
     """
 
-    def __init__(self, topics: list[str], bag: str | os.PathLike):
+    def __init__(self, topics: list[str], bag: str | os.PathLike, anchor: str | None = None,
+                 outcome: str = "no file was written"):
         self.topics = list(topics)
         self.bag = bag
+        self.anchor = anchor
         names = ", ".join(repr(t) for t in self.topics)
+        name = os.path.basename(os.fspath(bag))
         self.message = (
-            f"No messages to export from {os.path.basename(os.fspath(bag))}: "
+            f"No messages to export from {name}: "
             f"{names} {'has' if len(self.topics) == 1 else 'have'} none in the "
-            f"exported range, so no file was written."
+            f"exported range, so {outcome}."
+        ) if anchor is None else (
+            f"No rows to export from {name}: each one is a message on the anchor, and "
+            f"{anchor!r} has none in the exported range, so {outcome}. Choose another anchor."
         )
         super().__init__(self.message)
 
@@ -343,27 +369,55 @@ class EpisodeTooLargeError(ResurrectorError, ValueError):
         )
 
 
+class NotAnActionError(ResurrectorError, ValueError):
+    """An action topic of a LeRobot or RLDS dataset with data that an action
+    has no place for (pixels, points, a trajectory), so that the action would
+    be what else is in the message, or nothing.
+
+    ``topics`` is ``{topic: what's wrong with it}`` and ``why`` all of that,
+    without the way out. ``nothing_left`` is whether none of them has
+    anything for the action. ``option`` exports them all the same.
+    """
+
+    def __init__(self, topics: Mapping[str, str], option: str, nothing_left: bool = False):
+        self.topics = dict(topics)
+        self.option = option
+        self.nothing_left = nothing_left
+        self.why = " ".join([*self.topics.values(), "The action should be the command the robot was given, such as joint "
+                             "targets or a velocity: choose a topic that has it as single numbers."])
+        super().__init__(f"{self.why} {self.way_out(f'use {option}')}")
+
+    def way_out(self, how: str) -> str:
+        """How to export them all the same, where ``how`` does it."""
+        if self.nothing_left:
+            return f"To export it anyway, {how}."
+        return f"If what is left is that command, or you want it anyway, {how}."
+
+
 class EpisodeMismatchError(ResurrectorError, ValueError):
     """Bags that can't be episodes of one LeRobot dataset, which gives
-    every episode the same fields and image sizes.
+    every episode the same fields and image sizes; or, with ``splits``, the
+    splits of one bag, where a policy trained on one can't take another.
 
     ``differences`` pairs each bag that isn't like ``first`` with what
     differs; ``same`` is the topics that are alike in every bag.
     """
 
-    def __init__(self, first: str, differences: list[tuple[str, list[str]]], same: list[str]):
+    def __init__(self, first: str, differences: list[tuple[str, list[str]]], same: list[str], splits: bool = False):
         self.first = first
         self.differences = differences
         self.same = same
         shown = "; ".join(f"{bag} {', '.join(said)}" for bag, said in differences[:5])
         if len(differences) > 5:
-            shown += f"; {len(differences) - 5} more bags differ too"
+            shown += f"; {len(differences) - 5} more {'splits' if splits else 'bags'} differ too"
+        rule = ("A policy trained on one split of a LeRobot export can only run on another with the same fields and "
+                "image sizes" if splits else "Every episode of a LeRobot dataset has the same fields and image sizes")
         super().__init__(
-            f"Every episode of a LeRobot dataset has the same fields and image sizes. Compared with {first}, "
-            f"{shown}. Nothing was exported. " + (
-                f"To use these bags together, take only the topics that are alike in all of them: "
-                f"{' '.join(f'-t {t}' for t in same)} (topics=[...] in Python)."
-                if same else "No topic is alike in all of them, so export them as separate datasets."
+            f"{rule}. Compared with {first}, {shown}. Nothing was exported. " + (
+                f"To {'split this bag' if splits else 'use these bags together'}, take only the topics that are alike "
+                f"in all of them: {' '.join(f'-t {t}' for t in same)} (topics=[...] in Python)."
+                if same else "No topic is alike in all of them, so export " + (
+                    "the bag without a split." if splits else "them as separate datasets.")
             )
         )
 
@@ -376,8 +430,34 @@ class UndecodableTopic:
     message_type: str
     reason: str
     # Whether loading .msg definitions could help: not when the messages
-    # aren't ROS 2's serialization at all.
+    # aren't ROS 2's serialization at all, or their type isn't known.
     loadable: bool = True
+    # The bag's definition of it was in a part that is damaged.
+    damaged: bool = False
+
+
+COPY_AGAIN = "Copy the bag again from where it was recorded if you can."
+
+
+def went_without(topics: Sequence[UndecodableTopic], of: str = "") -> str:
+    """What an export or a playback says of the topics it goes on without; ``of`` names the bag."""
+    said = f"Left out {', '.join(sorted(t.topic for t in topics))}{of and f' of {of}'}: the message type can't be decoded"
+    if why := "; ".join(dict.fromkeys(t.reason for t in topics if t.damaged)):
+        return f"{said}; {why}. {COPY_AGAIN}"
+    return f"{said}. The health checks still cover {'it' if len(topics) == 1 else 'them'}."
+
+
+def before_an_export(topics: Sequence[UndecodableTopic]) -> str:
+    """What helps before an export that needs these topics, as the start of a sentence that ends in another way out."""
+    helps = [*([COPY_AGAIN[:-1]] if any(t.damaged for t in topics) else []),
+             *(["Load their message definitions before it"] if any(t.loadable for t in topics) else [])]
+    return f"{'. '.join(helps)}, or make" if helps else "No definitions can help with that: make"
+
+
+def anchor_problem(t: UndecodableTopic) -> str:
+    """Why a sync can't take the topic ``t`` as its anchor."""
+    return (f"The anchor {t.topic} can't be decoded ({t.message_type}: {t.reason}), so it can't set the rows of "
+            f"the synced table.")
 
 
 class UndecodableTopicError(ResurrectorError, ValueError):
@@ -393,10 +473,13 @@ class UndecodableTopicError(ResurrectorError, ValueError):
     Attributes
     ----------
     topics : list[UndecodableTopic]
+    anchor : str | None
+        The sync's anchor when that is the topic, which no export can leave out.
     """
 
-    def __init__(self, topics: list[UndecodableTopic], export: bool = False):
+    def __init__(self, topics: list[UndecodableTopic], export: bool = False, anchor: str | None = None):
         self.topics = list(topics)
+        self.anchor = anchor
         n = len(self.topics)
         width = max(len(t.topic) for t in self.topics) if self.topics else 0
         lines = [
@@ -405,23 +488,29 @@ class UndecodableTopicError(ResurrectorError, ValueError):
             f"fields can't be read:"
         ]
         lines += [f"  {t.topic:<{width}}  {t.message_type}: {t.reason}" for t in self.topics]
+        if anchor is not None:
+            lines = [anchor_problem(t) for t in self.topics]
         it = "it" if n == 1 else "them"
-        other = "Or"
+        other, covers = "Or", f"; health_report() still covers {it}"
+        if damaged := any(t.damaged for t in self.topics):
+            lines.append(COPY_AGAIN)
+            covers = ""  # it raises
         if any(t.loadable for t in self.topics):
             lines.append(
                 "Load the message definitions with resurrector.load_decoders(path): a "
                 "folder of .msg files (your ROS workspace or an installed share/ "
                 "folder), or a Python file that calls register_decoder."
             )
-        else:
+        elif not damaged:
             other = "No definitions can help with that:"
-        if export:
+        if anchor is not None:
+            lines.append(f"{other} choose another anchor.")
+        elif export:
             lines.append(
-                f"{other} pass skip_undecodable=True to export the other topics; "
-                f"health_report() still covers {it}."
+                f"{other} pass skip_undecodable=True to export the other topics{covers}."
             )
         else:
-            lines.append(f"{other} leave {it} out; health_report() still covers {it}.")
+            lines.append(f"{other} leave {it} out{covers}.")
         self.message = "\n".join(lines)
         super().__init__(self.message)
 
@@ -451,12 +540,9 @@ class DecodeFailedError(ResurrectorError, ValueError):
 
 
 class SyncBufferExceededError(ResurrectorError):
-    """Raised when a streaming sync buffer fills up.
-
-    Happens when a non-anchor topic produces more than
-    ``max_buffer_messages`` samples within the lookahead window — a
-    likely sign of a pathological rate mismatch between the anchor
-    topic and this one.
+    """Raised when a streaming sync with ``out_of_order="reorder"`` holds
+    back more than ``max_buffer_messages`` samples of a topic to sort them.
+    Matching needs two per topic, so nothing else fills a buffer.
     """
 
     def __init__(
@@ -470,8 +556,7 @@ class SyncBufferExceededError(ResurrectorError):
         self.buffer_size = buffer_size
         self.max_buffer_messages = max_buffer_messages
         suggestion = suggestion or (
-            "Pick an anchor topic with a closer publication rate, "
-            "or raise max_buffer_messages= if the rate mismatch is intentional."
+            "Lower max_lateness_ms=, or raise max_buffer_messages=."
         )
         super().__init__(
             f"Sync buffer for topic {topic_name!r} hit "
@@ -864,7 +949,7 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
     ):
         # Imported here: export and sync import this module.
         from resurrector.core.export import EXPORT_FORMATS
-        from resurrector.core.sync import SYNC_METHODS
+        from resurrector.core.sync import unknown_method
 
         self.missing_bags = list(missing_bags or [])
         self.export_format = export_format
@@ -878,8 +963,7 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
             parts.append(f"Unknown export format '{export_format}'; "
                          f"choose one of: {', '.join(EXPORT_FORMATS)}.")
         if sync_method is not None:
-            parts.append(f"Unknown sync method '{sync_method}'; "
-                         f"choose one of: {', '.join(SYNC_METHODS)}.")
+            parts.append(unknown_method(sync_method))
         for bag, topics, available in self.unknown_topics:
             parts.append(f"{os.path.basename(bag)} has no {', '.join(topics)}. "
                          f"Topics in it: {', '.join(available) or 'none'}.{comma_note(topics, available)}")
@@ -1006,7 +1090,13 @@ class UnreadableBagError(ResurrectorError, ValueError):
         path: The bag's path, as the caller gave it.
         reason: The reader's error (``struct.error`` or ``McapError``).
         why: What's wrong with the file and what to do.
+        also: The errors of other bags the same call couldn't read (a diff of two damaged ones).
     """
+
+    also: tuple[UnreadableBagError, ...] = ()
+
+    def __str__(self) -> str:
+        return " ".join([super().__str__(), *map(str, self.also)])
 
     def __init__(self, path: str, reason: BaseException, why: str | None = None):
         self.path = str(path)
@@ -1014,6 +1104,20 @@ class UnreadableBagError(ResurrectorError, ValueError):
         self.why = why or _why_unreadable(self.path)
         self.message = f"Can't read {self.path}: {self.why}"
         super().__init__(self.message)
+
+
+class IncompleteBagError(UnreadableBagError):
+    """One of a split recording's files isn't in its folder. The others read;
+    this is for what would take one of them for all of the recording: a
+    comparison of two bags, or a ``baseline`` that later ones are compared
+    with. ``reason`` is the FileNotFoundError."""
+
+    def __init__(self, path: str, note: str, baseline: bool = False):
+        super().__init__(path, FileNotFoundError(note), (
+            f"{note} Copy it into the folder. To {'use' if baseline else 'compare'} this file as it is, "
+            f"copy the file to another folder and {'use' if baseline else 'compare'} the copy."))
+        self.message = f"Can't {'make a baseline from' if baseline else 'compare'} {self.path}: {self.why}"
+        self.args = (self.message,)
 
 
 DAMAGED_PARTS_NAMED = 5  # of a bag damaged in many places
@@ -1035,11 +1139,14 @@ class DamagedBagError(UnreadableBagError):
         all_parts: Whether ``parts`` is all there is. A read stops at the
             first; a scan and a health check find them all.
         reasons: What is wrong in them, each kind of damage once.
+        anywhere: Messages are missing and nothing in the file tells where,
+            so that no part of it is known to be whole.
     """
 
     def __init__(self, path: str, reason: BaseException, start_sec: float, end_sec: float,
-                 bag_end_sec: float | None = None):
+                 bag_end_sec: float | None = None, anywhere: bool = False):
         self.reason = reason
+        self.anywhere = anywhere
         self.start_sec = start_sec
         self.end_sec = end_sec
         self.before = start_sec > 0
@@ -1056,7 +1163,10 @@ class DamagedBagError(UnreadableBagError):
                     f"out {how}." if self.all_parts else
                     f" A time range that leaves that part out {how} still reads, unless there is more damage: "
                     f"`{command_line('health', Path(path))}` names all of it.")
-        super().__init__(path, self.reason, f"{self.what} Copy the bag again from where it was recorded if you can.{rest}")
+        if self.anywhere:
+            rest = (" The mcap command-line tool (https://mcap.dev/guides/cli) can save the messages that are there: "
+                    f"mcap recover {shlex.quote(str(path))} -o fixed.mcap")
+        super().__init__(path, self.reason, f"{self.what} {COPY_AGAIN}{rest}")
 
     def together_with(self, others: list[DamagedBagError]) -> DamagedBagError:
         """This error for the bag's ``others`` too, its damaged parts after
@@ -1070,12 +1180,14 @@ class DamagedBagError(UnreadableBagError):
                 parts.append((start, end))
         return DamagedBagError.known(self.path, {
             "parts": parts, "before": self.before, "after": last.after,
+            "anywhere": any(e.anywhere for e in (self, *others)),
             "reasons": list(dict.fromkeys(why for e in (self, *others) for why in e.reasons))}, self.reason)
 
     def as_known(self) -> dict:
         """All there is to say of the bag's damage, for :meth:`known`. As JSON
         it can be kept, so that nothing has to read the bag for it again."""
-        return {"parts": self.parts, "before": self.before, "after": self.after, "reasons": self.reasons}
+        return {"parts": self.parts, "before": self.before, "after": self.after, "reasons": self.reasons,
+                "anywhere": self.anywhere}
 
     @classmethod
     def known(cls, path: str, damage: dict, reason: BaseException | None = None) -> DamagedBagError:
@@ -1083,7 +1195,7 @@ class DamagedBagError(UnreadableBagError):
         parts = [(float(start), float(end)) for start, end in damage["parts"]]
         e = cls(path, reason or ValueError(damage["reasons"][0]), *parts[0])
         e.parts, e.before, e.after, e.reasons = parts, damage["before"], damage["after"], list(damage["reasons"])
-        e.all_parts = True
+        e.all_parts, e.anywhere = True, damage.get("anywhere", False)
         e._explain(path)
         return e
 
@@ -1098,13 +1210,19 @@ class DamagedBagError(UnreadableBagError):
     @property
     def what(self) -> str:
         why = "; ".join(self.reasons)
+        if self.anywhere:
+            return f"some of its messages are missing, and nothing tells which ({why})."
         if not (self.before or self.after):
             return f"all of its data is damaged ({why})."
+        return f"its data {self.where} is damaged ({why})."
+
+    @property
+    def where(self) -> str:
+        """The damaged parts, as "from 1.000 s to 2.000 s and from ..."."""
         named = [f"from {sec_text(start, 3)} s to {sec_text(end, 3)} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]
         if more := len(self.parts) - len(named):
             named.append(f"in {more} more part{'s' if more > 1 else ''}")
-        listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
-        return f"its data {listed} is damaged ({why})."
+        return named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
 
 
 class ImpossibleTimeError(UnreadableBagError):

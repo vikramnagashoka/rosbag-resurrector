@@ -130,6 +130,13 @@ resurrector = "resurrector.cli.main:app"
 # executable named after the package.
 rosbag-resurrector = "resurrector.cli.main:app"
 
+# CI's lint job runs `ruff check` with pyflakes' rules only: names that don't
+# exist (an error on a path no test takes), and unused imports and variables.
+# F541, an f-string without a placeholder, breaks nothing.
+[tool.ruff.lint]
+select = ["F"]
+ignore = ["F541"]
+
 [tool.setuptools.packages.find]
 include = ["resurrector*"]
 
@@ -148,6 +155,9 @@ asyncio_mode = "auto"
 # Exclude `slow` from the default pytest run so PRs stay fast.
 # Run them via `pytest -m slow` (CI's memory-regression job does this).
 addopts = "-m 'not slow'"
+# NumPy's warnings (a division by zero, the mean of nothing) from our own code: a
+# user would see them in the terminal.
+filterwarnings = ['error::RuntimeWarning:resurrector\..*']
 markers = [
     "smoke: end-to-end smoke tests intended for the wheel-install CI job",
     "slow: opt-in slow tests (memory regression, large synthetic bags); run with `pytest -m slow`",

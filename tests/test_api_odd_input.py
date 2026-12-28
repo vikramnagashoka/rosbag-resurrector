@@ -154,6 +154,36 @@ def test_an_upload_needs_a_name_a_file_can_have(client, tmp_path, name):
     assert not (tmp_path / "home" / "uploads").exists()
 
 
+def test_a_small_plot_keeps_extremes_before_endpoints(tmp_path, monkeypatch):
+    """A single bucket can hold four different samples. The limit includes the ends."""
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    client = TestClient(app)
+    for scale in (0, 1):
+        bag = write_typed_bag(tmp_path / f"{scale}.mcap", {"/x": FLOAT}, [
+            (i * 10**6, "/x", {"data": float(scale * v)}) for i, v in enumerate([0, 9, -7, 1])])
+        assert client.post("/api/scan", params={"path": str(bag)}).json()["indexed"] == 1
+
+    for limit in (1, 2, 3, 4):
+        r = client.post("/api/compare/topics", json={
+            "bag_ids": [1, 2], "topic": "/x", "layout": "series", "diff": "data", "max_points_per_bag": limit})
+        answer = r.json()
+        assert answer["downsampled"] == [limit < 4] * 2
+        assert len(answer["series"][0]["data"]["v"]) <= limit
+        for line in (answer["series"][1]["data"], answer["diff"]):
+            assert len(line["v"]) == len(line["t"]) == limit
+            if limit >= 2:
+                assert {9, -7} <= set(line["v"])
+
+    url = "/api/bags/2/topics/x?max_points=3"
+    rows = client.get(url).json()["data"]
+    line = client.get(url + "&layout=series").json()["series"]["data"]
+    preview = client.post("/api/transforms/preview", json={
+        "bag_id": 2, "topic": "/x", "max_points": 3, "expression": 'pl.col("data")'}).json()
+    assert [row["data"] for row in rows] == line["v"] == [0, 9, -7]
+    assert preview["t_sec"] == line["t"] == [0, .001, .002]
+
+
 def test_an_export_faster_than_the_recording_keeps_every_message(client, tmp_path):
     for hz in ("1e9", "1e300"):
         r = client.post("/api/bags/1/export", params={
@@ -244,6 +274,17 @@ def test_the_way_round_the_size_limit_gives_the_same_numbers(client, monkeypatch
 
 
 NAMES = ["imu", "/imu", "/a b", "/pct%20x", "/q?x=1#h", "no/slash", "/x/frame/0", "/é", "/a,b", "/a"]
+
+
+def test_repeated_scalar_parameters_do_not_discard_earlier_values(client, tmp_path):
+    topics = ["/ramp", "/big"]
+    dest = tmp_path / "out"
+    for answer in (client.get("/api/bags/1/sync", params={"topics": topics}),
+                   client.get("/api/bags/1/sync", params={"topic": topics, "anchor": topics}),
+                   client.get("/api/bags/1/stats", params={"topic": topics}),
+                   client.post("/api/bags/1/export", params={"topics": topics, "output_dir": str(dest)})):
+        assert answer.status_code == 400 and "only once" in answer.text, answer.text
+    assert not dest.exists()
 
 
 def test_ambiguous_topic_lists_need_exact_names(tmp_path, monkeypatch):

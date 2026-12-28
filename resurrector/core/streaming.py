@@ -106,12 +106,16 @@ def quietly(items: Iterable[_T]) -> Iterator[_T]:
     from resurrector.ingest.parser import peeking
 
     it, done = iter(items), object()
-    while True:
-        with peeking():
-            item = next(it, done)
-        if item is done:
-            return
-        yield item
+    try:
+        while True:
+            with peeking():
+                item = next(it, done)
+            if item is done:
+                return
+            yield item
+    finally:
+        with peeking():  # a read that is stopped says what it left out, too
+            getattr(it, "close", lambda: None)()
 
 
 _Table = TypeVar("_Table", pl.DataFrame, pl.LazyFrame)
@@ -252,17 +256,12 @@ class _Buckets:
         a_t[none] = b_t[none] = self.first[used][none]
         return used, a_t, a, b_t, b
 
-    def series(self, col: str, gap_ns: float | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """One column's points at the times they were recorded, its first and
-        last value among them; NaN is a gap. ``gap_ns`` as in :func:`stream_series`."""
+    def series(self, col: str, max_points: int, gap_ns: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """One column's extremes, plus its endpoints where they fit.
+        NaN is a gap. ``gap_ns`` as in :func:`stream_series`."""
         used, a_t, a, b_t, b = self._ordered(col)
         t = np.column_stack((a_t, b_t)).ravel()
         v = np.column_stack((a, b)).ravel()
-        for i, (at, value) in enumerate(self.ends.get(col, ())):
-            k = int(np.searchsorted(t, at, side="right" if i else "left"))
-            near = k - i  # the point with this time, if there is one
-            if not (0 <= near < len(t) and t[near] == at and v[near] == value):
-                t, v = np.insert(t, k, at), np.insert(v, k, value)
         if len(t) > 1:
             # One message in a bucket, or a bucket with one value throughout,
             # is one point; so is a run of gaps.
@@ -270,6 +269,16 @@ class _Buckets:
             gap = np.isnan(v[1:]) & np.isnan(v[:-1])
             fresh = np.concatenate(([True], ~(same | gap)))
             t, v = t[fresh], v[fresh]
+        # A one-point request can only show the earlier extreme. With two
+        # or three, endpoints give way to the extremes, as in _peaks.
+        t, v = t[:max_points], v[:max_points]
+        for i, (at, value) in enumerate(self.ends.get(col, ())):
+            if len(t) == max_points:
+                break
+            k = int(np.searchsorted(t, at, side="right" if i else "left"))
+            near = k - i  # the point with this time, if there is one
+            if not (0 <= near < len(t) and t[near] == at and v[near] == value):
+                t, v = np.insert(t, k, at), np.insert(v, k, value)
         # A silence within one bucket is narrower than a pixel or two.
         return _broken(t, v, self.last[used[:-1]], self.first[used[1:]], gap_ns)
 
@@ -288,13 +297,13 @@ def stream_series(
     With at most ``max_points`` messages, the messages as recorded.
     Otherwise at most ``max_points`` points per column: each time bucket's
     lowest and highest value at the times they were recorded, plus the
-    column's first and last value. NaN is a gap: messages without a value
+    column's first and last value where they fit. NaN is a gap: messages without a value
     for the column, or whose value is NaN or infinite. Booleans are 0 and 1.
 
     Args:
         chunks: DataFrames in time order, e.g. ``view.iter_chunks()``.
             Columns may differ between chunks.
-        max_points: Most points per column. Must be >= 4 to bucket.
+        max_points: Most recorded points per column. With one, the earlier extreme.
         time_range: ``(start_ns, end_ns)``, both ends included. Pass the
             topic's own first and last time: buckets over an empty stretch
             are wasted.
@@ -319,7 +328,7 @@ def stream_series(
     buckets = _Buckets(time_range, max(1, (max_points - 2) // 2), time_col)
     for chunk in chunks:
         buckets.add(chunk)
-    return {col: buckets.series(col, gap_ns=gap_ns) for col in buckets.cols}
+    return {col: buckets.series(col, max_points, gap_ns=gap_ns) for col in buckets.cols}
 
 
 @dataclass

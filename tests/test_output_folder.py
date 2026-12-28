@@ -963,7 +963,9 @@ class TestNothingHalfWritten:
             "    for c in real(self, *a, **k):\n"
             "        yield c\n"
             "        print('writing', file=sys.stderr, flush=True)\n"
-            "        time.sleep(60)\n"
+            # Not one long sleep: Python runs a handler between two calls, so a signal
+            # that comes just before the sleep starts waits until it ends.
+            "        for _ in range(600): time.sleep(0.1)\n"
             "bag_frame.TopicView.iter_chunks = slow\n"
             "from resurrector.cli.main import app\n"
             "app()\n"

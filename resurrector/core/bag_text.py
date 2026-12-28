@@ -89,6 +89,11 @@ def _short(value: Any, most: int = 32) -> str:
     return repr(value)
 
 
+def no_rate_text(count: int) -> str:
+    """Why a topic with ``count`` messages has no rate."""
+    return f"none ({'no messages' if count == 0 else '1 message' if count == 1 else f'{count:,} messages at one time'})"
+
+
 def rates_apart(a: float, b: float) -> tuple[str, str]:
     """Two different rates as text that differs: :func:`rate_text`, or as many
     decimals as it takes, so no message says that 0.1 Hz is below 0.1 Hz."""

@@ -31,7 +31,7 @@ import numpy as np
 
 from resurrector.core.bag_text import length_text, rate_text, short_names, short_repr, time_text, window_text
 from resurrector.core.copilot import explain_time_range, issue_text
-from resurrector.core.exceptions import ResurrectorError
+from resurrector.core.exceptions import ResurrectorError, UnreadableBagError
 from resurrector.core.small_file import write_whole
 
 
@@ -134,11 +134,14 @@ def build_incident_report(
     evidence = explain.evidence
     verdict, reasons = _probable_cause(evidence)
 
-    diff_data = None
+    diff_data = diff_note = None
     if baseline_bag is not None:
         from resurrector.core.bag_diff import diff_bags
         # Baseline = A (good), candidate = B (the incident bag).
-        diff_data = diff_bags(baseline_bag, bag_path).to_dict()
+        try:
+            diff_data = diff_bags(baseline_bag, bag_path).to_dict()
+        except UnreadableBagError as e:  # damaged outside the window, or a file is missing: the rest of the report stands
+            diff_note = f"Not compared with the baseline {baseline_bag}. {e}"
 
     frame = _camera_frame(bag_path, explain.start_sec, explain.end_sec) if include_thumbnail else None
 
@@ -157,6 +160,7 @@ def build_incident_report(
         "probable_cause_text": _cause_text(evidence),
         "probable_cause_reasons": reasons,
         "diff": diff_data,
+        "diff_note": diff_note,
         "camera_frame": {"topic": frame[0], "time_sec": round(frame[1], 6)} if frame else None,
         "thumbnail": _thumbnail(frame[2]) if frame else None,
     }
@@ -293,7 +297,7 @@ def render_html(data: dict[str, Any]) -> str:
             f"<img src='{data['thumbnail']}' style='max-width:320px;border:1px solid #30363d;border-radius:6px'/>"
         )
 
-    diff_html = ""
+    diff_html = f"<h3>Diff vs baseline</h3><p>{e(data['diff_note'])}</p>" if data.get("diff_note") else ""
     if data.get("diff"):
         d = data["diff"]
         s = d["summary"]
@@ -369,6 +373,8 @@ def render_markdown(data: dict[str, Any]) -> str:
             lines.append(f"- **{h['severity'].upper()}** {h['check']}{topic}: {issue_text(h)}")
     else:
         lines.append(f"- {_no_findings(data)}")
+    if data.get("diff_note"):
+        lines += ["", "## Diff vs baseline", "", data["diff_note"]]
     if data.get("diff"):
         d = data["diff"]; s = d["summary"]
         lines += ["", f"## Diff vs baseline {baseline}", "",

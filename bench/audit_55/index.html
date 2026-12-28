@@ -12,13 +12,31 @@ article,aside{border-radius:12px;border:1px solid #d5dcd7;background:white;paddi
 details{margin-top:16px;border-top:1px solid #dae1d9;padding-top:10px}summary{cursor:pointer;font-weight:600;color:#0c6364;font-size:14px}ul{padding-left:19px}li,code{font:13px/1.65 ui-monospace,monospace;overflow-wrap:anywhere}li{margin:6px 0}.fix{border-left:3px solid #53a988;padding-left:12px;color:#305651}
 input,select{font:inherit;border-radius:7px;background:#fff;color:inherit;padding:10px;border:1px solid #97aaa4;min-width:0}input{flex:1}form{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:16px 0}output{font-variant-numeric:tabular-nums}aside{margin-top:20px}aside h2{margin-top:0}
 @media(max-width:700px){section{grid-template-columns:1fr}.score{font-size:12px;padding:16px;gap:8px}article{padding:18px}input{flex-basis:100%}}
+.update{background:#e8f0ec;border-color:#c2d6cf;margin-top:24px}
+.update h2{margin-top:6px}.update dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);margin-bottom:0}
+.update dt,.update dd{margin:0;border-top:1px solid #c2d6cf;padding:14px 0}.update dt{font-weight:700;padding-right:16px}
+@media(max-width:700px){.update dl{display:block}.update dt{padding-bottom:4px}.update dd{padding-top:0;border:0}}
 @media print{form{display:none}article{break-inside:avoid}section{display:block}}
 </style></head>
 <body><main><nav><div>Rosbag Resurrector &nbsp; / &nbsp; Engineering review</div><a href="comparison.csv">Results CSV</a></nav>
 <h1>Can we trust the recording?</h1>
-<p class="lead">A replay of 36 checks against <a href="https://github.com/vikramnagashoka/rosbag-resurrector/pull/55">PR #55</a> at <code>e1ac14c</code> and this follow-up. Fresh MCAP inputs exercise recording, analysis and export. Each finding links to the checks that verify it.</p>
+<p class="lead">The same 26 checks failed on <a href="https://github.com/vikramnagashoka/rosbag-resurrector/pull/55">PR #55</a> at <code>e1ac14c</code> and <code>e6f17a8</code>. PR #56 incorporates both revisions and fixes those failures. Fresh recordings exercise analysis, synchronization and export.</p>
 <div class="score"><div><strong>10 / 36</strong>Passed on #55</div><div><strong>36 / 36</strong>Passed after fixes</div><div><strong>3 / 3</strong>Offline writer checks</div></div>
-<h2>What changes for an engineer</h2><p>18 findings needed changes. Three controls track behavior that #55 already got right. Expand a finding for individual results.</p>
+<aside class="update">
+<b>Second review &nbsp; / &nbsp; 27 December 2026</b>
+<h2>What changed in the next 54 commits?</h2>
+<p>PR #55 added recording checks, reader changes, synchronization controls and action selection. The 25 earlier robotics scenarios passed. A separate <a href="reader_layouts.py">36-case MCAP matrix</a> passed on both revisions compared here, <code>e6f17a8</code> and #56. The reader returned the expected timestamps and values in 24 layouts and requested recovery in 12 layouts without repeated channel definitions.</p>
+<p>These additional findings came from combining features. They are separate from the original 36 checks below.</p>
+<dl>
+<dt>Incomplete recordings</dt><dd>A YAML comment, a wrapped list or a directory with a missing file’s name could let an incomplete recording become a reference for CI. The scanner reads the list as YAML and verifies file entries. Restoring the missing file clears the warning.</dd>
+<dt>Rescans and conversions</dt><dd>Removing an older DB3 shard can leave the newest timestamp intact. A rescan now checks total size before trusting a score, frame index or digest. Opening an incomplete source folder reports a missing shard instead of quietly using the cached conversion.</dd>
+<dt>Health and time windows</dt><dd>A 500-sample window included 1,000 earlier readings. Two recorder pauses in one outage doubled the inferred loss from 50 messages to 100. The revised calculations respect slice boundaries and account for both pauses. The mixed-rate contract also accepts the original 1 kHz signal.</dd>
+<dt>Agent synchronization</dt><dd>A 1.9 ns tolerance accepted commands 2 ns away. A <a href="sync_stdio.py">real MCP client</a> now sees two of four matches at 1.9 ns and four at 2 ns. It checks the preview and both Parquet outputs, including tied timestamps.</dd>
+<dt>Training data</dt><dd>Topics that differed only by case could swap LeRobot features or move RLDS actions into observations. Episode order and optional fields now preserve the assigned columns. Skipping an undecodable action also removes it from the exported action list. A 1.5 s NumPy duration stays 1.5 s when saved.</dd>
+<dt>Dashboard exports</dt><dd>A delayed overwrite warning could apply to a different destination. Both interfaces now discard stale responses. Repeated legacy topic lists receive an error with guidance on exact selection. Small chart budgets retain extrema where possible.</dd>
+</dl>
+</aside>
+<h2>Original 36 checks</h2><p>18 findings needed changes. Three controls track behavior that #55 already got right. Expand a finding for individual results.</p>
 <form onsubmit="return false"><input id="filter" type="search" placeholder="Search tests or findings" aria-label="Search tests or findings"><select aria-label="Outcome" id="outcome"><option value="">All findings</option><option>Fixed</option><option>Control</option></select><output id="count" aria-live="polite">21 findings</output></form>
 <section>
 <article data-kind="Fixed"><header><b>Signals</b><span>Fixed · 2 passed</span></header><h3>A slow tail hides an earlier outage</h3><p>A 1 kHz stream loses 401 ms of feedback. Adding 19 samples at 4 Hz made the comparison show zero error inside that hole.</p><p class="fix">Measure contiguous bursts separately. The agent reports a gap and the comparison leaves 1.2 s empty.</p><details><summary>Show checks</summary><ul>

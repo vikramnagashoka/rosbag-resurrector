@@ -30,6 +30,7 @@ the way this copy was installed (:func:`install_kind`).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
@@ -72,6 +73,25 @@ def self_script() -> Path | None:
 def _package_root() -> Path:
     """The folder holding the ``resurrector`` package (site-packages, or a source checkout)."""
     return Path(__file__).resolve().parents[2]
+
+
+@lru_cache(maxsize=None)
+def code_version() -> str:
+    """What a stored result says it was made by: a kept health score or bag
+    summary of another version is worked out again.
+
+    The version number, and in a source checkout a hash of the code that makes
+    them too: there it changes under one number."""
+    from resurrector import __version__
+
+    root = _package_root()
+    if not (root / "pyproject.toml").is_file():
+        return __version__
+    code = hashlib.sha256()
+    for name in ("agent/tools.py", "core/bag_frame.py", "ingest/fast_mcap.py", "ingest/health_check.py",
+                 "ingest/parser.py"):
+        code.update((root / "resurrector" / name).read_bytes())
+    return f"{__version__}+{code.hexdigest()[:8]}"
 
 
 def _frozen_executable() -> Path:

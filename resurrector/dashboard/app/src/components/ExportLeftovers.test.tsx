@@ -29,6 +29,21 @@ describe('a finished export', () => {
     expect(screen.getByTestId('export-leftovers')).toHaveTextContent('/hw has integers beyond +/-2**53 in id')
   })
 
+  it('says which method, tolerance and anchor aligned the topics, also when they were picked for you', () => {
+    // Would catch: a synced table with no word on the topic its rows are from.
+    const says = (sync: object) => {
+      render(<ExportLeftovers result={{ ...PLAIN, sync: { method: 'nearest', tolerance_ms: 50, anchor: '/imu', ...sync } }} />)
+      const text = screen.getByTestId('export-leftovers').textContent
+      cleanup()
+      return text
+    }
+    expect(says({})).toBe('Aligned to /imu (nearest, within 50 ms).')
+    expect(says({ method: 'sample_and_hold', tolerance_ms: 'no limit' }))
+      .toBe('Aligned to /imu (sample and hold, no limit on the tolerance).')
+    expect(says({ tolerance_ms: 0, anchor: null, anchors: { train: '/imu', val: '/odom' } }))
+      .toBe('Aligned to /imu in train, /odom in val (nearest, within 0 ms).')
+  })
+
   it('says why each topic has no data', () => {
     // Would catch: "No messages, so no data: /log" for a topic of 200 texts
     // that a LeRobot dataset has no place for.

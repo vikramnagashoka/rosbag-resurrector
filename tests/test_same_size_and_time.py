@@ -20,6 +20,7 @@ from mcap.writer import CompressionType, Writer
 
 from resurrector import BagFrame
 from resurrector.agent import tools
+from resurrector.core.exceptions import ConversionError
 from resurrector.dashboard.api import app as dashboard
 from resurrector.ingest.custom_decoders import definitions_fingerprint, load_decoders
 from resurrector.ingest.indexer import BagIndex
@@ -119,10 +120,10 @@ def test_a_bag_that_cant_be_read_any_more_loses_its_score(tmp_path, client, scan
     assert scan(path)[0] == 0
     cli("tag", path, "--add", "site:berlin")
     if harm == "every chunk":
-        good, before = damaged(path, *range(len(summary(path).chunk_indexes)))
+        good, _ = damaged(path, *range(len(summary(path).chunk_indexes)))
         why = "all of its data is damaged (its checksum doesn't match)."
     else:
-        good, before = path.read_bytes(), path.stat()
+        good = path.read_bytes()
         path.write_bytes(good[:len(good) // 2] if harm == "cut off" else b"")
         why = "it was cut off or damaged" if harm == "cut off" else "the file is empty (0 bytes)"
     for _ in range(2):  # and each scan says so, not "1 unchanged"
@@ -234,6 +235,72 @@ def test_a_file_that_was_only_touched_keeps_what_is_known_of_it(tmp_path):
     assert index.conn.execute("SELECT id, sha256_full, health_score FROM bags").fetchall() == [before]
     index.close()
     assert "1 unchanged" in cli("scan", path).stdout
+
+
+@pytest.fixture
+def db3_parts(tmp_path, monkeypatch):
+    folder = tmp_path / "trip"
+    folder.mkdir()
+    for n in range(2):
+        (folder / f"trip_{n}.db3").write_bytes(b"SQLite format 3\0")
+    (folder / "metadata.yaml").write_text(
+        "rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n  relative_file_paths: [trip_0.db3, trip_1.db3]\n")
+    converted = tmp_path / "camera.mcap"
+    camera(converted)
+    converter = Converter(tmp_path / "bin", converted, monkeypatch)
+    converter.install("ros2", FAKE_ROS2)
+    assert cli("scan", folder, "--full-hash").exit_code == 0
+    return folder, converter
+
+
+def test_a_change_in_folder_size_alone_invalidates_the_index(db3_parts):
+    folder, _ = db3_parts
+    [whole] = scan_path(folder)
+    (folder / "trip_0.db3").unlink()
+    [part] = scan_path(folder)
+    assert (part.fingerprint, part.ctime_ns, part.mtime) == (whole.fingerprint, whole.ctime_ns, whole.mtime)
+    index = BagIndex()
+    try:
+        bag_id = index.get_bag_by_path(whole.path)["id"]
+        assert index.up_to_date(whole) and index.has_frame_offsets(bag_id, "/cam")
+        assert not index.up_to_date(part)
+        # A scan interrupted just before scoring the new copy.
+        index.upsert_bag(part, BagFrame(folder.with_suffix(".db3.mcap")).metadata)
+        assert not index.up_to_date(part) and not index.has_frame_offsets(bag_id, "/cam")
+        bag = index.get_bag(bag_id)
+        assert bag["sha256_full"] is None and bag["health_score"] is None
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("ros2", [True, False])
+@pytest.mark.parametrize("scan", [by_cli, by_dashboard, by_watch])
+def test_a_missing_db3_shard_is_not_hidden_by_an_old_conversion(db3_parts, ros2, scan, client):
+    folder, converter = db3_parts
+    score = client.get("/api/bags").json()[0]["health_score"]
+    assert score is not None
+    if not ros2:
+        (converter.folder / "ros2").unlink()
+    shard = folder / "trip_0.db3"
+    data = shard.read_bytes()
+    shard.unlink()
+    with pytest.raises(ConversionError, match="lists trip_0.db3"):
+        BagFrame(folder).metadata
+    code, said = scan(folder)
+    assert code == 1 and "lists trip_0.db3" in said
+    index = BagIndex()
+    try:
+        bag = index.get_bag_by_path(folder.resolve())
+        assert bag["health_score"] is None and bag["sha256_full"] is None
+        assert not index.has_frame_offsets(bag["id"], "/cam")
+    finally:
+        index.close()
+    assert BagFrame(folder.with_suffix(".db3.mcap")).message_count == 100
+    shard.write_bytes(data)
+    os.utime(shard, ns=(1, 1))  # restore it with an older time than metadata.yaml
+    assert scan(folder)[0] == 0
+    assert BagFrame(folder).message_count == 100
+    assert client.get("/api/bags").json()[0]["health_score"] == score
 
 
 @pytest.mark.parametrize("kind", ["bag", "db3"])

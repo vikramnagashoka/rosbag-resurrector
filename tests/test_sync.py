@@ -305,7 +305,7 @@ class TestArguments:
     @pytest.mark.parametrize("option", ["method", "engine", "boundary", "out_of_order"])
     def test_unknown_values_name_the_choices(self, early_bag, option):
         """PY-09, PY-24: boundary="bogus" was ignored on small bags."""
-        with pytest.raises(ValueError, match="(?s)bogus.*Use '"):
+        with pytest.raises(ValueError, match="(?s)bogus.*(Use '|Choose one of: )"):
             BagFrame(early_bag).sync(["/a", "/b"], **{option: "bogus"})
 
 

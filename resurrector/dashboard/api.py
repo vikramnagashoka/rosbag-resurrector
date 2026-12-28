@@ -27,7 +27,7 @@ import numpy as np
 import polars as pl
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
@@ -35,8 +35,9 @@ from starlette.responses import Response, StreamingResponse
 from resurrector import __version__
 from resurrector.core import invocation
 from resurrector.core.bag_text import sec_text
-from resurrector.core.topic_names import topic_list
+from resurrector.core.topic_names import not_synced, topic_list
 from resurrector.core.exceptions import (
+    COPY_AGAIN,
     BagNotFoundError,
     ClipModelError,
     DamagedBagError,
@@ -47,11 +48,13 @@ from resurrector.core.exceptions import (
     InvalidTimeWindowError,
     LargeTopicError,
     LeRobotFrameShapeError,
+    NotAnActionError,
     PathNotAllowedError,
     ResurrectorError,
     UnsupportedImageEncodingError,
     UndecodableTopicError,
     UnreadableBagError,
+    anchor_problem,
 )
 from resurrector.core.paths import (
     DB_PATH_ENV, HOME_ENV, default_index_path, how_to_allow, is_within, output_base,
@@ -60,12 +63,13 @@ from resurrector.core.paths import (
 )
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
+from resurrector.core.units import sec_to_ns
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.known_names import fields, only_known_names, only_these, text as text_field, unknown_name
 from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.dashboard.same_index import SameIndex, check_index
 from resurrector.dashboard.series import (
-    JS_SAFE_INTEGER, bag_seconds, exact_integers, held_value_notes, joined_series, json_floats, series_json,
+    JS_SAFE_INTEGER, bag_seconds, exact_integers, joined_series, json_floats, series_json,
 )
 
 app = FastAPI(
@@ -330,8 +334,8 @@ def _export_leftovers(
 ) -> dict[str, Any]:
     """What an export into ``output`` has no data for: whole topics, and the
     fields a table can't hold, with a ``note`` on what gets them. And whether
-    it ``replaced`` an earlier export there, and the files of earlier ones
-    still ``beside`` it. ``topics_of`` maps a topic to its
+    it ``replaced`` an earlier export there, the files of earlier ones
+    still ``beside`` it, and the settings of its ``sync``. ``topics_of`` maps a topic to its
     view, ``others`` to the names of the other bags that have it."""
     from resurrector.core.export import left_out_text
     from resurrector.core.output_folder import files_beside, read_listing
@@ -345,6 +349,7 @@ def _export_leftovers(
         ],
         "replaced": listing.get("replaced", False),
         "beside": files_beside(listing),
+        "sync": listing.get("sync"),
     }
 
 
@@ -585,15 +590,18 @@ def _search_or_400(index, query: str) -> list[dict[str, Any]]:
 def _for_page(index, bags: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Bag records with what a list of them shows besides: ``label``, a name no
     other indexed bag has, ``missing``, whether the file is gone, ``changed``, whether
-    it isn't the one that was scanned, and ``file``, its version now."""
+    it isn't the one that was scanned, ``missing_part``, which files of its recording
+    aren't there, and ``file``, its version now."""
     from resurrector.core.cross_bag import unique_labels
     from resurrector.dashboard.cache import file_version
     from resurrector.ingest.indexer import has_changed, is_missing
+    from resurrector.ingest.scanner import missing_note
 
     paths = index.bag_paths()
     labels = dict(zip(paths, unique_labels(list(paths.values()), extension=True)))
     return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"]),
-             "changed": has_changed(bag), "file": file_version(bag["path"])} for bag in bags]
+             "changed": has_changed(bag), "missing_part": missing_note(Path(bag["path"])),
+             "file": file_version(bag["path"])} for bag in bags]
 
 
 @app.get("/api/bags")
@@ -619,7 +627,8 @@ def list_bags(
     ``health_score``, ``damage`` (what can't be read, for a bag that has no
     score because of it), ``duration_sec``, ``recorded_at``, topic count,
     and tags, plus ``label`` (the file's name, with its folder when another
-    bag has the same one) and ``missing`` (the file was moved or deleted).
+    bag has the same one), ``missing`` (the file was moved or deleted) and
+    ``missing_part`` (which other files of a split recording aren't there).
     400 when a filter can't be read.
     """
     index = _get_index()
@@ -676,13 +685,16 @@ def get_bag(bag_id: int) -> dict[str, Any]:
         index.close()
 
 
-def _aggregate_checks(results: list[Any]) -> list[dict[str, Any]]:
+def _aggregate_checks(report: Any) -> list[dict[str, Any]]:
     """Collapse per-topic-per-check HealthResults into one row per check
     dimension. Score = worst (min) across topics so the failing dimension
-    is visible; issue_count = total across topics. Order is preserved by
-    first appearance (matches the configured check order)."""
+    is visible, or the bag's when it failed for the whole bag (its clock was
+    set, all topics were silent); issue_count = total across topics. Order is
+    preserved by first appearance (matches the configured check order)."""
+    from resurrector.ingest.health_check import Severity
+
     agg: dict[str, dict[str, Any]] = {}
-    for r in results:
+    for r in report.results:
         e = agg.get(r.check_name)
         if e is None:
             e = {"check": r.check_name, "score": r.score,
@@ -692,6 +704,11 @@ def _aggregate_checks(results: list[Any]) -> list[dict[str, Any]]:
             e["score"] = min(e["score"], r.score)
             e["passed"] = e["passed"] and r.passed
         e["issue_count"] += len(r.issues)
+    for i in report.issues:
+        if i.topic is None and i.severity is not Severity.INFO:
+            e = agg.setdefault(i.check_name, {"check": i.check_name, "score": 100, "passed": True, "issue_count": 0})
+            e["score"], e["passed"] = min(e["score"], report.score, 99), False
+            e["issue_count"] += 1
     return list(agg.values())
 
 
@@ -741,11 +758,8 @@ def get_bag_health(bag_id: int) -> dict[str, Any]:
             k: {"score": v.score, "issue_count": len(v.issues), "empty": v.empty}
             for k, v in report.topic_scores.items()
         },
-        # Per-check breakdown (the 5 health dimensions). report.results
-        # is per-topic-per-check, so aggregate by check name: worst score
-        # across topics (the informative one — surfaces the failing
-        # dimension) + total issues for that dimension.
-        "checks": _aggregate_checks(report.results),
+        # Per-check breakdown: the 5 health dimensions, and what else failed.
+        "checks": _aggregate_checks(report),
         # Cheap aggregate counts so the UI doesn't recompute them.
         "summary": {
             "errors": len(report.errors),
@@ -762,9 +776,9 @@ def diff_bags_api(
 ) -> dict[str, Any]:
     """Semantic diff between two indexed bags (A = baseline, B = candidate).
 
-    Backs a future Compare-page "what changed" panel. Metadata-level —
-    reads summaries, not messages — so it's cheap even on large bags.
-    Returns the same shape as ``BagDiff.to_dict()``.
+    Backs a future Compare-page "what changed" panel. Reads both bags to
+    their end, about a second per GB; a bag with a damaged part or a missing
+    file is an error that names it. Returns the same shape as ``BagDiff.to_dict()``.
     """
     index = _get_index()
     try:
@@ -1309,7 +1323,7 @@ def get_synced_data(
     topics: str | None = Query(default=None, description="Comma-separated topic names"),
     topic: list[str] | None = Query(default=None, description="An exact topic name. Repeat for more topics."),
     method: str = Query(default="nearest"),
-    tolerance_ms: float | None = Query(default=None),
+    tolerance_ms: str | None = Query(default=None, description='Milliseconds, or "no limit"'),
     limit: int = Query(default=1000, ge=1, le=10000),
     around_sec: float | None = Query(default=None, allow_inf_nan=False),
     anchor: str | None = Query(default=None, description="Selected topic whose messages define the rows"),
@@ -1319,14 +1333,15 @@ def get_synced_data(
     Wraps :meth:`BagFrame.sync` over the given topics.
     Backs the Sync tab on the Explorer page. ``method`` is one of
     ``nearest`` / ``interpolate`` / ``sample_and_hold``; ``tolerance_ms``
-    is the largest time difference that counts as a match (left out: 50 for
-    ``nearest``, no limit for the other two). Returns ``total`` (full sync
+    is the largest time difference that counts as a match, in milliseconds or
+    ``no limit`` (left out: 50 for ``nearest``, no limit for the other two). Returns ``total`` (full sync
     size) + the first ``limit`` rows for inspection, or with ``around_sec``
     (seconds from the bag's start) the ``limit`` rows around that time;
     ``first_row`` is the place of the first one, from 0. ``t_sec`` has each
-    row's time in seconds from the bag's start, and ``exact`` the integer
+    row's time in seconds from the bag's start, ``anchor`` and ``tolerance_ms``
+    what the sync used, also when they were left out, and ``exact`` the integer
     columns too long for a JavaScript number (nanosecond timestamps), as
-    text. ``notes`` says where a topic's first or last value fills rows
+    text. ``notes`` says which rows show a topic's first or last value from
     outside the time it was recorded, which topics have no messages, and
     where the table rounds a topic's numbers. ``left_out`` names each topic's
     message fields that have no column, and what they hold. An unknown method
@@ -1340,11 +1355,18 @@ def get_synced_data(
     """
     bag = _indexed_bag(bag_id)
 
-    topic_list = _topics_asked(bag, topics, topic)
-    if anchor is not None and anchor not in topic_list:
-        raise HTTPException(400, "Choose an anchor from the selected topics.")
+    from resurrector.core.sync import check_method, effective_tolerance_ms, tolerance_used, views_of
 
-    from resurrector.dashboard.synced_table import SyncedTable, WatchedBag, synced_tables, table_key
+    topic_list = _topics_asked(bag, topics, topic)
+    try:
+        check_method(method)
+        most_ms = effective_tolerance_ms(method, tolerance_ms)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    if anchor is not None and anchor not in topic_list:
+        raise HTTPException(400, not_synced(anchor, topic_list))
+
+    from resurrector.dashboard.synced_table import SyncedTable, WatchedBag, sync_to_file, synced_tables, table_key
 
     bf = WatchedBag(bag["path"], request)
 
@@ -1367,12 +1389,14 @@ def get_synced_data(
             **table.about,
         }
 
-    key = table_key(bag["path"], topic_list, method, tolerance_ms, anchor)
+    key = table_key(bag["path"], topic_list, method, most_ms, anchor)
     if key is not None and (kept := synced_tables.get(key)) is not None:
         return page(kept)
+    used: list[str] = []
     try:
         with _core_notes() as said:
-            df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms, anchor=anchor)
+            table = sync_to_file(
+                views_of(bf, topic_list), method=method, tolerance_ms=most_ms, anchor=anchor, on_anchor=used.append)
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers name the topics, or the bag and what's wrong with it
     except KeyError as e:
@@ -1380,14 +1404,14 @@ def get_synced_data(
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    if "timestamp_ns" not in df.columns:  # none of the topics has a message
-        df = pl.DataFrame(schema={"timestamp_ns": pl.Int64})
     left_out = {t: fields for t in dict.fromkeys(topic_list) if (fields := bf[t].left_out_fields())}
-    table = SyncedTable(df, {
+    table.about = {
+        "anchor": used[0] if used else anchor,
+        "tolerance_ms": tolerance_used(method, most_ms),
         # The core logs what it left out once per process: that's no answer to the second request.
-        "notes": held_value_notes(df, bf, topic_list, tolerance_ms) + said.notes({}),
+        "notes": said.notes({}),
         "left_out": left_out,
-    })
+    }
     if table.stored and key is not None:
         synced_tables.set(key, table)
     return page(table)
@@ -1563,30 +1587,45 @@ async def _core_error_handler(request: Request, exc: ResurrectorError) -> JSONRe
 def _bag_error_text(exc: Exception) -> str:
     """What's wrong with a bag, with the way out a page has: the exception's
     own names flags and Python calls."""
-    if not isinstance(exc, DamagedBagError):
-        return str(exc)
+    if isinstance(exc, UnreadableBagError) and exc.also:
+        return " ".join(map(_one_bag_error, (exc, *exc.also)))
+    return _one_bag_error(exc) if isinstance(exc, DamagedBagError) else str(exc)
+
+
+def _one_bag_error(exc: UnreadableBagError) -> str:
+    if not isinstance(exc, DamagedBagError) or exc.anywhere:  # neither names flags or Python calls
+        return exc.message
     return (
-        f"Can't read {exc.path}: {exc.what} Copy the bag again from where it was recorded if you can."
+        f"Can't read {exc.path}: {exc.what} {COPY_AGAIN}"
         + (" To save the rest as a bag of its own, plot a topic in the Explorer and use Trim manually."
            if exc.before or exc.after else "")
     )
 
 
-def _undecodable_detail(topics: list) -> dict[str, Any]:
-    """The ``detail`` of a 422 for topics the dashboard can't decode."""
+def _undecodable_detail(topics: list, anchor: str | None = None) -> dict[str, Any]:
+    """The ``detail`` of a 422 for topics the dashboard can't decode, or for
+    the ``anchor`` of a sync when that is the topic."""
     n = len(topics)
     listed = "; ".join(f"{t.topic} ({t.message_type}: {t.reason})" for t in topics)
+    it = "it" if n == 1 else "them"
+    damaged = any(t.damaged for t in topics)
+    ways_out = [
+        *([COPY_AGAIN[:-1]] if damaged else []),
+        *(["Load a folder of .msg definitions in the notice at the top of the bag's notebook"]
+          if any(t.loadable for t in topics) else []),
+    ]
+    last = "choose another anchor" if anchor is not None else f"leave {it} out{'' if damaged else f'; health still covers {it}'}"
+    way_out = f"{'. '.join(ways_out)}, or {last}." if ways_out else f"No definitions can help with that: {last}."
     return {
         "code": "undecodable_topics",
         "message": (
             f"{n} topic{'' if n == 1 else 's'} use{'s' if n == 1 else ''} a message type "
             f"Resurrector can't decode, so {'its' if n == 1 else 'their'} fields can't be "
-            f"read: {listed}. Load a folder of .msg definitions in the notice at "
-            f"the top of the bag's notebook, or leave {'it' if n == 1 else 'them'} out; health still covers "
-            f"{'it' if n == 1 else 'them'}."
-        ),
+            f"read: {listed}. {way_out}"
+        ) if anchor is None else f"{anchor_problem(topics[0])} {way_out}",
         "topics": [
-            {"topic": t.topic, "message_type": t.message_type, "reason": t.reason}
+            {"topic": t.topic, "message_type": t.message_type, "reason": t.reason,
+             "loadable": t.loadable, "damaged": t.damaged}
             for t in topics
         ],
     }
@@ -1597,7 +1636,7 @@ async def _undecodable_handler(request: Request, exc: UndecodableTopicError) -> 
     """A plot, sync, query, export or comparison asked for topics whose
     message type has no decoder: 422 naming each with the reason, and
     ``topics`` for the notebook's decoder notice."""
-    return JSONResponse(status_code=422, content={"detail": _undecodable_detail(exc.topics)})
+    return JSONResponse(status_code=422, content={"detail": _undecodable_detail(exc.topics, exc.anchor)})
 
 
 @app.get("/api/bags/{bag_id}/decoders")
@@ -1678,6 +1717,12 @@ def export_bag(
     sync: bool | None = Query(default=None, description="Time-align before export; overrides preset"),
     sync_method: str | None = Query(
         default=None, description="nearest, interpolate or sample_and_hold, with sync; overrides preset"),
+    sync_tolerance_ms: str | None = Query(
+        default=None, description="With sync, the largest time difference that counts as a match, in milliseconds or "
+                                  "'no limit' (left out: 50 for nearest, no limit for the other two)"),
+    sync_anchor: str | None = Query(
+        default=None, description="With sync, the exported topic whose messages define the rows "
+                                  "(left out: the one with the most messages)"),
     output_dir: str = Query(default="./export", description="Output directory"),
     preset: str | None = Query(default=None, description="Named export preset (lerobot, rlds, etc.)"),
     downsample_hz: float | None = Query(default=None, description="Downsample rate; overrides preset"),
@@ -1694,16 +1739,20 @@ def export_bag(
     """Run a synchronous bag export. Returns the output path on completion,
     with ``skipped_topics`` (nothing to write, with the reason), ``fields_left_out``
     (pixels, points and long arrays, which a table doesn't hold), ``replaced``
-    (an earlier export there is gone) and ``notes`` (anything else to know,
-    such as numbers that were rounded).
+    (an earlier export there is gone), ``sync`` (the method, tolerance and
+    anchor of a synced table, also those that were picked) and ``notes``
+    (anything else to know, such as numbers that were rounded).
 
     The dashboard's ExportDialog hits this. Writes the chosen format
     (parquet / hdf5 / csv / numpy / zarr / lerobot / rlds); chunk-streaming
     formats stay bounded by chunk size, while lerobot holds one episode's
-    frame grid and ignores ``sync``. Returns 503 (``capability_unavailable``)
-    when an export's extra is missing, 413 for a topic with more messages than
-    the format takes, 409 when the folder holds files this
-    export may not replace or would mix with (see
+    frame grid and ignores ``sync``. ``sync_method``, ``sync_tolerance_ms`` and
+    ``sync_anchor`` are those of :meth:`BagFrame.sync`, as
+    ``GET /api/bags/{bag_id}/sync`` takes them: a negative tolerance, an
+    unknown method, or an anchor that isn't exported or has no messages is a
+    400. Returns 503 (``capability_unavailable``) when an export's extra is
+    missing, 413 for a topic with more messages than the format takes, 409
+    when the folder holds files this export may not replace or would mix with (see
     ``resurrector.core.output_folder``), and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the chosen format can't store some
     columns. ``output_dir`` is validated against
@@ -1731,6 +1780,8 @@ def export_bag(
                 output=str(output),
                 sync=sync,
                 sync_method=sync_method,
+                sync_tolerance_ms=sync_tolerance_ms,
+                sync_anchor=sync_anchor,
                 downsample_hz=downsample_hz,
                 preset=preset,
                 skip_undecodable=skip_undecodable,
@@ -2672,25 +2723,31 @@ def create_dataset_version_api(
         "bag_refs": [{"path": "...", "topics": [...], "start_time": "...", "end_time": "..."}, ...],
         "topics": ["/imu/data", ...],
         "action_topics": ["/cmd_vel"],
-        "sync_config": {"method": "nearest", "tolerance_ms": 25},
+        "allow_any_action": false,
+        "sync_config": {"method": "nearest", "tolerance_ms": 25, "anchor": "/imu/data"},
         "export_format": "parquet",
         "downsample_hz": 50,
         "metadata": {"description": "...", "license": "MIT", "task": "...", ...}
       }
 
     ``topics`` applies to every bag that gives none of its own;
-    ``action_topics`` and ``metadata.task`` are for lerobot and rlds.
+    ``action_topics`` and ``metadata.task`` are for lerobot and rlds. An
+    action topic with data that an action has no place for (a camera, a
+    trajectory) is a 400 of kind ``not_an_action``; ``allow_any_action`` takes it.
+    ``tolerance_ms`` can be ``"no limit"``. ``sync_config`` needs none of its
+    fields: ``{}`` is a sync with the defaults.
 
-    Returns 404 for an unknown dataset, 400 for no bags, a bag that isn't
+    Returns the ``name``, the ``version`` and ``notes``: settings the version
+    has no use for, and what will stop its export as things are now. 404 for an unknown dataset, 400 for no bags, a bag that isn't
     there or can't be read, a topic a bag lacks, an anchor that isn't one of
     the topics, a value of the wrong type, an unknown format or sync method,
-    a negative tolerance or a version name that can't be a folder, and 409
+    a negative tolerance, nothing to export in any bag or a version name that can't be a folder, and 409
     for a version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
 
-    payload = fields(payload, "version", "bag_refs", "topics", "action_topics", "sync_config", "export_format",
-                     "downsample_hz", "metadata")
+    payload = fields(payload, "version", "bag_refs", "topics", "action_topics", "allow_any_action", "sync_config",
+                     "export_format", "downsample_hz", "metadata")
     version = text_field(payload, "version").strip()
     if not version:
         raise HTTPException(400, "'version' is required")
@@ -2699,23 +2756,25 @@ def create_dataset_version_api(
     if not isinstance(payload["bag_refs"], list):
         raise HTTPException(400, "'bag_refs' must be a list, with a 'path' for each bag.")
     bag_refs = [_made_from(BagRef, b, "bag_refs") for b in payload["bag_refs"]]
-    sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if payload.get("sync_config") else None
+    sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if "sync_config" in payload else None
     metadata = _made_from(DatasetMetadata, payload.get("metadata", {}), "metadata")
 
     mgr = _get_dataset_manager()
     try:
         try:
-            mgr.create_version(
-                dataset_name=name,
-                version=version,
-                bag_refs=bag_refs,
-                topics=payload.get("topics"),
-                action_topics=payload.get("action_topics"),
-                sync_config=sync_cfg,
-                export_format=text_field(payload, "export_format", "parquet"),
-                downsample_hz=payload.get("downsample_hz"),
-                metadata=metadata,
-            )
+            with _core_notes() as said:
+                mgr.create_version(
+                    dataset_name=name,
+                    version=version,
+                    bag_refs=bag_refs,
+                    topics=payload.get("topics"),
+                    action_topics=payload.get("action_topics"),
+                    allow_any_action=_flag(payload, "allow_any_action"),
+                    sync_config=sync_cfg,
+                    export_format=text_field(payload, "export_format", "parquet"),
+                    downsample_hz=payload.get("downsample_hz"),
+                    metadata=metadata,
+                )
         except KeyError as e:
             raise HTTPException(404, str(e))
         except InvalidDatasetVersionError as e:
@@ -2724,9 +2783,12 @@ def create_dataset_version_api(
             raise HTTPException(400, str(e))
         except DatasetExistsError as e:
             raise HTTPException(409, str(e))
+        except NotAnActionError as e:  # the form offers to send it again with allow_any_action
+            why = f"""{e.why} {e.way_out('choose "Add it anyway"')}"""
+            raise HTTPException(400, {"kind": "not_an_action", "message": str(e), "why": why})
         except (TypeError, ValueError) as e:  # a tolerance below 0, a bag that can't be read
             raise HTTPException(400, str(e))
-        return {"name": name, "version": version}
+        return {"name": name, "version": version, "notes": said.notes({})}
     finally:
         mgr.close()
 
@@ -2765,7 +2827,7 @@ def export_dataset_version_api(
     auto-README + reproducibility config under
     ``<output_dir>/<dataset>/<version>/``. Returns that folder's full path
     as ``output``, with ``skipped_topics`` (nothing to write, with the reason),
-    ``fields_left_out``, ``replaced`` and ``notes`` as the single-bag export
+    ``fields_left_out``, ``replaced``, ``sync`` and ``notes`` as the single-bag export
     route gives them. Synchronous; large datasets block the request. Returns 404 for an unknown dataset or version; 400
     when LeRobot can't store a camera's frames; 409 when the folder holds
     files that were changed since the last export or that no export wrote, or
@@ -2795,6 +2857,8 @@ def export_dataset_version_api(
             raise  # 422, see _undecodable_handler
         except LeRobotFrameShapeError as e:
             raise HTTPException(400, _frame_shape_message(e))
+        except NotAnActionError as e:  # a version from before that was checked
+            raise HTTPException(400, f"""{e.why} {e.way_out('add it as a new version and choose "Add it anyway"')}""")
         except ValueError as e:
             # The dataset and version were checked above, so a ValueError
             # here is about the bags' contents (a LeRobot frame error, a
@@ -3265,11 +3329,14 @@ def get_bag_density_api(
     topic: str | None = Query(default=None, description="Single topic; defaults to all"),
 ) -> dict[str, Any]:
     """Per-topic message-count histograms for the timeline ribbon.
+    ``damaged`` lists the parts of the bag that can't be read, in seconds
+    from its start: the counts are of the rest.
 
     Reuse the histogram while the recording version stays the same.
     """
     from resurrector.dashboard.cache import density_cache, file_version
     from resurrector.ingest.density import compute_density
+    from resurrector.ingest.parser import parse_bag
 
     bag = _indexed_bag(bag_id)
     if topic is not None and topic not in {t["name"] for t in bag["topics"]}:
@@ -3282,8 +3349,18 @@ def get_bag_density_api(
         return cached
 
     topics = None if topic is None else [topic]
-    result = compute_density(bag["path"], topics=topics, bins=bins)
-    response = {"bag_id": bag_id, "bins": bins, "density": result}
+
+    def read(start: float | None, end: float | None) -> dict[str, dict]:
+        window = [None if sec is None else parse_bag(bag["path"]).get_metadata().start_time_ns + sec_to_ns(sec)
+                  for sec in (start, end)]
+        return compute_density(bag["path"], topics, bins, *window)
+
+    (result, *others), damaged = _around_damage(read, None, None)
+    for part in others:
+        for name, counted in part.items():
+            result[name]["bins"] = [a + b for a, b in zip(result[name]["bins"], counted["bins"])]
+            result[name]["total"] += counted["total"]
+    response = {"bag_id": bag_id, "bins": bins, "density": result, "damaged": damaged}
     density_cache.set(cache_key, response)
     return response
 
@@ -3653,7 +3730,7 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
                     series_json(lines, start_ns, shift_sec=offset) for lines, start_ns, offset, _ in bags
                 ],
                 "totals": [n for *_, n in bags],
-                "downsampled": [n > max(4, max_points_per_bag) for *_, n in bags],
+                "downsampled": [n > max_points_per_bag for *_, n in bags],
                 "notes": notes,
             })
         tables = of_each_bag(lambda path, offset, label: align_bags_by_offset(

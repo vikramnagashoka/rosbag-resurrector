@@ -36,11 +36,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Coroutine
 
 from resurrector.bridge.playback import PlaybackEngine, PlaybackState
+from resurrector.core.part import naming
 from resurrector.ingest.parser import Message
 
 logger = logging.getLogger("resurrector.bridge.multibag")
@@ -178,13 +179,14 @@ class MultiBagPlayback:
         self._engines: list[PlaybackEngine] = []
         for cfg in configs:
             bid = cfg.bag_id
-            engine = PlaybackEngine(
-                bag_path=cfg.bag_path,
-                speed=speed,
-                topics=topics,
-                loop=loop,
-                message_callback=self._make_per_bag_callback(bid) if message_callback else None,
-            )
+            with naming(bag=bid):
+                engine = PlaybackEngine(
+                    bag_path=cfg.bag_path,
+                    speed=speed,
+                    topics=topics,
+                    loop=loop,
+                    message_callback=self._make_per_bag_callback(bid) if message_callback else None,
+                )
             self._engines.append(engine)
 
         # Bags whose offset hasn't elapsed yet this session, by engine index.
@@ -276,7 +278,7 @@ class MultiBagPlayback:
                 # leaves a playing one alone. One that is stopped in a session
                 # that goes on has finished, and play() would start it over.
                 if fresh or engine.state != PlaybackState.STOPPED:
-                    await engine.play()
+                    await self._naming(i, engine.play())
             elif pending.task is None:
                 self._schedule_start(i, pending)
         logger.info(
@@ -292,8 +294,8 @@ class MultiBagPlayback:
         # paused, ending with bag A paused while bag B goes on to start.
         # Each held bag keeps its unserved offset for the next play().
         cancelled = [t for p in self._pending.values() if (t := self._hold_start(p))]
-        for engine in self._engines:
-            await engine.pause()
+        for i, engine in enumerate(self._engines):
+            await self._naming(i, engine.pause())
         await asyncio.gather(*cancelled, return_exceptions=True)
         logger.info("MultiBagPlayback paused")
 
@@ -305,7 +307,7 @@ class MultiBagPlayback:
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(*[e.stop() for e in self._engines], return_exceptions=True)
+        await asyncio.gather(*[self._naming(i, e.stop()) for i, e in enumerate(self._engines)], return_exceptions=True)
         logger.info("MultiBagPlayback stopped")
 
     async def seek(self, t: float) -> None:
@@ -325,8 +327,8 @@ class MultiBagPlayback:
         await self.stop()
         # On a stopped engine, seek_ns() only repositions, within the bag: it
         # doesn't restart playback and doesn't suspend.
-        for engine, target_ns in zip(self._engines, targets):
-            await engine.seek_ns(target_ns)
+        for i, (engine, target_ns) in enumerate(zip(self._engines, targets)):
+            await self._naming(i, engine.seek_ns(target_ns))
         logger.info("MultiBagPlayback at %s s", ", ".join(f"{e.position_sec:.2f}" for e in self._engines))
 
     async def set_speed(self, speed: float) -> None:
@@ -338,8 +340,8 @@ class MultiBagPlayback:
         """
         # Neither engine.set_speed() nor the rescheduling suspends, so a
         # concurrent pause()/play() sees the speed change all or nothing.
-        for engine in self._engines:
-            await engine.set_speed(speed)
+        for i, engine in enumerate(self._engines):
+            await self._naming(i, engine.set_speed(speed))
         cancelled = []
         for i, pending in self._pending.items():
             task = self._hold_start(pending)
@@ -350,6 +352,11 @@ class MultiBagPlayback:
         logger.info("MultiBagPlayback speed = %.2fx", self.speed)
 
     # ----- Internals -----
+
+    async def _naming(self, index: int, call: Coroutine) -> None:
+        """Run a call of one engine so that what it logs, and what the playback it starts logs, names the bag."""
+        with naming(bag=self._configs[index].bag_id):
+            await call
 
     def _targets(self, t: float) -> list[int]:
         """The bag time in nanoseconds that ``t`` is for each engine."""
@@ -416,4 +423,4 @@ class MultiBagPlayback:
         if self._pending.get(index) is pending:
             del self._pending[index]
         if not self._stopped:
-            await engine.play()
+            await self._naming(index, engine.play())

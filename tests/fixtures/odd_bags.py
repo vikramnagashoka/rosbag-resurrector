@@ -29,6 +29,9 @@
   is a tree of its own.
 - ``marker_shapes``: 1 s of ``/shapes``, a marker of every kind that has
   points, a mesh, and four that can't be seen or not whole.
+- ``lost_definition``: 10 s at 10 Hz of ``/own``, whose definition only the
+  messages have (rosbag2's noRepeatedSchemas) and is damaged, with the first
+  seconds; and from 5 s on ``/later``, with a definition that reads.
 
 Run (the e2e launcher does)::
 
@@ -193,7 +196,26 @@ def _take(number: int) -> list[tuple]:
     return sorted(rows, key=lambda row: row[0])
 
 
+def _lost_definition(path: Path) -> None:
+    from mcap.writer import CompressionType
+    from mcap.writer import Writer as Plain
+
+    with open(path, "wb") as f:
+        w = Plain(f, chunk_size=1000, compression=CompressionType.NONE, repeat_schemas=False)
+        w.start(profile="ros2")
+        topics = [w.register_channel("/own", "cdr", w.register_schema("acme_msgs/msg/Own", "ros2msg", b"int32[3] a\nfloat32 b"))]
+        for i in range(101):
+            if i == 50:
+                own = w.register_schema("acme_msgs/msg/Later", "ros2msg", b"int32[3] c\nfloat32 d")
+                topics.append(w.register_channel("/later", "cdr", own))
+            for topic in topics:
+                w.add_message(topic, T0 + i * 100_000_000, b"\0\1\0\0" + struct.pack("<3if", 1, 2, 3, i), T0)
+        w.finish()
+    path.write_bytes(path.read_bytes().replace(b"int32[3] a", b"int32[2] a"))
+
+
 def write_odd_bags(folder: Path) -> None:
+    _lost_definition(folder / "lost_definition.fixture")
     robot = [f"/garmi/{side}/franka_robot_state_broadcaster/{name}" for side in ("left", "right") for name in STATES]
     messages = [(i * 50_000_000, topic, "f64", float(i)) for i in range(21) for topic in robot]
     messages += [(i * 100_000_000, "/log", "text", f"step {i}: pick up the red cube") for i in range(11)]

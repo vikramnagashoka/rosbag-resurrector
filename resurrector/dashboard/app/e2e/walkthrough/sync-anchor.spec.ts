@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { knownBag } from '../knownBag'
 import { test, expect } from './fixtures'
 
@@ -39,4 +41,53 @@ test('pick which topic supplies the rows of a synced table', async ({ page, capt
   await cell.getByLabel('Add a topic').selectOption('/fall')
   await expect(count).toContainText('First 50 of 2,001 rows')
   await expect(firstTime).toHaveText(/^0\.0+s$/)
+
+  await caption('Type another tolerance: the old rows go, and Enter brings the new ones')
+  await cell.getByLabel('Tolerance').fill('no limit')
+  await expect(cell.getByText('The settings changed. Press Enter to see their rows.')).toBeVisible()
+  await expect(count).toHaveCount(0)
+  await cell.getByLabel('Tolerance').press('Enter')
+  await expect(count).toContainText('First 50 of 2,001 rows')
+  await expect(cell.locator('.nb-cell-cmd')).toContainText('tolerance_ms="no limit"')
+})
+
+test('the Sync tab and the export take an anchor, a method and a tolerance too', async ({ page, caption, request }) => {
+  // Would catch: the settings of the notebook's sync cell missing where the
+  // classic Explorer aligns topics and where the table goes to a file.
+  const bag = await knownBag(request)
+  await page.goto(`/classic/bag/${bag.id}`)
+  await page.getByRole('button', { name: /^\/ramp / }).click()
+  await page.getByRole('button', { name: 'Sync', exact: true }).click()
+
+  await caption('Classic Explorer: /late_ramp as the anchor gives its 1,201 rows, from 8 seconds on')
+  for (const topic of ['/ramp', '/late_ramp']) await page.getByLabel(topic, { exact: true }).check()
+  await page.getByLabel('Anchor').selectOption('/late_ramp')
+  await page.getByLabel('Method').selectOption('sample_and_hold')
+  await page.getByLabel('Tolerance').fill('20')
+  await page.getByRole('button', { name: 'Synchronize' }).click()
+  await expect(page.getByText(/^First 200 of 1,201 rows/)).toBeVisible({ timeout: 10_000 })
+
+  await caption('A tolerance that isn’t a number says so, and nothing runs with the default instead')
+  await page.getByLabel('Tolerance').fill('2O')
+  await expect(page.getByText('The tolerance must be a number of milliseconds, 0 or more, or “no limit”.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Synchronize' })).toBeDisabled()
+
+  await caption('The export dialog has the same three once topics are synchronized')
+  await page.getByRole('button', { name: 'Export', exact: true }).first().click()
+  const dialog = page.getByRole('dialog', { name: 'Export data' })
+  await dialog.locator('select:has(option[value="hdf5"])').selectOption('csv')
+  await dialog.getByRole('button', { name: 'None', exact: true }).click()
+  for (const topic of ['/ramp', '/late_ramp']) await dialog.getByRole('checkbox', { name: topic, exact: true }).check()
+  await dialog.getByLabel('Synchronize topics before export').check()
+  await dialog.getByLabel('Anchor').selectOption('/late_ramp')
+  await dialog.getByLabel('Tolerance').fill('20')
+  const out = join(bag.root, 'synced-walkthrough')
+  await dialog.getByLabel('Output directory').fill(out)
+  await dialog.getByRole('button', { name: 'Export', exact: true }).click()
+  await expect(dialog.getByTestId('export-result')).toContainText('synced-walkthrough')
+  expect(readFileSync(join(out, 'synced.csv'), 'utf8').trim().split('\n')).toHaveLength(1202)   // with the header
+
+  await caption('LeRobot has its own frame grid, so the three go away')
+  await dialog.locator('select:has(option[value="hdf5"])').selectOption('lerobot')
+  await expect(dialog.getByLabel('Anchor')).toHaveCount(0)
 })

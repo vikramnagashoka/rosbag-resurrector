@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useId, useState } from 'react'
 import { secText } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 
@@ -33,6 +33,7 @@ export default function BookmarkDialog({ at, lastSec, topic, onSave, onClose }: 
   const dialog = useDialog(onClose)
   const [time, setTime] = useState(at.toFixed(3))
   const [text, setText] = useState('')
+  const outsideId = useId()
   // Untouched, it's the message's own time, to more digits than are shown.
   const sec = time === at.toFixed(3) ? at : time.trim() === '' ? NaN : Number(time)
   const inBag = sec >= 0 && sec <= (lastSec ?? Infinity) + 0.0005   // the end as it's written below
@@ -70,6 +71,8 @@ export default function BookmarkDialog({ at, lastSec, topic, onSave, onClose }: 
             <input
               aria-label="Time (sec)"
               value={time}
+              aria-invalid={inBag ? undefined : true}
+              aria-describedby={inBag ? undefined : outsideId}
               inputMode="decimal"
               onChange={e => setTime(e.target.value)}
               style={{ ...field, width: 96, padding: '4px 8px' }}
@@ -77,7 +80,7 @@ export default function BookmarkDialog({ at, lastSec, topic, onSave, onClose }: 
           </label>
           {' '}s from the bag&apos;s start{topic && <>, on <span style={{ color: '#58a6ff' }}>{topic}</span></>}
           {!inBag && (
-            <div role="alert" style={{ color: '#f85149', marginTop: 6 }}>
+            <div id={outsideId} role="alert" style={{ color: '#f85149', marginTop: 6 }}>
               Type a time from 0 {lastSec === null ? 's on' : `to ${secText(lastSec, 3)} s`}.
             </div>
           )}

@@ -338,21 +338,23 @@ def peak_bytes():
 views = {t: Text(t) for t in ("/a", "/b", "/c", "/d")}
 for c in views["/a"].iter_chunks(1000): pass
 before, rows = peak_bytes(), 0
-for c in iter_synchronize(views, engine="streaming", tolerance_ms=1e-6, chunk_size=1000): rows += c.height
+for c in iter_synchronize(views, engine="streaming", tolerance_ms=float(sys.argv[1]), chunk_size=1000): rows += c.height
 print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "rows": rows}))
 """
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
-def test_sync_memory_follows_a_small_chunk_size():
+@pytest.mark.parametrize("tolerance_ms", ["1e-6", "inf"])
+def test_sync_memory_follows_a_small_chunk_size(tolerance_ms):
     """Would catch: the 50,000 messages read for the columns held in
-    memory whatever ``chunk_size`` is (about 800 MB of text here)."""
+    memory whatever ``chunk_size`` is (about 800 MB of text here), or every
+    message within the tolerance."""
     import resurrector
 
     src_root = str(Path(resurrector.__file__).resolve().parents[1])
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (src_root, env.get("PYTHONPATH")) if p)
-    proc = subprocess.run([sys.executable, "-c", _SYNC_SMALL_CHUNK_CHILD],
+    proc = subprocess.run([sys.executable, "-c", _SYNC_SMALL_CHUNK_CHILD, tolerance_ms],
                           capture_output=True, text=True, env=env, check=False)
     assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -706,6 +708,45 @@ print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20}))
 """
 
 
+_SYNC_ROUTE_CHILD = """
+import json, resource, sys
+from fastapi.testclient import TestClient
+from resurrector.dashboard.api import app
+from resurrector.dashboard.synced_table import synced_tables
+from resurrector.ingest.indexer import BagIndex, index_bag
+from resurrector.ingest.scanner import scan_path
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+db, client, ids = BagIndex(), TestClient(app), []
+for bag in sys.argv[1:]:
+    ids.append(index_bag(db, scan_path(bag)[0])[0])
+db.close()
+peaks = []
+for i in ids:
+    r = client.get(f"/api/bags/{i}/sync", params={"topics": "/imu/data,/joint_states", "limit": 50, "around_sec": 50})
+    assert r.status_code == 200, r.text
+    peaks.append((r.json()["total"], peak_bytes() / 2**20))
+print(json.dumps(peaks))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_dashboard_sync_bounded(agent_bags, tmp_path):
+    """50 rows of a synced table, asked for as the page does. Would catch: a
+    table, or its topics, loaded whole. Measured Dec 26: 0 MB more for 8x the
+    rows, and 153 MB with the topics loaded."""
+    env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path), "RESURRECTOR_ALLOWED_ROOTS": str(agent_bags["1x"].parent)}
+    done = subprocess.run([sys.executable, "-c", _SYNC_ROUTE_CHILD, *(str(agent_bags[k]) for k in ("1x", "8x"))],
+                          capture_output=True, text=True, env=env, timeout=600)
+    assert done.returncode == 0, done.stderr[-2000:]
+    (small, before), (large, after) = json.loads(done.stdout.strip().splitlines()[-1])
+    assert (small, large) == (100_000, 800_000)
+    assert after - before < 60, f"8x the rows took {after - before:.0f} MB more"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
 def test_rlds_export_bounded(agent_bags, tmp_path):
     """An episode is one record, which TFDS reads whole, but it is written
@@ -797,6 +838,36 @@ def test_agent_tool_levels_off_after_the_first_chunk(joint_state_bags, tmp_path,
     assert big - small < 65, f"{name} peak RSS grew {big - small:.1f} MB from 200K to 800K messages"
 
 
+_ACTION_CHECK_CHILD = """
+import json, resource, sys
+from resurrector.core.bag_frame import BagFrame
+from resurrector.core.export import check_actions
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+bag = BagFrame(sys.argv[1])
+next(bag["/joint_states"].iter_chunks(10))  # load the decoder
+before = peak_bytes()
+check_actions([(bag, bag.topic_names)], ["/joint_states"], "lerobot")
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag["/joint_states"]._find_left_out(False).complete}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_action_topic_check_bounded(joint_state_bags):
+    """The check of an action topic reads it to the end when a list in it can
+    change length. Would catch: the rows kept."""
+    got = {}
+    for label, bag in joint_state_bags.items():
+        proc = subprocess.run([sys.executable, "-c", _ACTION_CHECK_CHILD, str(bag)], capture_output=True, text=True, timeout=600)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["4x"]["whole"] and got["16x"]["whole"], got
+    assert got["16x"]["delta_mb"] < 60 and got["16x"]["delta_mb"] - got["4x"]["delta_mb"] < 20, got
+
+
 @pytest.fixture(scope="session")
 def many_topic_agent_bags(tmp_path_factory):
     """600 topics at 2 Hz, 100 s and 800 s: the topic-count axis (DA-E2E-01)."""
@@ -834,6 +905,7 @@ def many_topic_agent_bags(tmp_path_factory):
     ("bag_summary", {"bag": "{bag}"}),
     ("explain_window", {"bag": "{bag}", "start": 10.0, "end": 20.0}),
     ("run_qc", {"path": "{bag}"}),
+    ("compare_bags", {"a": "{bag}", "b": "{bag}"}),
 ])
 def test_agent_tool_bounded_many_topics(many_topic_agent_bags, tmp_path, name, template):
     child = _AGENT_TOOL_CHILD.replace('"/imu/data"', '"/vehicle/diagnostics/sensor_000/status"').replace(

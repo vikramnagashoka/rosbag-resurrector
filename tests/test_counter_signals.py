@@ -12,7 +12,7 @@ from resurrector.core.cross_bag import _interpolated, difference_of_bags
 from resurrector.core.transforms import apply_polars_expression, apply_transform, filter_message
 from resurrector.ingest.indexer import BagIndex, index_bag
 from resurrector.ingest.scanner import scan_path
-from tests.fixtures.typed_bag import write_typed_bag
+from tests.fixtures.typed_bag import T0, write_typed_bag
 
 
 def counter(path, values, kind="int64", step=10**9):
@@ -146,15 +146,21 @@ def test_health_does_not_round_a_minimum_down(tmp_path):
     bag = BagFrame(write_typed_bag(tmp_path / "gap.mcap", {"/a": kind, "/b": kind},
                    [(t * 10**6, topic, {"n": t}) for topic in ["/a", "/b"] for t in times]))
 
-    def report(limit):
-        return bag.health_report(HealthConfig(gap_error_min_sec=limit, clock_jump_min_sec=limit,
+    def report(limit, clock):
+        return bag.health_report(HealthConfig(gap_error_min_sec=limit, clock_jump_min_sec=clock,
                                               loss_error_threshold=1.0)).issues
 
-    exact, above = report(1.5), report(1.5000000004)
-    assert any("Clock jump" in i.message for i in exact)
-    assert not any("Clock jump" in i.message for i in above)
-    assert [i.severity.name for i in exact if "Gap of" in i.message] == ["ERROR"] * 2
-    assert [i.severity.name for i in above if "Gap of" in i.message] == ["WARNING"] * 2
+    # A silence long enough to affect the recorder is reported once, at its original time.
+    exact, above = 1.5, 1.5000000004
+    for limit, severity in [(exact, "ERROR"), (above, "WARNING")]:
+        [shared] = report(limit, exact)
+        assert shared.check_name == "timestamp_ordering" and shared.details["jump_sec"] == exact
+        assert shared.topic is None and shared.severity.name == severity
+        separate = report(limit, above)
+        assert [(i.check_name, i.severity.name) for i in separate] == [("time_gaps", severity)] * 2
+        assert {i.topic for i in separate} == {"/a", "/b"}
+        assert {(i.start_time_ns, i.end_time_ns) for i in [shared, *separate]} == {
+            (T0 + 990_000_000, T0 + 2_490_000_000)}
 
 
 def test_a_counter_recorded_as_a_float_in_one_bag(tmp_path):

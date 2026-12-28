@@ -102,6 +102,11 @@ class UnsupportedSchema(ValueError):
         super().__init__(why)
         self.missing = missing
 
+    def fresh(self) -> "UnsupportedSchema":
+        """The same error, never raised. A cache holds and raises this: an error keeps
+        the frames it was raised through, with all they hold, for as long as it lives."""
+        return UnsupportedSchema(str(self), self.missing)
+
 
 class CDRDecodeError(ValueError):
     """A message's bytes don't fit its definition (truncated or corrupt)."""
@@ -679,13 +684,13 @@ def _compiled(type_name: str, definition: str | bytes, payload=None) -> tuple[Ca
     key = (type_name, raw, payload)
     hit = _cache.get(key)
     if isinstance(hit, UnsupportedSchema):
-        raise hit
+        raise hit.fresh()
     if hit is not None:
         return hit
     try:
         fns = _compile(type_name, raw.decode("utf-8", "replace"), payload)
     except UnsupportedSchema as exc:
-        _cache[key] = exc
+        _cache[key] = exc.fresh()
         raise
     _cache[key] = fns
     return fns

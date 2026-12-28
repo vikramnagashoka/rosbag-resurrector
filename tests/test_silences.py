@@ -111,6 +111,7 @@ def test_a_topic_of_three_nodes_that_send_together_has_no_silences(tmp_path):
 
 def test_switching_to_a_slower_mode_does_not_hide_an_earlier_outage(tmp_path, monkeypatch):
     from resurrector.agent import tools
+    from resurrector.core.contract import check_contract, infer_contract
     from resurrector.core.cross_bag import difference_of_bags
 
     def recorded(name, times_ms):
@@ -124,6 +125,22 @@ def test_switching_to_a_slower_mode_does_not_hide_an_earlier_outage(tmp_path, mo
     ts, diff = difference_of_bags(reference, actual, "/t", "data", max_points=6000)
     assert stats["gaps"]["count"] > 0
     assert np.isnan(diff[np.argmin(abs(ts - 1.2))])
+    assert check_contract(reference, infer_contract([actual])).passed
+
+
+def test_a_fast_run_across_blocks_is_not_a_burst():
+    from resurrector.ingest.pace import Tally
+
+    # Split a 120 ms run at the reader's first boundary (1,008 messages).
+    # Its two pieces alone would look like short bursts at 1 Hz.
+    first = np.arange(948) * 50_000
+    fast = first[-1] + S + np.arange(121) * 1_000_000
+    t = np.concatenate([first, fast, fast[-1] + np.arange(1, 21) * S])
+    whole, parts = Tally(), Tally()
+    whole.add(t, final=True)
+    parts.add(t[:1024])
+    parts.add(t[1024:], final=True)
+    assert parts.rate_while_sending() == whole.rate_while_sending() == pytest.approx(1067 / 0.16735)
 
 
 def _ten_hz(path, sent=lambda i: True):
@@ -240,8 +257,10 @@ def test_the_intervals_of_all_small_topics_come_from_one_read(tmp_path, monkeypa
     from resurrector.ingest import fast_mcap, parser
 
     passes, index_reads = [], []
-    sizes, times = parser.MCAPParser.iter_sizes, fast_mcap.topic_times
-    monkeypatch.setattr(parser.MCAPParser, "iter_sizes", lambda self, *a, **k: passes.append(1) or sizes(self, *a, **k))
+    times = fast_mcap.topic_times
+    for name in ("iter_sizes", "iter_timing"):
+        read = getattr(parser.MCAPParser, name)
+        monkeypatch.setattr(parser.MCAPParser, name, lambda self, *a, _read=read, **k: passes.append(1) or _read(self, *a, **k))
     monkeypatch.setattr(fast_mcap, "topic_times", lambda *a, **k: index_reads.append(1) or times(*a, **k))
     for name, n_passes, writer in (("indexed", 0, {"chunk_size": 4096}), ("unchunked", 1, {"chunk_size": 1 << 30})):
         passes.clear(), index_reads.clear()

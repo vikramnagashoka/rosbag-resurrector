@@ -62,7 +62,7 @@ from resurrector.core.export_listing import (
     SPLIT_MANIFEST,
     Inside,
     exports_in,
-    files_beside,  # for those who import it from here
+    files_beside,  # noqa: F401  (for those who import it from here)
     files_in,
     is_card,
     only,
@@ -259,6 +259,7 @@ class _Plan:
     # Stores without a record (0.9.0 left none): there, what the new one doesn't have.
     unknown: set[str] = field(default_factory=set)
     other_rows: dict[str, str] = field(default_factory=dict)  # and why that may not fit the new rows
+    other_settings: list[str] = field(default_factory=list)  # that an export this one replaces was made with
 
     @functools.cached_property
     def stay(self) -> set[str]:
@@ -281,6 +282,7 @@ def _check(
     stay = {f for part in beside for f in part["files"]}
     ours, changed = _earlier_files(output, parts, earlier, stay, verify=stage is not None)
     plan = _Plan(ours, changed, beside)
+    plan.other_settings = _other_settings([p for p in parts if not _beside(p, writes, about)], about)
     listed, there = ours | changed, _there(output, writes)
     made_by = {store: part for part in [about, *parts] for f in part.get("files", listed) if (store := store_of(f))}
     plan.unknown = {store_of(f) for f in there} - {store_of(f) for f in listed} - {None}
@@ -374,6 +376,14 @@ def _beside(part: dict[str, Any], writes: list[str], about: dict[str, Any]) -> d
     if not left or len(left) < len(files) and theirs != mine:
         return None
     return only(part, left)
+
+
+def _other_settings(replaced: list[dict[str, Any]], about: dict[str, Any]) -> list[str]:
+    """Which settings of the ``replaced`` exports differ from this one's."""
+    mine = about.get("settings")
+    return [name for key, name in (("sync", "sync"), ("downsample_hz", "downsampling"), ("split", "split"))
+            if mine is not None and any((s := p.get("settings")) is not None and s.get(key) != mine.get(key)
+                                        for p in replaced)]
 
 
 def _topics_lost(parts: list[dict[str, Any]], writes: list[str], about: dict[str, Any]) -> list[tuple[str, str, str]]:
@@ -525,6 +535,9 @@ def _place(hidden: Hidden, output: Path, new: dict[str, list], plan: _Plan, abou
     for name in removed:
         remove_empty_parents(output / name, output)
 
+    if plan.other_settings:
+        logger.warning("The export that this one replaces in %s was made with other settings (%s).", output,
+                       ", ".join(plan.other_settings))
     if removed:
         logger.warning("Removed from %s, left from the export this one replaces: %s.", output,
                        some([f"the exported arrays in {name}" if name in yours else name for name in removed]))

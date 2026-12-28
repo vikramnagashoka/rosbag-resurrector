@@ -126,6 +126,16 @@ _IgnoreTopic = Annotated[Optional[list[str]], typer.Option("--ignore-topic",
 )]
 
 
+def _limit(text: str) -> float:
+    """The value of an option that is a limit: a number, or ``no limit``."""
+    from resurrector.core.units import read_limit
+
+    try:
+        return read_limit("it", text)
+    except ValueError as e:
+        raise typer.BadParameter(f"{e}.") from None
+
+
 def _say_unused(ctx: typer.Context, **why: str) -> None:
     """Say of each option that does nothing in this run, if it was typed, ``why``."""
     if unused := [text for name, text in why.items() if ctx.get_parameter_source(name).name == "COMMANDLINE"]:
@@ -410,7 +420,6 @@ def scan(
     the dashboard's search, run `resurrector index-frames <path>` after it.
     """
     _setup_logging(verbose, log_file)
-    import duckdb
 
     from resurrector.core.exceptions import DamagedBagError, bag_problem
     from resurrector.ingest.indexer import BagIndex, index_bag
@@ -531,11 +540,28 @@ def info(
     load_paths(decoders)
     bf = _open_bag(path)
     if json_output is not None:
-        emit_json(_info_payload(path, whole=not is_stdout(json_output))[0], json_output, "Bag info")
-        return
-    health = bf.health_report()
-    print_bag_info(bf.metadata, health, recording_size(bf.path), _title(path, bf))
-    info_note(bf.undecodable_topics())
+        payload = _info_payload(path, whole=not is_stdout(json_output))[0]
+        emit_json(payload, json_output, "Bag info")
+    else:
+        health, why = _health_if_it_reads(bf)
+        print_bag_info(bf.metadata, health, recording_size(bf.path), _title(path, bf))
+        info_note(bf.undecodable_topics(), judged=not why)
+        payload = {"health_error": why}
+    if payload.get("health_error"):
+        raise _stop(payload["health_error"])
+
+
+def _health_if_it_reads(bf):
+    """``(health report, "")``, or an empty one without a score and why: what a bag's index says
+    of it can be shown without its messages, which may be damaged in part."""
+    from resurrector.core.exceptions import ResurrectorError
+    from resurrector.ingest.health_check import BagHealthReport
+
+    try:
+        return bf.health_report(), ""
+    except ResurrectorError as e:
+        show_traceback(e)
+        return BagHealthReport(score=None), str(e)
 
 
 def _info_payload(path: Path, whole: bool = False) -> tuple[dict, dict]:
@@ -544,16 +570,26 @@ def _info_payload(path: Path, whole: bool = False) -> tuple[dict, dict]:
     to the agent output budget as printed (indent 2), like a tool result.
     With ``whole``, for a file, it has every topic and issue instead.
 
+    Of a bag whose messages don't all read it has no scores, and
+    ``health_error``, which says why.
+
     Returns the payload and the health_check result it used (quicklook
     adds its issues).
     """
+    from resurrector.agent import tools as agent_tools
+
     ctx = _tool_context()
     if whole:
         # Capture this invocation's reports before trimming. The disk cache
         # may be read-only or disabled when file change times are unavailable.
         ctx.full_reports = {}
-    health = _tool_result("health_check", {"bag": str(path)}, ctx)
+    health = agent_tools.call("health_check", {"bag": str(path)}, ctx)
     summary = _tool_result("bag_summary", {"bag": str(path)}, ctx)
+    if failed := health.get("error"):
+        health = {"score": None, "topic_scores": {}, "issues": [], "issues_total": 0, "recommendations": []}
+        summary["health_error"] = failed["message"]
+        if ctx.full_reports is not None:
+            ctx.full_reports["health"] = health
     summary["health_score"] = health["score"]
     summary.pop("health_hint", None)  # "run health_check": it just ran
     if ctx.full_reports is not None:
@@ -698,23 +734,20 @@ def health(
         if format == "json":  # the reports themselves say it otherwise
             _say_which(i, len(paths), names[str(bag_path)])
         found, why = _try_bag(
-            bag_path, use=lambda bf: (bf.health_report(config), bf.has_checksums, bf.metadata.start_time_ns))
+            bag_path, use=lambda bf: (bf.health_report(config), bf.metadata.start_time_ns))
         if found is None:
-            if not is_folder:
+            if not is_folder and format != "json":
                 raise _stop(why)
             # One bad bag in a directory doesn't stop the others' reports.
             err_console.print(f"[red]{rich_escape(why)}[/red]")
             unreadable[str(bag_path)] = why
             continue
-        report, has_checksums, bag_start_ns = found
+        report, bag_start_ns = found
         ignored.update(report.ignored_topics)
         if format == "rich":
             print_health_report(report, names[str(bag_path)])
             if report.ignored_topics:
                 console.print(f"[dim]Ignored: {rich_escape(', '.join(report.ignored_topics))}[/dim]", highlight=False)
-            if not has_checksums:
-                console.print("[dim]This file stores no chunk checksums, so damage that only changes values "
-                              "can't be detected.[/dim]")
         entries[str(bag_path)] = {
             "score": report.score,
             "issues": [
@@ -744,7 +777,7 @@ def health(
         # Not console.print: Rich wraps long lines (a long bag path key
         # broke the JSON when piped) and reads [brackets] as markup.
         emit_json(entries, json_output, "Report")
-    if unreadable:
+    if unreadable and is_folder:
         console.print(f"\n[red]Checked {checked} of {checked + len(unreadable)} bags. "
                       f"{len(unreadable)} couldn't be read.[/red]", highlight=False)
     elif checked > 1:
@@ -978,7 +1011,7 @@ def list_bags(
     """
     from resurrector.cli.formatters import print_bag_list
     from resurrector.ingest.indexer import has_changed, is_missing, named_filter
-    from resurrector.ingest.scanner import say_missing
+    from resurrector.ingest.scanner import missing_note, say_missing
 
     for option, name, value in (("--after", "after", after), ("--before", "before", before),
                                 ("--has-topic", "topic", has_topic), ("--tag", "tag", tag)):
@@ -999,8 +1032,9 @@ def list_bags(
         index.close()
     for bag in bags:
         bag["missing"], bag["changed"] = is_missing(bag["path"]), has_changed(bag)
-        if not bag["missing"]:
-            say_missing(Path(bag["path"]))
+        bag["missing_part"] = None if bag["missing"] else missing_note(Path(bag["path"]))
+        if bag["missing_part"]:
+            say_missing(Path(bag["path"]), log=json_output is not None)  # the table has a line for each below
     if json_output is not None:
         emit_json(_list_payload(bags, total), json_output, "Bag list")
         return
@@ -1023,6 +1057,12 @@ def list_bags(
     _print_first(LIST_DAMAGED, damaged, lambda b: (
         f"[yellow]Damaged: {rich_escape(names[b['path']])}: {rich_escape(b['damage'])}[/yellow]"),
         f"{_command('health', _holding(b['path'] for b in damaged))} names the damaged parts")
+    incomplete: dict[tuple[Path, str], list[str]] = {}  # one line for all of a recording's files
+    for b in bags:
+        if b["missing_part"]:
+            incomplete.setdefault((Path(b["path"]).parent, b["missing_part"]), []).append(names[b["path"]])
+    _print_first(LIST_DAMAGED, [(some(of), note) for (_, note), of in incomplete.items()], lambda i: (
+        f"[yellow]Incomplete: {rich_escape(i[0])}: {rich_escape(i[1])}[/yellow]"), "--json - names them all")
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
                       f"index: {rich_escape(_command('prune', db=db))}[/yellow]", highlight=False, soft_wrap=True)
@@ -1033,7 +1073,7 @@ def list_bags(
 
 
 LIST_LIMIT = 100  # rows `resurrector list` shows without --limit
-LIST_DAMAGED = 5  # of them, how many it says the damaged part of
+LIST_DAMAGED = 5  # of them, how many it says the damaged part, or the missing file, of
 
 
 def _list_payload(bags: list[dict], total: int) -> dict:
@@ -1049,6 +1089,7 @@ def _list_payload(bags: list[dict], total: int) -> dict:
         "path": b["path"],
         "missing": b["missing"],
         "changed": b["changed"],
+        "missing_part": b["missing_part"],
         "format": b.get("format"),
         "size_bytes": b.get("size_bytes"),
         # A bag without messages has no start; its summary says 0, which is 1970.
@@ -1169,6 +1210,15 @@ def export(
              "sync_method if --preset is set. Ignored for lerobot, which "
              "always resamples onto its fps grid. e.g. --sync nearest",
     )] = None,
+    sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms", parser=_limit, metavar="MS",
+        help="With --sync or a preset that syncs: the largest time difference that counts as a match, in "
+             "milliseconds. Default: 50 for nearest, no limit for the others. "
+             "e.g. --sync-tolerance-ms 20, or 'no limit'",
+    )] = None,
+    sync_anchor: Annotated[Optional[str], typer.Option("--sync-anchor",
+        help="With --sync or a preset that syncs: the topic whose messages are the rows. Default: the one "
+             "with the most messages. e.g. --sync-anchor /camera/rgb",
+    )] = None,
     downsample: Annotated[Optional[float], typer.Option("--downsample",
         help="Resample to this rate in Hz before writing. Overrides the "
              "preset's downsample_hz if --preset is set. For lerobot this is "
@@ -1211,10 +1261,17 @@ def export(
         help="lerobot and rlds: topic whose fields are the `action` instead of "
              "the observation. Repeatable. e.g. --action-topic /cmd_vel",
     )] = None,
+    allow_any_action: Annotated[bool, typer.Option("--allow-any-action",
+        help="lerobot and rlds: take an --action-topic with data that an action has no "
+             "place for (a camera, a point cloud, a trajectory, a CAN frame, only text in "
+             "lerobot) instead of stopping. The action is then what else is in the message, "
+             "such as a picture's height and width, or isn't there. e.g. --allow-any-action",
+    )] = False,
     overwrite: Annotated[bool, typer.Option("--overwrite",
         help="Replace what is in the way in the output directory (another "
-             "bag's export, files of your own with the same names, an export "
-             "of this bag with other settings) instead of stopping. Your files "
+             "bag's export, files of your own with the same names or that you "
+             "changed, an export of this bag with other settings that this one "
+             "would replace only in part) instead of stopping. Your files "
              "under other names stay. e.g. --overwrite",
     )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
@@ -1262,7 +1319,7 @@ def export(
           resurrector export bag.mcap --preset lerobot --downsample 60 \\
               -o ./lerobot_60hz
     """
-    from resurrector.core.export import PRESETS, ExportError
+    from resurrector.core.export import PRESETS
 
     # --list-presets short-circuits to a table dump and exits
     if list_presets_flag and json_output is not None:
@@ -1309,10 +1366,12 @@ def export(
         ctx.fail("Missing argument 'PATH'. e.g. resurrector export run.mcap --preset lerobot")
 
     from resurrector.cli import undecodable
-    from resurrector.agent.tools import _count_failures as count_decode_failures
+    from resurrector.agent import budget
+    from resurrector.agent.tools import NOTE_CAP, _CoreWarnings, _count_failures as count_decode_failures
     from resurrector.core.exceptions import EarlierExportError, ResurrectorError, UndecodableTopicError
     from resurrector.core.output_folder import separate_summary
 
+    warned = ctx.with_resource(_CoreWarnings(show=True))  # from the first look at the bag on, for --json
     bf = _open_bag(path)
     if start is not None or end is not None:
         from resurrector.core.export import check_times
@@ -1369,16 +1428,22 @@ def export(
                             output=str(folder),
                             sync=do_sync,
                             sync_method=sync_method,
+                            sync_tolerance_ms=sync_tolerance_ms,
+                            sync_anchor=sync_anchor,
                             downsample_hz=downsample,
                             preset=preset,
                             split=split_dict,
                             split_strategy=split_strategy,
                             task=task,
                             action_topics=action_topic,
+                            allow_any_action=allow_any_action,
                             skip_undecodable=skip,
                             overwrite=overwrite,
                         )
                 except UndecodableTopicError as e:
+                    if e.anchor:
+                        undecodable.ask(e.topics, other_anchor="Choose another one with --sync-anchor.")
+                        continue
                     if skip:
                         err_console.print(
                             "[red]Export failed: none of the selected topics can be decoded, "
@@ -1404,8 +1469,9 @@ def export(
     if left_out:
         undecodable.left_out_note(left_out)  # stderr with --json -
     if json_output is not None:
-        emit_json(_export_payload(bf, Path(result_path), preset, split_dict, left_out, failures),
-                  json_output, "Export summary")
+        summary = _export_payload(bf, Path(result_path), preset, split_dict, left_out, failures)
+        budget.put_list(summary, "notes", warned.notes(summary), NOTE_CAP, "The rest are on stderr.")
+        emit_json(summary, json_output, "Export summary")
         return
     _say_exported(Path(result_path))
     if preset:
@@ -1416,6 +1482,7 @@ def export(
 
 
 def _say_exported(output: Path) -> None:
+    from resurrector.core.export import sync_text
     from resurrector.core.output_folder import files_beside, read_listing
 
     listing = read_listing(output)
@@ -1423,6 +1490,8 @@ def _say_exported(output: Path) -> None:
     beside = f" Beside it, from earlier exports: {rich_escape(some(there))}." if (there := files_beside(listing)) else ""
     console.print(f"[green]Exported to {rich_escape(str(output))}[/green]{instead}{'.' if beside else ''}{beside}",
                   soft_wrap=True)
+    if used := listing.get("sync"):
+        console.print(f"[dim]Synced: {rich_escape(sync_text(used))}.[/dim]", soft_wrap=True)
 
 
 def _export_failed(e: Exception) -> None:
@@ -1440,7 +1509,7 @@ def _export_payload(bf, result: Path, preset: Optional[str], split: Optional[dic
     format, path, files with the topic each holds, files_total, bytes), plus
     the preset, the split, the topics left out (undecodable, or no messages
     to write), the fields the format can't hold and the messages that failed
-    to decode. ``files`` and ``bytes`` count what this run wrote. It
+    to decode. The command adds ``notes``, the warnings none of these say. ``files`` and ``bytes`` count what this run wrote. It
     ``replaced`` an earlier export there, or left files of one ``beside`` it."""
     from resurrector.agent import budget
     from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP, _note_failures as note_failures
@@ -1458,6 +1527,8 @@ def _export_payload(bf, result: Path, preset: Optional[str], split: Optional[dic
     budget.put_list(out, "files", files, EXPORT_FILE_CAP, whole)
     out |= {"bytes": sum(f["bytes"] for f in files), "split": split, "replaced": listing.get("replaced", False)}
     budget.put_list(out, "beside", files_beside(listing), EXPORT_FILE_CAP, whole)
+    if used := listing.get("sync"):
+        out["sync"] = used
     if prefixes := listed_prefixes(listing):
         out["column_prefixes"] = prefixes
     fewer = "Export fewer topics at a time to see the rest."
@@ -1667,7 +1738,9 @@ def benchmark(
 
     A spec or baseline that can't be used, or a metric the baseline lacks
     under --fail-on-regression, is a one-line error and exit 2, so the gate
-    never passes without comparing.
+    never passes without comparing. A split recording with a file missing
+    fails it, and no baseline is written from one: the metrics are those of
+    the file that is there.
 
     Examples:
       Capture a baseline:
@@ -1679,9 +1752,9 @@ def benchmark(
               --baseline baseline.json --fail-on-regression
     """
     from resurrector.core.benchmark import (
-        UnknownMetricError, as_baseline, capture_baseline, load_baseline, load_specs, run_benchmark,
+        UnknownMetricError, as_baseline, capture_baseline, check_whole, load_baseline, load_specs, run_benchmark,
     )
-    from resurrector.core.exceptions import BenchmarkFileError
+    from resurrector.core.exceptions import BenchmarkFileError, IncompleteBagError
 
     update = _command("benchmark", "GOOD.mcap", "--metrics", metrics,
                       "--baseline", baseline or "baseline.json", "--update-baseline")
@@ -1709,14 +1782,19 @@ def benchmark(
         if absent := [spec.name for spec in specs if spec.name not in baseline_values]:
             raise _stop(f"{baseline} has no value for {', '.join(absent)}, so nothing would be compared. "
                         f"Write it again from a good bag: {update}", 2)
+    # A baseline that isn't there yet is written from this bag, which is said below.
+    write_baseline = baseline is not None and baseline_values is None
+    if write_baseline:
+        try:
+            check_whole(bag)
+        except IncompleteBagError as e:
+            raise _stop(str(e))
     _open_bag(bag)
 
     from resurrector.cli import undecodable
     from resurrector.core.exceptions import UndecodableTopicError
 
     undecodable.load_paths(decoders)
-    # A baseline that isn't there yet is written from this bag, which is said below.
-    write_baseline = baseline is not None and baseline_values is None
     if write_baseline:
         check_writable("--baseline", baseline)
     while True:
@@ -1745,7 +1823,8 @@ def benchmark(
     if json_output:
         emit_json(report.to_dict(), json_output, "Benchmark report")
         if fail_on_regression:
-            _say_failed([f"{bag.name}: {_regression(c)}" for c in report.checks if c.regressed])
+            _say_failed([f"{bag.name}: {why}" for why in (*filter(None, [report.missing_part]),
+                                                          *(_regression(c) for c in report.checks if c.regressed))])
     else:
         table = Table(title=f"Benchmark: {rich_escape(bag.name)}")
         table.add_column("Metric")
@@ -1773,7 +1852,10 @@ def benchmark(
         console.print(f"\nNothing was compared: {rich_escape(str(baseline))} didn't exist, so it was written "
                       f"from this bag. The next run compares with it.", highlight=False)
 
-    if fail_on_regression and report.regressed:
+    if not json_output and report.missing_part:
+        console.print(f"\n[red]{rich_escape(report.missing_part)} The metrics are those of this file alone.[/red]",
+                      highlight=False)
+    if fail_on_regression and not report.passed:
         raise typer.Exit(code=1)
 
 
@@ -1812,7 +1894,8 @@ def diff(
     json_output: Annotated[Optional[Path], json_option(
         "Write the structured diff as JSON to this path (stable schema, "
         "CI-friendly): topics added/removed, type/schema/rate/count "
-        "changes, duration + message deltas. e.g. --json diff.json.",
+        "changes, duration + message deltas, both rates of every topic. "
+        "e.g. --json diff.json.",
     )] = None,
     fail_on_change: Annotated[bool, typer.Option("--fail-on-change",
         help="Exit non-zero if any change is detected: a topic added or "
@@ -1823,17 +1906,18 @@ def diff(
              "e.g. --fail-on-change",
     )] = False,
 ):
-    """Compare topic lists, message counts, and durations across two bags.
+    """Compare topic lists, message counts, rates, and durations across two bags.
 
     Useful for "did this run record what the previous run did?" sanity
     checks and for diagnosing setup drift between recordings (a topic
     silently dropped, a frequency change of 10% or more, a duration
-    mismatch). It reads the bags' summaries, not their messages.
+    mismatch). It reads both bags to their end, about a second per GB, and
+    fails for one with a damaged part, naming the seconds that are damaged,
+    or a split recording with a file missing, naming the file.
 
     With **--json** you get a machine-readable structured diff (the same
     shape the dashboard's /api/diff endpoint returns); with
-    **--fail-on-change** the command becomes a CI gate. It then reads both
-    bags whole, about a second per GB, and one with a damaged part fails.
+    **--fail-on-change** the command becomes a CI gate.
 
     To draw one topic of several bags in one chart, use the dashboard's
     Compare cell or its Compare runs page.
@@ -1846,13 +1930,17 @@ def diff(
           resurrector diff baseline.mcap candidate.mcap --fail-on-change
     """
     from resurrector.cli.formatters import print_diff
-    from resurrector.core.bag_diff import diff_bags
+    from resurrector.core.bag_diff import diff_bags, read_whole
+    from resurrector.ingest.scanner import say_missing
 
-    opened = _open_bag(bag1), _open_bag(bag2)
-    if fail_on_change:  # a gate doesn't pass a bag with a damaged part, which the summaries don't show
-        for bf in opened:
-            bf._parser.read_through()
-    meta1, meta2 = (bf.metadata for bf in opened)
+    for b in (bag1, bag2):
+        say_missing(b, log=False)  # the error names it
+    opened = [_try_bag(b) for b in (bag1, bag2)]
+    if not all(bf for bf, _ in opened):
+        # Say what's wrong with both, also when one opens and isn't all there.
+        whys = [why or _try_bag(b, lambda bf: read_whole([b]))[1] for b, (_, why) in zip((bag1, bag2), opened)]
+        raise _stop("\n".join(dict.fromkeys(filter(None, whys))))
+    meta1, meta2 = (bf.metadata for bf, _ in opened)
     result = diff_bags(bag1, bag2)
     if json_output is not None:
         emit_json(result.to_dict(), json_output, "Diff")
@@ -1891,7 +1979,7 @@ def _report_payload(bag: Path, out_path: Path, result, baseline: Path | None = N
     }
     if baseline is not None:  # the report file caps these too
         diffed = f"`{command_line('diff', baseline, bag, '--json', 'diff.json')}` writes them all to a file."
-        hints |= dict.fromkeys(("topics_added", "topics_removed", "topic_changes"), diffed)
+        hints |= dict.fromkeys(("topics_added", "topics_removed", "topic_changes", "shared_topics"), diffed)
 
     def capped(d: dict, key: str) -> None:
         kept, meta = budget.cap_list(d.get(key) or [], REPORT_JSON_CAP, hint=hints.get(key, "The report file has the rest."))
@@ -1915,7 +2003,7 @@ def _report_payload(bag: Path, out_path: Path, result, baseline: Path | None = N
         [("probable_cause", cause), ("probable_cause_certainty", certainty)] if k == "probable_cause" else [(k, v)])}
     if isinstance(sections.get("diff"), dict):
         sections["diff"] = dict(sections["diff"])
-        for key in ("topics_added", "topics_removed", "topic_changes"):
+        for key in ("topics_added", "topics_removed", "topic_changes", "shared_topics"):
             capped(sections["diff"], key)
     return {"bag": str(Path(bag).resolve()), "path": str(out_path.resolve()), "format": result.format,
             **sections,
@@ -1971,7 +2059,8 @@ def report(
              "e.g. --format md")] = None,
     baseline: Annotated[Optional[Path], typer.Option("--baseline",
         help="A known-good bag to diff against. Adds a 'diff vs baseline' "
-             "section. e.g. --baseline good_run.mcap")] = None,
+             "section. If either bag has a damaged part, the report says so "
+             "instead, and the exit code is 1. e.g. --baseline good_run.mcap")] = None,
     use_llm: Annotated[bool, typer.Option("--llm",
         help="Have a Claude model write the summary (needs [copilot] + "
              "ANTHROPIC_API_KEY). Sends topic names and types, counts, rates, health issues and "
@@ -2054,6 +2143,9 @@ def report(
         err_console.print(f"[yellow]{rich_escape(note)}{rule_based}[/yellow]")
     if json_output is not None:
         emit_json(_report_payload(bag, Path(out_path), result, baseline), json_output, "Report findings")
+    if note := result.sections["diff_note"]:
+        err_console.print(f"[red]{rich_escape(note)}[/red]", soft_wrap=True)
+        raise typer.Exit(1)
 
 
 # Bag Contracts — versioned 'what a good run looks like' spec, enforced in CI.
@@ -2155,7 +2247,7 @@ def contract_check(
 
     Reports every violation (missing topic, a topic with no messages, wrong
     type, rate out of range or too few messages for a rate, missing TF
-    frame). It reads the whole bag, about a second per GB, and one with a
+    frame, a split recording with a file missing). It reads the whole bag, about a second per GB, and one with a
     damaged part fails. With --fail-on-violation it's a CI gate: exit 1 on a violation.
     A contract that can't be used (missing, not valid JSON/YAML, an unknown
     key such as a misspelled rule, a rate that isn't a number) is a one-line
@@ -2338,10 +2430,13 @@ def quicklook(
     load_paths(decoders)
     bf = _open_bag(path)
     if json_output is not None:
-        emit_json(_quicklook_payload(path, whole=not is_stdout(json_output)), json_output, "Quicklook")
+        payload = _quicklook_payload(path, whole=not is_stdout(json_output))
+        emit_json(payload, json_output, "Quicklook")
+        if payload.get("health_error"):
+            raise _stop(payload["health_error"])
         return
     meta = bf.metadata
-    health = bf.health_report()
+    health, why = _health_if_it_reads(bf)
     groups = classify_topics(bf.topic_names)
 
     # Header panel
@@ -2390,7 +2485,7 @@ def quicklook(
     console.print(table)
     if meta.message_count == 0:
         console.print("[yellow]The bag has no messages.[/yellow]")
-    info_note(bf.undecodable_topics())
+    info_note(bf.undecodable_topics(), judged=not why)
 
     # Highlight anomalies
     if health.issues:
@@ -2410,6 +2505,8 @@ def quicklook(
                      f"{_command('health', path)} lists them all", indent="  ")
 
     console.print()
+    if why:
+        raise _stop(why)
 
 
 def _quicklook_payload(path: Path, whole: bool = False) -> dict:
@@ -2478,7 +2575,6 @@ def watch(
     import os
     import time
 
-    import duckdb
 
     from resurrector.core.exceptions import DamagedBagError, bag_problem
     from resurrector.ingest.indexer import BagIndex, index_holder
@@ -2650,6 +2746,7 @@ def dataset_create(
 
 @dataset_app.command("add-version")
 def dataset_add_version(
+    ctx: typer.Context,
     name: Annotated[str, typer.Argument(
         help="Dataset name (must already exist via `dataset create`). "
              "e.g. pick-place-experiments",
@@ -2677,6 +2774,15 @@ def dataset_add_version(
              "nearest (within 50 ms), interpolate, sample_and_hold. Ignored for lerobot "
              "(always resampled onto its fps grid). e.g. --sync nearest",
     )] = None,
+    sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms", parser=_limit, metavar="MS",
+        help="With --sync: the largest time difference that counts as a match, in "
+             "milliseconds. Default: 50 for nearest, no limit for the others. "
+             "e.g. --sync-tolerance-ms 20, or 'no limit'",
+    )] = None,
+    sync_anchor: Annotated[Optional[str], typer.Option("--sync-anchor",
+        help="With --sync: the topic whose messages are the rows. Default: the one "
+             "with the most messages. e.g. --sync-anchor /camera/rgb",
+    )] = None,
     downsample: Annotated[Optional[float], typer.Option("--downsample",
         help="Resample to this Hz before export. For lerobot, the dataset "
              "fps, a whole number (default 30). e.g. --downsample 50",
@@ -2689,6 +2795,12 @@ def dataset_add_version(
         help="lerobot and rlds: topic whose fields are the `action` instead of "
              "the observation. Repeatable. e.g. --action-topic /cmd_vel",
     )] = None,
+    allow_any_action: Annotated[bool, typer.Option("--allow-any-action",
+        help="lerobot and rlds: take an --action-topic with data that an action has no "
+             "place for (a camera, a point cloud, a trajectory, a CAN frame, only text in "
+             "lerobot) instead of stopping. The action is then what else is in the message, "
+             "such as a picture's height and width, or isn't there. e.g. --allow-any-action",
+    )] = False,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
@@ -2715,7 +2827,10 @@ def dataset_add_version(
     )
     mgr = _open_datasets(db)
     bag_refs = [BagRef(path=str(b.resolve())) for b in bags]
-    sync_cfg = SyncConfig(method=sync_method) if sync_method else None
+    sync_cfg = None if sync_method is None else SyncConfig(sync_method, sync_tolerance_ms, sync_anchor)
+    if sync_cfg is None:
+        _say_unused(ctx, sync_tolerance_ms="--sync-tolerance-ms only applies with --sync",
+                    sync_anchor="--sync-anchor only applies with --sync")
     listing = _command("dataset", "list", db=db)
     try:
         vid = mgr.create_version(
@@ -2728,6 +2843,7 @@ def dataset_add_version(
             downsample_hz=downsample,
             metadata=DatasetMetadata(task=task) if task else None,
             action_topics=action_topic,
+            allow_any_action=allow_any_action,
         )
     except DatasetNotFoundError as e:
         # "--" keeps a name with a leading dash from reading as an option.
@@ -2815,6 +2931,9 @@ def dataset_export(
                                                     skip_undecodable=skip, on_bag=_say_which)
                         break
                     except UndecodableTopicError as e:
+                        if e.anchor:
+                            undecodable.ask(e.topics, other_anchor=f"For another one, add a version ({add_version}).")
+                            continue
                         if skip:  # nothing else is left to export
                             _export_failed(e)
                         skip = undecodable.ask(e.topics) == undecodable.SKIP
@@ -2917,9 +3036,11 @@ def _utc(value):
 
 
 def _version_text(v: dict) -> str:
-    """``v1``, or ``v1 (2 of 5 bags missing)`` for one that can't be exported as it is."""
+    """``v1``, or ``v1 (2 of 5 bags missing)`` for one that can't be exported as it is, and why."""
     total = len(set(v["bags"]))
-    lost = [f"{len(v[state])} of {total} bag{'' if total == 1 else 's'} {state}" for state in ("missing", "changed") if v[state]]
+    lost = [f"{len(v[state])} of {total} bag{'' if total == 1 else 's'} {state}" for state in ("missing", "changed", "incomplete") if v[state]]
+    if v["problem"]:
+        lost.append(f"can't be exported: {rich_escape(v['problem'])}")
     return rich_escape(v["version"]) + (f" [yellow]({', '.join(lost)})[/yellow]" if lost else "")
 
 
@@ -3179,6 +3300,7 @@ def index_frames_cmd(
     import duckdb
 
     from resurrector.core.exceptions import ClipModelError
+    from resurrector.core.part import naming
     from resurrector.core.vision import FrameSearchEngine
     from resurrector.cli.formatters import create_progress
     from resurrector.ingest.indexer import BagIndex, OnDemandIndex
@@ -3236,10 +3358,11 @@ def index_frames_cmd(
                                     completed=done + share)
 
                 try:
-                    results = engine.index_topics(
-                        bag["id"], bag_path, topic=topic, sample_hz=sample_hz,
-                        batch_size=batch_size, force=force, on_progress=show,
-                    )
+                    with naming(bag=names[str(bag_path)]):
+                        results = engine.index_topics(
+                            bag["id"], bag_path, topic=topic, sample_hz=sample_hz,
+                            batch_size=batch_size, force=force, on_progress=show,
+                        )
                 except (ImportError, ClipModelError) as e:
                     # The same for every bag: say it once.
                     err_console.print(f"[red]{rich_escape(str(e))}[/red]")

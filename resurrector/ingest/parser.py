@@ -9,46 +9,51 @@ an MCAP file come out of here in their ROS 2 form, name, definition and bytes
 from __future__ import annotations
 
 import errno
-import logging
+import math
 import os
+import re
 import shlex
 import struct
 import threading
 import zlib
+from array import array
 from collections import Counter, OrderedDict
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
-from itertools import islice
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 import numpy as np
 
-logger = logging.getLogger("resurrector.ingest.parser")
-
 from mcap.exceptions import McapError
 from mcap.reader import make_reader
-from mcap.records import Channel
+from mcap.records import Channel, Chunk, Message as McapMessage, Schema
+from mcap.stream_reader import StreamReader
 
 from resurrector.core.bag_text import short_repr
 from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, ImpossibleTimeError, NotABagError, UndecodableTopic,
     UnreadableBagError, bag_problem,
 )
+from resurrector.core.invocation import command_line
+from resurrector.core.part import bag_here, part_logger
 from resurrector.core.paths import user_path
-from resurrector.core.units import sec_to_ns
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.latched import LATCHED_QOS, LatchedMessages, is_latched
+from resurrector.ingest.pace import RUN_MESSAGES, RUNS, TOGETHER_NS, fast_runs
 from resurrector.ingest.ros2msg import (
     CDRDecodeError, FIELD_LESS_MAX, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
-    parse_definitions, payload_column, row_list_max, split_definitions,
+    ROW_LIST_MAX, parse_definitions, payload_column, row_list_max, split_definitions,
 )
 from resurrector.ingest.standard_msgs import STANDARD_TYPES
+
+logger = part_logger("resurrector.ingest.parser")
 
 
 @dataclass
@@ -126,10 +131,10 @@ class Message:
 _METADATA_DECODERS: set = set()  # filled with the built-in metadata-only decoders
 _BUILTIN_DECODERS: set = set()   # and with every built-in one
 _SUMMARIES: "OrderedDict[tuple, Any]" = OrderedDict()
-_CHANNEL_STATS: "OrderedDict[tuple, dict]" = OrderedDict()
+_KEPT: "OrderedDict[tuple, fast_mcap.Kept]" = OrderedDict()
 _SUMMARIES_LOCK = threading.Lock()
 _SUMMARIES_MAX = 2
-_CHANNEL_STATS_MAX = 256  # a few numbers each, and reading a file without an index again takes seconds
+_KEPT_MAX = 256  # a few numbers each, and reading a file without an index again takes seconds
 
 
 @dataclass
@@ -153,29 +158,52 @@ def _summary(f, reader):
         hit = _SUMMARIES.get(key)
         if hit is not None:
             _SUMMARIES.move_to_end(key)
+            fast_mcap.say_wrong(f, hit)
             return hit
+        kept = _KEPT.setdefault(key, fast_mcap.Kept())
+        while len(_KEPT) > _KEPT_MAX:
+            _KEPT.popitem(last=False)
     with _unreadable(f):
         summary = reader.get_summary()
         if summary is not None:
+            summary.kept = kept
             intact = _summary_intact(f)
             if intact is False:
                 raise ValueError("the index doesn't match its checksum")
             summary.unchecked = intact is None
-            if summary.unchecked and not fast_mcap.index_holds_up(summary, os.fstat(f.fileno()).st_size):
+            if not summary.unchecked:
+                fast_mcap.fill_in_times(f, summary)
+            elif not fast_mcap.index_holds_up(f, summary):
                 raise ValueError("the index lists data the file doesn't have")
     if summary is None:
         raise UnreadableBagError(f.name, ValueError("it has no index"))
-    if summary.statistics and summary.statistics.channel_count > len(summary.channels):
+    if (summary.statistics.channel_count > len(summary.channels) if summary.statistics else
+            any(not ci.message_index_offsets.keys() <= summary.channels.keys() for ci in summary.chunk_indexes)
+            or not summary.channels and fast_mcap.has_messages(f, summary)):
         raise UnreadableBagError(f.name, ValueError("its index leaves out its topics"), (
             "its index leaves out its topics (it was recorded with the noRepeatedChannels storage "
             "option). The mcap command-line tool (https://mcap.dev/guides/cli) can write a copy "
             f"with a full index: mcap recover {shlex.quote(f.name)} -o fixed.mcap"
         ))
+    if summary.statistics and any(n and cid not in summary.channels
+                                  for cid, n in summary.statistics.channel_message_counts.items()):
+        raise UnreadableBagError(f.name, ValueError("its index counts messages of a topic it doesn't list"))
+    add_schemas(f, summary)
+    summary.own = dict(summary.channels), dict(summary.schemas)
     _ros1_to_ros2(summary)
+    fast_mcap.use_kept(summary)
+    fast_mcap.say_wrong(f, summary)
     with _SUMMARIES_LOCK:
         _SUMMARIES[key] = summary
         while len(_SUMMARIES) > _SUMMARIES_MAX:
             _SUMMARIES.popitem(last=False)
+    return summary
+
+
+def own_summary(f, reader):
+    """:func:`_summary` with the channels and schemas as they are in the file, for a copy of it."""
+    summary = copy(_summary(f, reader))
+    summary.channels, summary.schemas = summary.own
     return summary
 
 
@@ -194,6 +222,103 @@ def _summary_intact(f) -> bool | None:
     return zlib.crc32(footer[:-12], zlib.crc32(f.read(end - start))) == crc
 
 
+@dataclass
+class _LostChannel(Channel):
+    """A channel whose message definition was in a part of the file that is damaged."""
+    lost: str = ""  # where, and what is wrong there
+
+
+def add_schemas(f, summary) -> None:
+    """Add the message definitions the index leaves out, as with the noRepeatedSchemas
+    storage option: they are among the messages, each before the first that uses it.
+
+    Most recorders write one right before that message, and some all of them at
+    the start, so those chunks are read first and seldom any other. A chunk that
+    is damaged gives none: a changed definition would decode every message of
+    its topic wrongly. The channels left without one become :class:`_LostChannel`.
+
+    A lost one costs no read of the whole file: past the first chunk that reads
+    and has a message of the channel (the second of those the index lists, should
+    its definition be repeated) there's nothing to look for. Only one that was
+    written long before the first message takes a read of all that lies between."""
+    counts = summary.statistics.channel_message_counts if summary.statistics else None
+    needed = {ch.id: ch.schema_id for ch in summary.channels.values()
+              if ch.schema_id and ch.schema_id not in summary.schemas and (counts is None or counts.get(ch.id))}
+    if not needed:
+        return
+    chunks = {ci.chunk_start_offset: ci for ci in sorted(summary.every_chunk, key=lambda ci: ci.chunk_start_offset)}
+    first: dict[int, int] = {}  # where in the file each channel's first message is
+    enough: dict[int, int] = {}  # and up to where to look for its definition
+    for at, ci in chunks.items():
+        for cid in needed.keys() & ci.message_index_offsets.keys():
+            if first.setdefault(cid, at) == enough.get(cid, at):
+                enough[cid] = at
+    broken: list[tuple[int, DamagedBagError]] = []  # what doesn't read, and where in the file it is
+
+    def take(record, here: int, size_in_index: int) -> None:
+        if isinstance(record, Chunk):
+            schemas, channels = fast_mcap.schemas_and_channels(fast_mcap.checked_records(
+                record.compression, record.data, record.uncompressed_size, record.uncompressed_crc, size_in_index,
+            ), other_types=bool(record.uncompressed_crc))
+        else:
+            schemas = [record] if isinstance(record, Schema) else []
+            channels = {record.channel_id} if isinstance(record, McapMessage) else set()
+        for schema in schemas:
+            summary.schemas.setdefault(schema.id, schema)
+        for cid in channels & needed.keys():
+            first[cid] = min(first.get(cid, here), here)
+            enough.setdefault(cid, here)
+
+    def last_place() -> float:
+        """Up to where in the file to look for the definitions that are still missing."""
+        places: dict[int, float] = {}
+        for cid, schema_id in needed.items():
+            if schema_id not in summary.schemas:
+                places[schema_id] = min(places.get(schema_id, math.inf), enough.get(cid, math.inf))
+        return max(places.values(), default=-1)
+
+    def doesnt_read(e: Exception, here: int, start: int, end: int) -> None:
+        why = e if isinstance(e, fast_mcap._Unreadable) else ValueError(
+            f"it can't be read: {e.strerror}" if isinstance(e, OSError) else "its bytes don't parse")
+        broken.append((here, fast_mcap.damaged(f.name, summary, why, start, end)))
+        for cid in [cid for cid, at in enough.items() if at == here]:  # the next one may have it
+            enough[cid] = next((at for at, ci in chunks.items() if at > here and cid in ci.message_index_offsets), here)
+
+    until, known = last_place(), (len(enough), len(summary.schemas), 0)
+    for at in dict.fromkeys([*list(chunks)[:1], *sorted(first.values()), *chunks]) or [0]:
+        if at > until:
+            continue
+        ci = chunks.get(at)  # None: there is no index, and this goes through all of the file
+        whole = ci or summary.statistics
+        here, start, end = at, whole.message_start_time if whole else 0, whole.message_end_time if whole else 0
+        try:
+            f.seek(at)
+            for record in StreamReader(f, skip_magic=at > 0, emit_chunks=True, record_size_limit=None).records:
+                here = at or f.tell()
+                if ci is not None and not isinstance(record, Chunk):
+                    raise fast_mcap._Unreadable("the index points at something else")
+                times = ci or (record if isinstance(record, Chunk) else None)
+                try:
+                    take(record, here, times.uncompressed_size if times else 0)
+                except Exception as e:  # what follows this chunk may read
+                    doesnt_read(e, here, times.message_start_time, times.message_end_time)
+                if known != (known := (len(enough), len(summary.schemas), len(broken))):
+                    until = last_place()
+                if ci is not None or here >= until:
+                    break
+                start = max(start, times.message_end_time if times else 0)
+        except Exception as e:
+            doesnt_read(e, here, start, max(start, end))
+    for cid, schema_id in needed.items():
+        # It was written before the channel's first message.
+        lost = [e for at, e in broken if at <= first.get(cid, at)]
+        if schema_id not in summary.schemas and lost:
+            e = lost[0].together_with(lost[1:])
+            part = "one of the damaged parts" if e.parts[1:] else "a damaged part"
+            summary.channels[cid] = _LostChannel(**vars(summary.channels[cid]), lost=(
+                f"its definition was in {part} of the bag, {e.where}: {'; '.join(e.reasons)}"))
+
+
 def _ros1_to_ros2(summary) -> None:
     """Rewrite the summary's ROS 1 channels and schemas to what
     :meth:`MCAPParser.read_messages` yields for them: ``sensor_msgs/Imu`` is
@@ -202,7 +327,7 @@ def _ros1_to_ros2(summary) -> None:
     it is, without a ``to_cdr``."""
     schemas = {}
     for cid, channel in summary.channels.items():
-        if channel.message_encoding != "ros1":
+        if channel.message_encoding != "ros1" or isinstance(channel, _LostChannel):
             continue
         schema = summary.schemas.get(channel.schema_id)
         to_cdr = None
@@ -241,26 +366,6 @@ def _reader(f):
         return make_reader(f, validate_crcs=True)
 
 
-def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_time_order=True) -> Iterator[tuple]:
-    """``(schema, channel, message)`` as the mcap reader yields them, for a
-    file :mod:`fast_mcap` can't read, with the errors ``fast_mcap`` raises."""
-    try:
-        for schema, channel, msg in reader.iter_messages(
-            topics=topics, start_time=start_time_ns, end_time=end_time_ns, log_time_order=log_time_order,
-        ):
-            if msg.log_time >= fast_mcap.TIME_LIMIT:
-                raise fast_mcap.impossible_time(f.name, summary, channel.id, msg.log_time)
-            yield schema, channel, msg
-    except (UnreadableBagError, OSError, MemoryError):
-        raise
-    except Exception as e:  # each decompressor has its own error types
-        raise UnreadableBagError(f.name, e, (
-            f"part of its data is damaged ({type(e).__name__}). The mcap command-line tool "
-            "(https://mcap.dev/guides/cli) can save what comes before that part: "
-            f"mcap recover {shlex.quote(f.name)} -o fixed.mcap"
-        )) from e
-
-
 def _unknown_channel(f, summary, log_time: int) -> UnreadableBagError:
     return fast_mcap.damaged(
         f.name, summary, ValueError(fast_mcap.NO_CHANNEL), log_time, log_time)
@@ -277,6 +382,93 @@ def _rate_hz(count: int, span_sec: float) -> float | None:
 def _file_key(f) -> tuple:
     st = os.fstat(f.fileno())
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+class _Windows:
+    """The messages of one topic that lie in its windows, as (times, sizes) of each: ``by_time``
+    and ``by_count`` give what :func:`fast_mcap.timing_in_windows` and
+    :func:`fast_mcap.timing_by_count` read from an index, for a file without one."""
+
+    def __init__(self, windows: list[tuple[int, int]], ranges: list[tuple[int, int]]) -> None:
+        self.windows, self.ranges, self.n = windows, ranges, 0
+        self.times, self.sizes = array("q"), array("q")
+        self.by_time = [fast_mcap.Timing(_MOST // len(windows)) for _ in windows]
+        self.by_count = [fast_mcap.Timing(last - first) for first, last in ranges]
+
+    def add(self, time: int, size: int) -> None:
+        self.times.append(time)
+        self.sizes.append(size)
+        if len(self.times) == 4096:
+            self.sort_in()
+
+    def sort_in(self) -> None:
+        t, size = np.array(self.times, np.int64), np.array(self.sizes, np.int64)
+        del self.times[:], self.sizes[:]
+        for timing, (lo, hi) in zip(self.by_time, self.windows):
+            if timing.n < _MOST and len(at := np.flatnonzero((t >= lo) & (t <= hi))):
+                timing.add(t[at], size[at])
+        for timing, (first, last) in zip(self.by_count, self.ranges):
+            if first < self.n + len(t) and last > self.n:
+                part = slice(max(0, first - self.n), last - self.n)
+                timing.add(t[part], size[part])
+        self.n += len(t)
+
+
+# How many messages at most a sample is made of, read from one window or taken from it:
+# a burst in one of several isn't how the topic sends.
+_MOST, _MOST_OF_SEVERAL = RUNS * RUN_MESSAGES, 8 * RUN_MESSAGES
+# Times that step back by less are messages stored slightly out of order.
+_STEP_NS = 100_000_000
+
+
+def _windows(topics: Iterable[TopicInfo]) -> tuple[dict, dict]:
+    """For each topic with more than EXACT_MESSAGES: the spans of time to look at, and the
+    numbers of the messages to look at if it is silent for most of that."""
+    from resurrector.ingest.health_check import EXACT_MESSAGES
+
+    windows, ranges = {}, {}
+    for topic in topics:
+        n, first, last = topic.message_count, topic.first_time_ns, topic.last_time_ns
+        if n <= EXACT_MESSAGES or first is None:
+            continue
+        first = max(1, first)  # 0: the recorder had no clock yet
+        if n <= _MOST or last <= first:
+            # A stopped clock can put the whole topic at one time.
+            windows[topic.name], ranges[topic.name] = [(first, last)], [(0, min(n, _MOST))]
+            continue
+        width = (last - first) * RUN_MESSAGES // n
+        starts = [first + k * (last - width - first) // (RUNS - 1) for k in range(RUNS)]
+        numbers = [k * (n - RUN_MESSAGES) // (RUNS - 1) for k in range(RUNS)]
+        windows[topic.name] = [(at, at + width) for at in starts]
+        ranges[topic.name] = [(i, i + RUN_MESSAGES) for i in numbers]
+    return windows, ranges
+
+
+def _enough(parts: list[tuple[np.ndarray, np.ndarray]]) -> bool:
+    """Whether these windows say how the topic sends: not if it was silent for three quarters of them."""
+    return sum(min(len(t), RUN_MESSAGES) for t, _ in parts) >= RUNS * RUN_MESSAGES / 4
+
+
+# One publisher's entry in rosbag2's list of them, which is YAML.
+_PROFILE = re.compile(r"^\s*-?\s*history:", re.MULTILINE)
+
+
+def _runs_of(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[list[np.ndarray], np.ndarray]:
+    """The intervals in each (times, sizes), whose messages are in the order they were written,
+    and all the sizes that are known. Where the times step back, by a clock that was set or because the topic
+    is stored in pieces, one run ends and another begins."""
+    runs, most = [], _MOST if len(parts) == 1 else _MOST_OF_SEVERAL
+    for t, _ in parts:
+        t = t[:most]
+        for piece in np.split(t, np.flatnonzero(np.diff(t) < -_STEP_NS) + 1):
+            if len(piece) > 1:
+                runs.append(np.diff(np.sort(piece)))
+    sizes = np.concatenate([np.zeros(0, np.int64), *(size[:most] for _, size in parts)])
+    return runs, sizes[sizes >= 0]
+
+
+def _joined(runs: list[np.ndarray]) -> np.ndarray:
+    return np.concatenate([np.zeros(0, dtype=np.int64), *runs])
 
 
 class MCAPParser:
@@ -325,7 +517,7 @@ class MCAPParser:
                     msg_type, schema, self._bag_bodies, channel, self._first_size(channel.topic))
             if reason is not None:
                 found[channel.topic] = UndecodableTopic(
-                    channel.topic, msg_type, reason, loadable=_not_cdr(channel, schema) is None)
+                    channel.topic, msg_type, reason, _loadable(channel, schema), isinstance(channel, _LostChannel))
         return [found[t] for t in sorted(found)]
 
     def _first_size(self, topic: str) -> int | None:
@@ -342,14 +534,9 @@ class MCAPParser:
             summary = _summary(f, reader)
 
             seen = self._channel_stats(f, summary)
+            start_time, end_time = fast_mcap.recording(summary)
             stats = summary.statistics
-            if stats:
-                start_time, end_time = stats.message_start_time, stats.message_end_time
-                total_count = stats.message_count
-            else:
-                start_time = min((first for _, first, _ in seen.values()), default=0)
-                end_time = max((last for _, _, last in seen.values()), default=0)
-                total_count = sum(n for n, _, _ in seen.values())
+            total_count = stats.message_count if stats else sum(n for n, _, _ in seen.values())
             duration_sec = max(end_time - start_time, 0) / 1e9
 
             # One entry per topic: a merged file can hold a topic on several channels.
@@ -406,24 +593,24 @@ class MCAPParser:
         and times from its message indexes, a few small reads; a file
         without one of the two (they're optional) is read through once. Times
         are None for a channel whose messages are all in a damaged part."""
-        key = _file_key(f)
-        with _SUMMARIES_LOCK:
-            hit = _CHANNEL_STATS.get(key)
-        if hit is not None:
-            return hit
+        kept = fast_mcap.kept(summary)
+        if kept.stats is not None:
+            return kept.stats
         out: dict[int, tuple[int, int | None, int | None]] = {}
         if summary.statistics:
             counts = {cid: n for cid, n in summary.statistics.channel_message_counts.items() if n}
             times = fast_mcap.channel_times(f, summary)
             if not counts.keys() <= times.keys():
-                times = self._read_times(f, summary)
+                times = {cid: span for cid, (_, *span) in fast_mcap.times_by_reading(f, summary)[0].items()}
             out = {cid: (n, *times.get(cid, (None, None))) for cid, n in counts.items()}
         else:
-            self._count_into(out)
-        with _SUMMARIES_LOCK:
-            _CHANNEL_STATS[key] = out
-            while len(_CHANNEL_STATS) > _CHANNEL_STATS_MAX:
-                _CHANNEL_STATS.popitem(last=False)
+            out, whole = fast_mcap.times_by_reading(f, summary)
+            if not whole and not out:  # nothing reads: this says why
+                self._count_into(out)
+            elif not whole:
+                fast_mcap.say(f, "is damaged in part, and has no count of its messages. The counts here are of those that read: "
+                              f"`{command_line('health', self.path)}` tells which part it is.", "counts")
+        kept.stats = out
         return out
 
     def _count_into(self, out: dict[int, tuple[int, int, int]]) -> None:
@@ -432,65 +619,43 @@ class MCAPParser:
             n, first, last = out.get(channel.id, (0, t, t))
             out[channel.id] = (n + 1, min(first, t), max(last, t))
 
-    def _read_times(self, f, summary) -> dict[int, tuple[int, int]]:
-        if hasattr(os, "pread"):
-            return fast_mcap.read_times(f, summary)
-        seen: dict[int, tuple[int, int, int]] = {}
-        with suppress(UnreadableBagError):  # Windows: the messages before the damage
-            self._count_into(seen)
-        return {cid: span for cid, (_, *span) in seen.items()}
-
     def _raw(
         self,
         topics: list[str] | None,
         start_time_ns: int | None,
         end_time_ns: int | None,
         prefix_for: Callable[[Any, Any], int | None] | None = None,
-        together: Iterable[str] = (),
     ) -> Iterator[tuple[Any, Any, int, int, bytes, int, int, int]]:
         """``(channel, schema, log_time, sequence, data, size, data_offset, publish_time)``
-        per message, in log-time order: the fast indexed reader when the
-        file allows it, else the mcap reader. Both yield the same messages
-        in the same order.
+        per message, in log-time order.
 
         ``prefix_for(channel, schema)`` may name how many payload bytes a
-        channel's caller needs; the fast reader then may cut ``data`` to
+        channel's caller needs; the reader then may cut ``data`` to
         that (``size`` stays the full length, ``data_offset`` is where the
         payload starts in the file, -1 if it can't be re-read from there).
-
-        ``together`` names the topics a caller reads one after another, this
-        one among them; see :func:`fast_mcap.iter_raw`.
         """
         if isinstance(topics, str):
             topics = [topics]
         with open(self.path, "rb") as f:
-            reader = _reader(f)
-            summary = _summary(f, reader)
-            if fast_mcap.can_read(summary):
-                schemas = summary.schemas
-                info = {
-                    cid: (ch, schemas.get(ch.schema_id) if ch.schema_id else None)
-                    for cid, ch in summary.channels.items()
-                }
-                prefix = None
-                if prefix_for is not None:
-                    prefix = {cid: n for cid, (ch, sc) in info.items()
-                              if (n := prefix_for(ch, sc)) is not None}
-                try:
-                    for m in fast_mcap.iter_raw(
-                        f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
-                        prefix or None, _channel_ids(summary, together),
-                    ):
-                        channel, schema = info[m.channel_id]
-                        yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset, m.publish_time
-                except KeyError:
-                    raise _unknown_channel(f, summary, m.log_time) from None
-                return
-            for schema, channel, msg in _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns):
-                # The reader's schemas and channels are the file's own.
-                channel = summary.channels.get(channel.id, channel)
-                schema = summary.schemas.get(channel.schema_id, schema)
-                yield channel, schema, msg.log_time, msg.sequence, msg.data, len(msg.data), -1, msg.publish_time
+            summary = _summary(f, _reader(f))
+            schemas = summary.schemas
+            info = {
+                cid: (ch, schemas.get(ch.schema_id) if ch.schema_id else None)
+                for cid, ch in summary.channels.items()
+            }
+            prefix = None
+            if prefix_for is not None:
+                prefix = {cid: n for cid, (ch, sc) in info.items()
+                          if (n := prefix_for(ch, sc)) is not None}
+            try:
+                for m in fast_mcap.iter_raw(
+                    f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
+                    prefix or None,
+                ):
+                    channel, schema = info[m.channel_id]
+                    yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset, m.publish_time
+            except KeyError:
+                raise _unknown_channel(f, summary, m.log_time) from None
 
     def read_messages(
         self,
@@ -537,9 +702,9 @@ class MCAPParser:
                                       data=_decode_failure(msg_type, data, exc, failures))
                         continue
                 parsed = _decode_with(decoder, msg_type, data, failures)
-                if parsed.get("_unparsed") and msg_type not in warned:
-                    _warn_unparsed(channel.topic, msg_type, reason)
-                    warned.add(msg_type)
+                if parsed.get("_unparsed") and (kind := msg_type if schema else channel.topic) not in warned:
+                    _warn_unparsed(channel.topic, msg_type, reason, _loadable(channel, schema))
+                    warned.add(kind)
                 yield Message(topic=channel.topic, timestamp_ns=log_time, data=parsed,
                               raw_data=data, sequence=sequence, publish_time_ns=publish_time)
         finally:
@@ -581,6 +746,13 @@ class MCAPParser:
         with open(self.path, "rb") as f:
             return fast_mcap.has_checksums(f, _summary(f, _reader(f)))
 
+    def file_faults(self) -> tuple[str, str]:
+        """What was found wrong with the file though its messages read, so far: its times, and
+        a part that can't be found. Each a sentence that begins after the file's name, or ""."""
+        with open(self.path, "rb") as f:
+            summary = _summary(f, _reader(f))
+        return fast_mcap.wrong_times(summary), fast_mcap.kept(summary).lost
+
     def iter_raw(
         self,
         topics: list[str] | None = None,
@@ -605,7 +777,7 @@ class MCAPParser:
     ) -> Iterator[tuple[str, int, int]]:
         """Yield ``(topic, log_time_ns, payload_size)``, reading as little as possible.
 
-        For health checks and density, which need nothing else: in an
+        For density and frame times, which need nothing else: in an
         indexed, uncompressed file only each message's record header is
         read, so a bag of camera frames costs a fraction of its size.
         """
@@ -628,8 +800,7 @@ class MCAPParser:
         has its own clock); 0 when the message left it unset.
         """
         with open(self.path, "rb") as f:
-            reader = _reader(f)
-            summary = _summary(f, reader)
+            summary = _summary(f, _reader(f))
             per_topic = Counter(ch.topic for ch in summary.channels.values())
             stamp: dict[int, Callable[[bytes], int] | None] = {}
             for cid, ch in summary.channels.items():
@@ -638,33 +809,26 @@ class MCAPParser:
                     per_topic[ch.topic] == 1 and (ch.message_encoding == "cdr" or _to_cdr(ch))
                     and _starts_with_header(summary.schemas.get(ch.schema_id))) else None
             topics = {cid: ch.topic for cid, ch in summary.channels.items()}
-            if fast_mcap.can_read(summary):
-                prefix = {cid: _STAMP_BYTES if s else 0 for cid, s in stamp.items()}
-                for log_time, _, cid, _, _, data, size, _ in fast_mcap.iter_file_order(
-                    f, summary, start_time_ns, end_time_ns, prefix,
-                ):
-                    if cid not in topics:
-                        raise _unknown_channel(f, summary, log_time)
-                    yield topics[cid], log_time, size, stamp[cid](data) if stamp[cid] else None
-                return
-            for _, channel, msg in _mcap_messages(
-                f, reader, summary, None, start_time_ns, end_time_ns, log_time_order=False,
+            prefix = {cid: _STAMP_BYTES if s else 0 for cid, s in stamp.items()}
+            for log_time, _, cid, _, _, data, size, _ in fast_mcap.iter_file_order(
+                f, summary, start_time_ns, end_time_ns, prefix,
             ):
-                read = stamp.get(channel.id)
-                yield channel.topic, msg.log_time, len(msg.data), read(msg.data) if read else None
+                if cid not in topics:
+                    raise _unknown_channel(f, summary, log_time)
+                yield topics[cid], log_time, size, stamp[cid](data) if stamp[cid] else None
 
-    def read_through(self) -> None:
+    def read_through(self, progress: Callable[[int], None] | None = None) -> None:
         """Raise :class:`UnreadableBagError` when a part of the bag doesn't
         read or a log time isn't a real one. A damaged bag's summary looks like
-        a good one's, so whoever calls a bag good reads all of it, about a second per GB."""
-        for _ in self.iter_timing():
-            pass
-
-    def refuse_impossible_times(self) -> None:
-        """Raise :class:`ImpossibleTimeError` for a bag whose durations and
-        rates come from a log time that isn't one. Other bags aren't read."""
-        if self.get_metadata().end_time_ns >= fast_mcap.TIME_LIMIT:
-            self.read_through()
+        a good one's, so whoever calls a bag good reads all of it, about a second
+        per GB. ``progress`` is called with the count so far, every 100,000
+        messages and at the end, and can raise to stop."""
+        n = 0
+        for n, _ in enumerate(self.iter_timing(), 1):
+            if progress is not None and n % 100_000 == 0:
+                progress(n)
+        if progress is not None:
+            progress(n)
 
     def all_damage(self, found: DamagedBagError, progress: Callable[[int], None] | None = None) -> DamagedBagError:
         """``found``, the part a read stopped at, as the error that names all
@@ -677,90 +841,136 @@ class MCAPParser:
             parts = fast_mcap.damaged_parts(f, _summary(f, _reader(f)), progress)
         return parts[0].together_with(parts[1:]) if parts else found
 
-    def typical_timing(
+    def sampled_timing(
         self, start_time_ns: int | None = None, end_time_ns: int | None = None,
-    ) -> dict[str, tuple[float, float]]:
-        """``{topic: (median interval in ns, median payload size)}`` from a
-        sample of the message index (no messages are read). Topics with few
-        messages in the sample, and files without an index, are left out."""
+        progress: Callable[[int], None] | None = None, topics: Iterable[TopicInfo] | None = None,
+    ) -> dict[str, tuple[list[np.ndarray], np.ndarray]]:
+        """``{topic: (runs of intervals in ns, payload sizes)}`` of each topic with more than
+        EXACT_MESSAGES: RUNS times about RUN_MESSAGES messages in a row, at times spread evenly
+        over its length, from the message index or, if that can't be used, from the messages.
+        How the file is cut into chunks makes no difference. ``topics``: what each has in that
+        time, if that isn't all of the bag."""
+        return dict(self.iter_samples(start_time_ns, end_time_ns, progress, topics))
+
+    def iter_samples(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+        progress: Callable[[int], None] | None = None, topics: Iterable[TopicInfo] | None = None,
+    ) -> Iterator[tuple[str, tuple[list[np.ndarray], np.ndarray]]]:
+        """:meth:`sampled_timing` one topic after the other, for a bag with 1000 of them."""
+        windows, ranges = _windows(self._infos().values() if topics is None else topics)
+        if not windows:
+            return
+        found = None
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
-            if not fast_mcap.can_read(summary):
-                return {}
-            return fast_mcap.typical_timing(f, summary, start_time_ns, end_time_ns)
+            if fast_mcap.has_message_index(summary):
+                with suppress(ValueError, KeyError, struct.error):  # a damaged index: read the messages
+                    # The index uses closed windows, but a caller's end is exclusive.
+                    # Without slice metadata these windows cover the whole recording.
+                    start = max(1, start_time_ns or 1)
+                    end = fast_mcap.TIME_LIMIT if end_time_ns is None else end_time_ns
+                    if start_time_ns is not None or end_time_ns is not None:
+                        windows = {t: [(max(start, a), min(end - 1, b)) for a, b in spans]
+                                   for t, spans in windows.items()}
+                    by_time = fast_mcap.timing_in_windows(f, summary, windows, _MOST)
+                    if silent := {t: ranges[t] for t, parts in by_time.items()
+                                  if len(ranges[t]) > 1 and not _enough(parts)}:
+                        by_time |= fast_mcap.timing_by_count(
+                            f, summary, silent, start, end)
+                    found = by_time
+        if found is None:
+            found = self._timing_by_reading(windows, ranges, start_time_ns, end_time_ns, progress)
+        for topic in list(found):
+            yield topic, _runs_of(found.pop(topic))
+
+    def interval_runs(self, topic: str) -> list[np.ndarray]:
+        """Intervals between messages of ``topic`` over the whole bag, in runs: all of a small
+        topic's as one, else RUNS samples (:meth:`iter_samples`). From the message index, or
+        without one from the messages. Empty where the times don't read."""
+        return self._from_runs(topic, "intervals", list) or []
 
     def intervals_ns(self, topic: str) -> np.ndarray:
-        """The intervals between messages of ``topic`` over the whole bag: all of
-        a small topic's, else a sample. From the message index, or without one
-        its first messages. Empty where the times don't read."""
+        """:meth:`interval_runs` in one array, for what doesn't mind where a run ends."""
+        return _joined(self.interval_runs(topic))
+
+    def _from_runs(self, topic: str, name: str, make: Callable[[list[np.ndarray]], Any]) -> Any:
+        """What ``make`` makes of the :meth:`interval_runs` of ``topic``, and of the others that
+        cost no more; None without a message. It is kept with the summary as ``name``, for as
+        long as the file is the same. The runs of 1000 topics are 16 MB: who needs a number of
+        each keeps that."""
+        from resurrector.ingest.health_check import EXACT_MESSAGES
+
+        count = self._infos()[topic].message_count
+        if not count:
+            return None
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
-            # Kept with the summary, for as long as the file is the same.
-            kept = summary.__dict__.setdefault("intervals", {})
+            kept = summary.__dict__.setdefault(name, {})
             if topic not in kept:
-                indexed = summary.chunk_indexes and fast_mcap.can_read(summary)
-                try:
-                    found = self._indexed_intervals(f, summary, topic) if indexed else {}
-                except (ValueError, KeyError, struct.error):  # a damaged index
-                    found = {}
-                kept.update(found if topic in found else self._first_intervals())
-        return kept[topic]
+                if count > EXACT_MESSAGES:
+                    found = ((t, runs) for t, (runs, _) in self.iter_samples())
+                else:
+                    found = self._small_intervals(f, summary, topic).items()
+                kept.update((t, make(runs)) for t, runs in found)
+        return kept.get(topic)
 
-    def _indexed_intervals(self, f, summary, topic: str) -> dict[str, np.ndarray]:
-        """:meth:`intervals_ns` of ``topic``, and of the others that cost no more."""
+    def _small_intervals(self, f, summary, topic: str) -> dict[str, list[np.ndarray]]:
+        """:meth:`interval_runs` of a topic with no more than EXACT_MESSAGES, and of the others that cost no more."""
         from resurrector.ingest.health_check import EXACT_MESSAGES
 
-        info = self._infos()[topic]
-        if info.message_count <= EXACT_MESSAGES:
-            # A read per chunk: the other small topics' times are beside this one's.
-            few = len(summary.chunk_indexes) <= 4 * EXACT_MESSAGES
-            small = [t for t, i in self._infos().items() if t == topic or few and i.message_count <= EXACT_MESSAGES]
-            return {t: np.diff(at) for t, at in fast_mcap.topic_times(f, summary, small).items() if len(at)}
-        if "sampled" not in summary.__dict__:
-            summary.sampled = {t: d for t, (d, _) in fast_mcap.sampled_timing(f, summary).items()}
-        found = summary.sampled.get(topic)
-        if found is not None and found.mean() * 1.5 >= 1e9 / (info.frequency_hz or np.inf):
-            return {topic: found}
-        # Each piece of the sample lay within a burst, or none in an outage.
-        # So eight windows as long as 512 messages take on average.
-        width = int(512e9 / info.frequency_hz) if info.frequency_hz else 1
-        starts = np.linspace(info.first_time_ns, max(info.first_time_ns, info.last_time_ns - width), 8).astype(np.int64)
-        return {topic: np.concatenate([
-            np.diff(fast_mcap.topic_times(f, summary, [topic], int(t), int(t) + width, limit=EXACT_MESSAGES)[topic])
-            for t in starts])}
+        small = [t for t, i in self._infos().items() if i.message_count <= EXACT_MESSAGES]
+        if fast_mcap.has_message_index(summary):
+            with suppress(ValueError, KeyError, struct.error):  # a damaged index: read the messages
+                # A read per chunk: the other small topics' times are beside this one's.
+                here = small if len(summary.chunk_indexes) <= 4 * EXACT_MESSAGES else [topic]
+                return {t: [np.diff(at)] for t, at in fast_mcap.topic_times(f, summary, here).items() if len(at)}
+        times: dict[str, array] = {t: array("q") for t in small}
+        with suppress(DamagedBagError, ImpossibleTimeError):
+            for name, t, _ in self.iter_sizes(small):
+                if t:  # 0: the recorder had no clock yet
+                    times[name].append(t)
+        return {t: [np.diff(np.sort(np.array(at, dtype=np.int64)))] for t, at in times.items() if len(at)}
 
-    def _first_intervals(self) -> dict[str, np.ndarray]:
-        """The intervals between the first messages of each topic, in one pass that
-        ends when each has enough, or where the bag is damaged."""
-        from resurrector.ingest.health_check import EXACT_MESSAGES
-
-        wanting = {t: min(i.message_count, EXACT_MESSAGES) for t, i in self._infos().items()}
-        times: dict[str, list[int]] = {t: [] for t in wanting}
-        wanting = {t: n for t, n in wanting.items() if n}
-
-        def read(end_ns: int | None = None) -> None:
-            for topic, t, _ in self.iter_sizes(list(wanting), end_time_ns=end_ns) if wanting else ():
-                if topic in wanting:
-                    times[topic].append(t)
-                    if len(times[topic]) == wanting[topic]:
-                        del wanting[topic]
-                        if not wanting:
-                            return
-
+    def _timing_by_reading(
+        self, windows: dict, ranges: dict, start_time_ns: int | None, end_time_ns: int | None,
+        progress: Callable[[int], None] | None = None,
+    ) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
+        """The times and sizes for :meth:`iter_samples` in one pass over the messages, for a
+        file whose index can't be used. It ends where the bag is damaged."""
+        found = {topic: _Windows(windows[topic], ranges[topic]) for topic in windows}
         try:
-            read()
-        except ImpossibleTimeError as e:  # the times before it still say
-            if not any(times.values()):
-                read(self.get_metadata().start_time_ns + sec_to_ns(e.before_sec or 0))
-        except DamagedBagError:
+            for n, (topic, t, size, _) in enumerate(self.iter_timing(start_time_ns, end_time_ns)):
+                if t and topic in found:  # 0: the recorder had no clock yet
+                    found[topic].add(t, size)
+                if progress is not None and n % 100_000 == 0:
+                    progress(0)  # only the pass that follows counts, but this one can be stopped too
+        except (DamagedBagError, ImpossibleTimeError):
             pass
-        return {t: np.diff(np.sort(np.array(at, np.int64))) for t, at in times.items()}
+        out = {}
+        for topic, w in found.items():
+            w.sort_in()
+            by_time, by_count = ([p.arrays() for p in own if p.n] for own in (w.by_time, w.by_count))
+            out[topic] = by_time if _enough(by_time) else by_count
+        return out
+
+    def publishers(self) -> dict[str, int]:
+        """How many nodes published on each topic when the recording began, by the QoS
+        profiles stored with it (one per publisher), or by its channels: a ROS 1 bag has one for each."""
+        with open(self.path, "rb") as f:
+            summary = _summary(f, _reader(f))
+            used = self._channel_stats(f, summary)
+        nodes: Counter = Counter()
+        for cid, ch in summary.channels.items():
+            if cid in used:
+                nodes[ch.topic] += max(1, len(_PROFILE.findall(ch.metadata.get("offered_qos_profiles", ""))))
+        return dict(nodes)
 
     def usual_interval_ns(self, topic: str) -> float | None:
         """How long ``topic`` usually takes from one send to the next
         (:func:`usual_interval`): what a silence is measured in. None without a rate."""
         rate = self._infos()[topic].frequency_hz
-        return usual_interval(self.intervals_ns(topic)) or (1e9 / rate if rate else None)
+        usual = self._from_runs(topic, "usual_intervals", lambda runs: usual_interval(_joined(runs)))
+        return usual or (1e9 / rate if rate else None)
 
     def _infos(self) -> dict[str, TopicInfo]:
         if self._topics is None:
@@ -773,7 +983,6 @@ class MCAPParser:
         start_time_ns: int | None = None,
         end_time_ns: int | None = None,
         left: "LeftOut | None" = None,
-        together: Iterable[str] = (),
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         """Yield ``(topic, row)``: the flat row ``iter_chunks`` builds a frame from.
 
@@ -783,7 +992,7 @@ class MCAPParser:
         dict, which is most of what makes ``iter_chunks`` fast.
 
         ``left`` collects what the rows leave out of the messages, for a read
-        of one topic. ``together`` as in :meth:`_raw`.
+        of one topic.
 
         A message that doesn't decode is its timestamp alone. Raises
         :class:`~resurrector.core.exceptions.DecodeFailedError` at the end
@@ -798,7 +1007,7 @@ class MCAPParser:
         fd = -1
         try:
             for channel, schema, log_time, _seq, data, size, offset, _ in self._raw(
-                topics, start_time_ns, end_time_ns, prefix_for=_row_prefix, together=together,
+                topics, start_time_ns, end_time_ns, prefix_for=_row_prefix,
             ):
                 maker = makers.get(channel.id)
                 if maker is None:
@@ -809,14 +1018,14 @@ class MCAPParser:
                 make, describe = maker
                 if cut := size > len(data) and offset >= 0:
                     if fd < 0:
-                        fd = os.open(self.path, os.O_RDONLY)
+                        fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))  # Windows
                     data = _Head(data, fd, offset, size)
                 failed = failures.total
                 row = make(data, log_time)
                 if cut and len(row) == 1:
                     # The metadata didn't fit in the prefix: decode it all.
                     failed = failures.total
-                    data = os.pread(fd, size, offset)
+                    data = fast_mcap.pread(fd, size, offset)
                     row = make(data, log_time)
                 first = none_yet and failures.total == failed and none_yet.pop(channel.id, None)
                 if first or len(longest) != known:
@@ -1011,6 +1220,11 @@ def _not_cdr(channel, schema) -> str | None:
     return "it's ROS 1 data"
 
 
+def _loadable(channel, schema) -> bool:
+    """Whether loading definitions could decode the channel, where nothing does yet."""
+    return schema is not None and _not_cdr(channel, schema) is None
+
+
 def _choose_decoder(
     msg_type: str, schema, bag_bodies: Callable[[], dict[str, str]] = _no_bodies, channel=None,
     size: int | None = None,
@@ -1034,6 +1248,8 @@ def _choose_decoder(
     and so has a type whose writer just left its definition out. ``size``, a
     message's length, tells them apart: the second kind's messages hold data.
     """
+    if isinstance(channel, _LostChannel):
+        return None, None, channel.lost
     decoder = _DECODER_REGISTRY.get(msg_type)
     not_cdr = _not_cdr(channel, schema)
     if not_cdr is not None:
@@ -1065,7 +1281,9 @@ def _choose_decoder(
         reason = f"the {error}, a type it uses: load the folder of the {package} package"
     elif error is not None:
         reason = f"its definition can't be decoded ({error})"
-    elif schema is None or not schema.data:
+    elif schema is None:
+        reason = "the bag doesn't say what type it is"
+    elif not schema.data:
         reason = "the bag has no definition of it"
     else:
         reason = f"the bag has only a {schema.encoding} definition of it"
@@ -1214,7 +1432,8 @@ def _decode_failure(
     """Log a message that didn't decode; return its ``_parse_error`` placeholder."""
     seen = DECODE_FAILURES.get(None)
     if seen is not None and not _PEEKING.get():
-        seen.setdefault(msg_type, [0, str(exc) or type(exc).__name__])[0] += 1
+        where = f" in {bag}" if (bag := bag_here()) else ""
+        seen.setdefault(msg_type + where, [0, str(exc) or type(exc).__name__])[0] += 1
     if failures is None or failures.first(msg_type, exc):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
     return {"_parse_error": True, "_msg_type": msg_type, "_raw_size": len(data),
@@ -1252,11 +1471,11 @@ class _FailureLog:
         self.counts.clear()
 
 
-def _warn_unparsed(topic: str, msg_type: str, reason: str | None = None) -> None:
+def _warn_unparsed(topic: str, msg_type: str, reason: str | None = None, loadable: bool = True) -> None:
     logger.warning(
-        "Topic '%s': can't decode %s%s, so its messages carry raw bytes only. "
-        "Load its definitions with resurrector.load_decoders(path).",
+        "Topic '%s': can't decode %s%s, so its messages carry raw bytes only.%s",
         topic, msg_type, f" ({reason})" if reason else "",
+        " Load its definitions with resurrector.load_decoders(path)." if loadable else "",
     )
 
 
@@ -1277,7 +1496,7 @@ class _Head(bytes):
         return self
 
     def byte(self, at: int) -> bytes:
-        return os.pread(self.fd, 1, self.offset + at) if at < self.size else b""
+        return fast_mcap.pread(self.fd, 1, self.offset + at) if at < self.size else b""
 
 
 _STAMP_BYTES = 12  # CDR encapsulation (ROS 1: the header's seq), then its sec and nanosec
@@ -1312,38 +1531,68 @@ def _ros1_header_stamp_ns(data: bytes) -> int:
     return sec * 1_000_000_000 + nanosec
 
 
-# Messages closer than this were sent together: a receiver's packets, or the
-# nodes that share a topic.
-_TOGETHER_NS = 10_000_000
-
-
-def between_sends(intervals: np.ndarray) -> np.ndarray:
-    """``intervals`` (ns), or of messages that come a few at once only those
-    from one send to the next: else each pause between two would be a silence."""
+def between_sends(
+    intervals: np.ndarray, times: np.ndarray | None = None, *, longest_run_ns: int | None = None,
+) -> np.ndarray:
+    """Intervals (ns) from one send to the next. For a histogram (``times``),
+    return counts and take the longest fast run from the original order."""
     from resurrector.core.streaming import SHORTEST_GAP_NS
 
-    pauses = intervals >= _TOGETHER_NS
-    # A sustained fast run isn't a burst, even if a later slow mode brings
-    # the *average* burst length down. Include the first and last runs.
-    if np.count_nonzero(pauses) >= 10:
-        fast_time = np.cumsum(np.where(pauses, 0, intervals))
-        durations = np.diff(np.r_[0, fast_time[pauses], fast_time[-1]])
-        if durations.max() < SHORTEST_GAP_NS:
-            return intervals[pauses]
-    return intervals
+    n = np.ones(len(intervals), dtype=np.int64) if times is None else times
+    apart = n * (intervals >= TOGETHER_NS)
+    if (many := apart.sum()) >= 10:
+        # A sustained fast run isn't a burst, even if a later slow mode
+        # brings the average burst length down.
+        longest = longest_run_ns
+        if longest is None:
+            longest = fast_runs(intervals)[0] if times is None else (intervals * (n - apart)).sum() / many
+        if longest < SHORTEST_GAP_NS:
+            n = apart
+    return intervals[n > 0] if times is None else n
 
 
-def usual_interval(intervals: np.ndarray) -> float:
+def usual_interval(
+    intervals: np.ndarray, times: np.ndarray | None = None, *, longest_run_ns: int | None = None,
+) -> float:
     """The mean time between sends, without the silences among ``intervals``
     (ns); 0 for none. The plain mean has the outages in it, so after a long
-    one it calls the others normal."""
+    one it calls the others normal. ``times``: how often there was each."""
     from resurrector.core.streaming import GAP_INTERVALS
 
-    d, before = between_sends(intervals), -1
-    while len(d) and len(d) != before:
-        before = len(d)
-        d = d[d <= GAP_INTERVALS * d.mean()]
-    return float(d.mean()) if len(d) else 0.0
+    if times is None:
+        intervals = between_sends(intervals)
+        n = np.ones(len(intervals), dtype=np.int64)
+    else:
+        n = between_sends(intervals, times, longest_run_ns=longest_run_ns)
+    before, mean = -1, 0.0
+    while n.any() and n.sum() != before:
+        before, mean = n.sum(), float((intervals * n).sum() / n.sum())
+        n = n * (intervals <= GAP_INTERVALS * mean)
+    return mean
+
+
+class Described(NamedTuple):
+    """What the messages of a picture or cloud topic have in place of the
+    pixels or points: ``located`` when they say where in the message those
+    are, ``alone`` when they hold no other data than the picture's or cloud's
+    size and layout. Both for the built-in decoders."""
+    located: bool
+    alone: bool
+
+
+def described(view) -> Described:
+    """See :class:`Described`. For a decoder of the user's own, by the first
+    message in which it gives anything."""
+    if view.message_type not in _METADATA_ONLY:
+        return Described(False, False)
+    if _DECODER_REGISTRY.get(view.message_type) in _METADATA_DECODERS:
+        return Described(True, True)
+    with peeking(), closing(view.iter_messages()) as messages:
+        fields = next((set(m.data) for m in messages if m.data and "_parse_error" not in m.data), set())
+    name = view.message_type.replace("/msg/", "/")
+    length, offset, _ = _PAYLOADS[name]
+    layout = {length, *(f.name for f in parse_definitions(name, _LAYOUTS[name])[name])} - {"data"}
+    return Described(offset in fields, bool(fields) and {f for f in fields if not f.startswith("_")} <= layout)
 
 
 def _row_prefix(channel, schema) -> int | None:
@@ -1412,9 +1661,9 @@ def _row_maker(
 
     def make(data: bytes, ts: int) -> dict:
         parsed = _decode_with(decoder, msg_type, data, failures)
-        if parsed.get("_unparsed") and msg_type not in warned:
-            _warn_unparsed(topic, msg_type, reason)
-            warned.add(msg_type)
+        if parsed.get("_unparsed") and (kind := msg_type if schema else topic) not in warned:
+            _warn_unparsed(topic, msg_type, reason, _loadable(channel, schema))
+            warned.add(kind)
         row = {"timestamp_ns": ts}
         if "_parse_error" in parsed or "_unparsed" in parsed:
             return row
@@ -1547,7 +1796,7 @@ def left_out(d: dict, prefix: str = "") -> dict[str, tuple[str, str]]:
                 found[name] = ("bytes", f"{len(value):,} bytes")
         elif isinstance(value, np.ndarray):
             if value.size:
-                found[name] = ("numbers", f"{value.size:,} numbers")
+                found[name] = ("numbers", f"{value.size:,} number{'s'[:value.size > 1]}")
         elif isinstance(value, list) and value and not _is_columns(key, value):
             if not any(v != {} for v in value):
                 continue  # messages without fields
@@ -1564,12 +1813,19 @@ def left_out(d: dict, prefix: str = "") -> dict[str, tuple[str, str]]:
     return found
 
 
+_ID = re.compile(r"(^|[._])(uuid|guid|id|hash|sha|md5|checksum|crc|signature|mac|reserved?|unused|spare)"
+                 r"\d*(sum|_addr(ess)?|_bytes)?_?\d*$|(^|\.)pad(ding)?_?\d*$", re.I)
+
+
+_POINT_FIELD = "with name, offset, datatype, count"  # what :func:`left_out` says of a cloud's ``fields``
+
+
 class LeftOut:
     """What the rows of one read leave out of a topic's messages.
 
-    The row functions keep each left-out field's longest length in
-    ``longest``, for every message. A field's first one is then decoded
-    whole and described by :func:`left_out`.
+    The row functions keep the longest length of each left-out field that
+    can have another one in ``longest``, for every message. A field's first
+    one is then decoded whole and described by :func:`left_out`.
     """
 
     def __init__(self) -> None:
@@ -1604,6 +1860,29 @@ class LeftOut:
             out[name] = (kind, what)
         return out
 
+    def data(self) -> dict[str, str]:
+        """``{field: what it holds}`` for those of :meth:`fields` that a
+        message is sent for: numbers, bytes and messages, however few. Not
+        text, covariances, the layout of a ``std_msgs`` array or a cloud's
+        points, or bytes that their name says are an id, a checksum or padding."""
+        return {
+            name: what for name, what in self.for_all().items()
+            if self._found[name][0] != "strings" and not name.endswith("layout.dim") and _POINT_FIELD not in what
+            and row_list_max(name) == ROW_LIST_MAX and not (self._found[name][0] == "bytes" and _ID.search(name))
+        }
+
+    def for_all(self) -> dict[str, str]:
+        """:meth:`fields` in words that are true of every message: one with
+        10 bytes in a field says nothing of the next one's."""
+        out = {}
+        for name, (kind, what) in self.fields().items():
+            if kind == "strings":
+                what = "text"
+            elif name in self._grows:
+                what = re.sub(r"^[\d,]+ items?", "a list", re.sub(r"^[\d,]+ bytes$", "bytes", what))
+            out[name] = what
+        return out
+
 
 def _lists(d: dict, prefix: str = "") -> set[str]:
     """The names of the lists and blobs in a decoded message, as :func:`left_out` names them."""
@@ -1614,7 +1893,7 @@ def _lists(d: dict, prefix: str = "") -> set[str]:
         name = f"{prefix}.{key}" if prefix else key
         if isinstance(value, dict):
             found |= _lists(value, name)
-        elif isinstance(value, (list, bytes, bytearray, memoryview)):
+        elif isinstance(value, (list, np.ndarray, bytes, bytearray, memoryview)):
             found.add(name)
     return found
 
@@ -2083,7 +2362,10 @@ def parse_bag(path: str | Path, auto_convert: bool = True) -> MCAPParser:
             f"{kind} recordings are read by converting them to MCAP first: pass auto_convert=True, "
             f"or convert it with resurrector.ingest.convert.convert_to_mcap(path)."
         )
-    return MCAPParser(converted_mcap(path))
+    parser = MCAPParser(converted_mcap(path))
+    if not path.is_dir():  # a folder is converted whole, or not at all
+        say_missing(path)
+    return parser
 
 
 # Register the built-in decoders now that all helper functions are defined.

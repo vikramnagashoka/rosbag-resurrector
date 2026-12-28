@@ -7,7 +7,6 @@ truth for the demo bag location and basic console formatting.
 from __future__ import annotations
 
 import math
-import os
 import sys
 from pathlib import Path
 

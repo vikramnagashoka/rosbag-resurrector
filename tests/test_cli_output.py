@@ -82,7 +82,7 @@ COMMANDS = {
 @pytest.fixture
 def bags(tmp_path):
     folder = tmp_path / ("recordings_" + "x" * 60)
-    found = {"bag": _bag(folder / "a" / "run_0.mcap", topics=(LONG, "/imu"), n=1200),
+    found = {"bag": _bag(folder / "a" / "run_0.mcap", topics=(LONG, "/imu"), n=1220, gap=range(500, 520)),
              "other": _bag(folder / "b" / "run_0.mcap", topics=("/imu",), n=1300, start=100)}
     assert _run("scan", folder).exit_code == 0
     return found
@@ -109,8 +109,8 @@ def test_an_80_column_terminal_cuts_nothing(bags, terminal, command):
     r = terminal(*[a.format(**bags) for a in COMMANDS[command]])
     assert r.exit_code == 0, r.output
     assert "…" not in r.stdout
-    # A finding holds a path or a command, so the terminal wraps it: a line break in it would be copied.
-    assert max(len(line) for line in r.stdout.splitlines() if not re.match(r" +(ERROR|WARNING|INFO) \[", line)) <= 80
+    # A finding or advice holds a path or a command, so the terminal wraps it: a line break in it would be copied.
+    assert max(len(line) for line in r.stdout.splitlines() if not re.match(r" +(→|(ERROR|WARNING|INFO) \[)", line)) <= 80
     if command in ("info", "quicklook"):
         assert "1,200" in r.stdout and "2,400" in r.stdout and "100" in r.stdout
     if command == "list":  # the shortest names that differ, not two times run_0.mcap

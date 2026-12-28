@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import difflib
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, get_args, get_origin
 
 from fastapi import HTTPException
 from starlette.requests import HTTPConnection
@@ -43,6 +43,14 @@ async def only_known_names(request: HTTPConnection) -> None:
     if not shared and (problem := unknown_name(_in_address(request), asked, "request's address")):
         raise HTTPException(400, problem.replace(
             "It takes nothing.", "Send its fields in a JSON body.") if takes.body_params else problem)
+    # FastAPI takes only the last occurrence of a scalar. With two
+    # "topics" parameters, that quietly exported just the second selection.
+    for field in takes.query_params:
+        if len(request.query_params.getlist(field.alias)) > 1:
+            annotation = getattr(field, "outer_type_", None) or field.field_info.annotation
+            if not any(get_origin(kind) is list for kind in (annotation, *get_args(annotation))):
+                hint = " Repeat 'topic' for exact names." if field.alias == "topics" and "topic" in asked else ""
+                raise HTTPException(400, f"Give {field.alias!r} only once.{hint}")
     has_body = request.headers.get("content-length", "0") != "0" or "transfer-encoding" in request.headers
     reads_it = takes.body_params or takes.request_param_name and request.scope["method"] == "POST"  # an upload
     if has_body and not reads_it:

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import gc
 import json
-import logging
 import tempfile
 import threading
 import urllib.request
@@ -27,6 +26,7 @@ import numpy as np
 from resurrector.core.bag_text import sec_text, short_names
 from resurrector.core.capabilities import load_extra
 from resurrector.core.exceptions import ClipModelError, UnsupportedImageEncodingError
+from resurrector.core.part import part_logger
 from resurrector.core.paths import user_path
 from resurrector.core.topic_names import comma_note
 from resurrector.core.units import number, sec_to_ns, whole_number
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame, TopicView
     from resurrector.ingest.indexer import BagIndex, OnDemandIndex
 
-logger = logging.getLogger("resurrector.core.vision")
+logger = part_logger("resurrector.core.vision")
 
 
 # --- Result dataclasses ---

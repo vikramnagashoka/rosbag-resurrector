@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import re
-import struct
 import subprocess
 import sys
 import tempfile
@@ -24,7 +23,7 @@ import numpy as np
 import pytest
 
 from resurrector.core.qc import (
-    BagQCResult, QCIssue, QCReport, _check_coverage_gaps, qc_single_bag, run_qc,
+    BagQCResult, _check_coverage_gaps, qc_single_bag, run_qc,
 )
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 

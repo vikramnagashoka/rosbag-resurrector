@@ -11,7 +11,6 @@ import contextlib
 import copy
 import html
 import itertools
-import logging
 import math
 import re
 import threading
@@ -27,20 +26,24 @@ import polars as pl
 from resurrector.core.bag_text import length_text, rate_text, sec_text
 from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError,
-    UnreadableBagError,
+    UnreadableBagError, went_without,
 )
+from resurrector.core.part import naming, part_logger
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import comma_note, topic_list
-from resurrector.core.units import FOREVER_NS, sec_to_ns, whole_number
+from resurrector.core.units import FOREVER_NS, ms_to_ns, read_limit, sec_to_ns, whole_number
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
 )
-from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
-from resurrector.ingest.scanner import missing_note, recording_size
+from resurrector.ingest.health_check import (
+    MISSING_FILE_ADVICE, BagHealthReport, HealthChecker, HealthConfig, HealthIssue, Severity,
+    missing_file_issue,
+)
+from resurrector.ingest.scanner import files_around, recording_size
 
-logger = logging.getLogger("resurrector.core.bag_frame")
+logger = part_logger("resurrector.core.bag_frame")
 
 # (bag, topic, field) already warned about; (bag, topic) for a topic whose
 # warning comes from elsewhere (an export has its own).
@@ -183,8 +186,6 @@ class TopicView:
         # shares one dict with every view it hands out.
         self._counted: dict[str, TopicInfo] = {}
         self._cached_df: pl.DataFrame | None = None
-        # The topics a sync or export reads one by one, this one among them.
-        self._together: frozenset[str] = frozenset()
 
     @property
     def _info(self) -> TopicInfo:
@@ -238,8 +239,11 @@ class TopicView:
         :class:`UndecodableTopicError`; ``iter_messages`` still yields the
         raw bytes, and the health checks still cover the topic.
         """
+        return why.reason if (why := self._undecodable()) else None
+
+    def _undecodable(self) -> UndecodableTopic | None:
         found = parse_bag(self._bag_path).undecodable_topics([self._topic_name])
-        return found[0].reason if found else None
+        return found[0] if found else None
 
     def left_out_fields(self, *, scan: bool = True) -> dict[str, str]:
         """Message fields that aren't columns in this topic's tables, and what they hold.
@@ -315,12 +319,13 @@ class TopicView:
                  and (bag, self._topic_name, n) not in _WARNED_LEFT_OUT}
         if named:
             _WARNED_LEFT_OUT.update((bag, self._topic_name, n) for n in named)
-            logger.warning(
-                "%s: %s not in the table: %s. Read %s with iter_messages().",
-                self._topic_name, "1 field is" if len(named) == 1 else f"{len(named)} fields are",
-                "; ".join(f"{n} ({what})" for n, what in named.items()),
-                "it" if len(named) == 1 else "them",
-            )
+            with naming():  # no bag: it's the topic's type, see share_warnings()
+                logger.warning(
+                    "%s: %s not in the table: %s. Read %s with iter_messages().",
+                    self._topic_name, "1 field is" if len(named) == 1 else f"{len(named)} fields are",
+                    "; ".join(f"{n} ({what})" for n, what in named.items()),
+                    "it" if len(named) == 1 else "them",
+                )
 
     def iter_messages(self) -> Iterator[Message]:
         """Yield raw decoded messages one at a time. Memory bounded by message size.
@@ -438,7 +443,7 @@ class TopicView:
         if undecodable := parser.undecodable_topics([self._topic_name]):
             raise UndecodableTopicError(undecodable)
         rows = parser.iter_rows(topics=[self._topic_name], start_time_ns=self._start_time_ns,
-                                end_time_ns=self._end_time_ns, together=self._together)
+                                end_time_ns=self._end_time_ns)
         with contextlib.closing(rows):
             with peeking():  # what fails to decode before the page isn't on it
                 next(itertools.islice(rows, offset, offset), None)
@@ -455,7 +460,6 @@ class TopicView:
             start_time_ns=self._start_time_ns,
             end_time_ns=self._end_time_ns,
             left=found,
-            together=self._together,
         )
 
         def frame() -> pl.DataFrame:
@@ -818,6 +822,14 @@ class BagFrame:
         return start, end
 
     @property
+    def _window_sec(self) -> tuple[float, float]:
+        """Start and end in seconds from the start of the recording, also for a
+        slice of a slice: the numbers to say, and to write in a file."""
+        zero = self._recorded.start_time_ns
+        start, end = self._window_ns
+        return (start - zero) / 1e9, (end - zero) / 1e9
+
+    @property
     def message_count(self) -> int:
         """Total number of messages across all topics."""
         return self.metadata.message_count
@@ -986,14 +998,15 @@ class BagFrame:
     ) -> BagHealthReport:
         """Compute a 0-100 quality score for the bag plus per-topic breakdowns.
 
-        Finds missing messages (single drops and time gaps), rate drops,
+        Finds missing messages (single drops and time gaps), rate changes,
         timestamps that step back (log times in the file, ``header.stamp``
-        on types that start with a Header), topics that start late, end
-        early or recorded nothing, and message-size anomalies. Each topic is
-        judged against its own typical (median) interval and size. Every
-        point off 100 has an issue that explains it. Topics with fewer than
-        10 messages, no steady rate, or latched ones like ``/tf_static``
-        aren't judged on rate, gaps, start or end.
+        on types that start with a Header) or stand still, topics that start
+        late, end early or recorded nothing, message-size anomalies, and a
+        missing file of a split recording. Each topic is judged against its
+        own typical interval and size. Every point off 100 has an issue that
+        explains it. Topics with fewer than 10 messages, no steady rate, or
+        latched ones like ``/tf_static`` aren't judged on rate, gaps, start
+        or end; an INFO issue names the first two kinds.
 
         One streaming pass over message headers: memory is bounded by
         ``num_topics x constant`` regardless of bag size. Cached per config.
@@ -1029,8 +1042,9 @@ class BagFrame:
             from resurrector.ingest.health_check import HealthConfig
             r = bf.health_report(config=HealthConfig(gap_multiplier=3.0))
         """
+        from resurrector.ingest.clock import Clock
         from resurrector.ingest.health_check import (
-            EXACT_MESSAGES, HealthIssue, Severity, TopicHealthState, _worst_first, update_state,
+            EXACT_MESSAGES, TopicHealthState, _worst_first, judge_by_the_rest, too_few, update_state,
         )
 
         if config is not None and not isinstance(config, HealthConfig):
@@ -1046,27 +1060,39 @@ class BagFrame:
         if cached is not None:
             return cached
 
-        # The median interval and size of the bigger topics, from the index;
-        # a smaller one is judged by the median of all its messages.
-        typical = self._parser.typical_timing(self._start_ns, self._end_ns)
+        nodes = self._parser.publishers()
+        earlier, later = _in_the_files_around(self._parser.path, self._recorded.topics)
+        start, end = self._window_ns
         states: dict[str, TopicHealthState] = {}
         for ti, whole in zip(self.metadata.topics, self._recorded.topics):
-            interval_ns, size = typical.get(ti.name, (None, None))
-            if ti.message_count <= EXACT_MESSAGES:
-                interval_ns = size = None
             # Without an index nobody knows when the topic began: then don't claim it's late.
-            states[ti.name] = TopicHealthState(
-                interval_ns=interval_ns, typical_size=size,
-                runs_before=self._start_ns is not None and (
-                    whole.first_time_ns is None or whole.first_time_ns < self._start_ns),
-                runs_after=self._end_ns is not None and (
-                    whole.last_time_ns is None or whole.last_time_ns >= self._end_ns),
+            first, last = whole.first_time_ns, whole.last_time_ns
+            before = self._start_ns is not None and (first is None or first < self._start_ns)
+            after = self._end_ns is not None and (last is None or last >= self._end_ns)
+            state = states[ti.name] = TopicHealthState(
+                nodes=nodes.get(ti.name, 0),
+                runs_before=before or ti.name in earlier,
+                runs_after=after or ti.name in later,
+                begins_ns=start if ti.name in earlier or before and first is not None else None,
+                ends_ns=end if ti.name in later or after and last is not None else None,
+                recorded_hz=whole.frequency_hz or 0.0,
             )
+        # The usual interval and size of the bigger topics, from the index;
+        # a smaller one is judged by all its messages.
+        if any(t.message_count > EXACT_MESSAGES for t in self.metadata.topics):
+            for topic, sample in self._parser.iter_samples(self._start_ns, self._end_ns, progress, self.metadata.topics):
+                states[topic].judge_by(*sample)
+        clock = Clock(ms_to_ns(config.out_of_order_error_min_ms, bound="min"))
+
+        def last_of(topic: str) -> int | None:
+            state = states.get(topic)
+            return None if state is None else state.times[-1] if state.times else state.prev_log
 
         # Timestamps, sizes and header.stamp only, so payloads are never read.
         seen = 0
         try:
-            for topic, timestamp_ns, size, stamp_ns in self._parser.iter_timing(self._start_ns, self._end_ns):
+            for topic, timestamp_ns, size, stamp_ns in clock.undo(
+                    self._parser.iter_timing(self._start_ns, self._end_ns), last_of):
                 seen += 1
                 if progress is not None and seen % 100_000 == 0:
                     progress(seen)
@@ -1082,6 +1108,14 @@ class BagFrame:
             raise self._parser.all_damage(
                 e, None if progress is None else lambda n: progress(max(n, seen))) from None
 
+        for name, state in states.items():
+            if (state.begins_ns is None and state.ends_ns is None) or not too_few(state, config):
+                continue
+            parser = earlier.get(name) or later.get(name) or self._parser
+            info = parser._infos()[name]  # noqa: SLF001
+            judge_by_the_rest(state, name, config, parser.interval_runs(name), info.message_count,
+                              (info.last_time_ns or 0) - (info.first_time_ns or 0))
+
         # Cached only once the pass finishes. A few configs at most: someone
         # sweeping thresholds shouldn't pile up reports.
         if len(self._health_reports) >= 8:
@@ -1091,9 +1125,18 @@ class BagFrame:
             bag_start_ns=self.metadata.start_time_ns,
             bag_end_ns=self.metadata.end_time_ns,
             part="time slice" if isinstance(self, TimeslicedBagFrame) else "bag",
+            clock=clock,
+            zero_ns=self._recorded.start_time_ns,
         )
-        if note := missing_note(self._parser.path):
-            report.issues = _worst_first([*report.issues, HealthIssue("missing_file", Severity.WARNING, note)])
+        if missing := missing_file_issue(self._parser.path):
+            report.issues = _worst_first([*report.issues, missing])
+            report.recommendations.insert(0, MISSING_FILE_ADVICE)
+        if faults := [HealthIssue("damaged_file", Severity.WARNING, f"This file {what}")
+                      for what in self._parser.file_faults() if what]:
+            report.issues = _worst_first([*report.issues, *faults])
+        if not self.has_checksums:
+            report.issues.append(HealthIssue("checksums", Severity.INFO, (
+                "This file stores no chunk checksums, so damage that only changes a value can't be detected")))
         return report
 
     def sync(
@@ -1134,10 +1177,8 @@ class BagFrame:
                 (default) leaves its columns without a value, ``"drop"``
                 leaves the row out, ``"hold"`` takes the nearest sample,
                 ``"error"`` raises :class:`SyncBoundaryError`.
-            max_buffer_messages: streaming-only, the most messages held per
-                topic. Past it, :class:`SyncBufferExceededError`.
-            max_lateness_ms: for ``out_of_order="reorder"``. Has no effect
-                on a bag.
+            max_buffer_messages, max_lateness_ms: for
+                ``out_of_order="reorder"``. Have no effect on a bag.
 
         Returns:
             A unified Polars DataFrame with columns prefixed by topic name
@@ -1185,6 +1226,9 @@ class BagFrame:
         action_topics: list[str] | None = None,
         skip_undecodable: bool = False,
         overwrite: bool = False,
+        sync_tolerance_ms: float | None = None,
+        sync_anchor: str | None = None,
+        allow_any_action: bool = False,
     ) -> Path:
         """Export bag data to ML-friendly formats — the main bulk-export entry point.
 
@@ -1244,6 +1288,17 @@ class BagFrame:
                 write (a ``val`` split it no longer has), instead of raising.
                 Files under other names that no export wrote are never
                 removed.
+            sync_tolerance_ms: With ``sync``, the ``tolerance_ms`` of
+                :meth:`sync`: the largest time difference that counts as a
+                match. ``None`` is 50 for ``nearest``, no limit for the
+                other two.
+            sync_anchor: With ``sync``, the ``anchor`` of :meth:`sync`: the
+                exported topic whose messages are the rows. ``None`` picks
+                the one with the most messages.
+            allow_any_action: Take an action topic that is refused otherwise
+                (``NotAnActionError``), because an action has no place
+                for its data: the action is then what else is in the
+                message, such as a picture's height and width, or isn't there.
 
         Returns:
             ``Path`` to the output directory.
@@ -1256,19 +1311,26 @@ class BagFrame:
                 written.
             ValueError: If ``preset`` is not known, ``split`` ratios don't
                 sum to ~1.0, ``split_strategy`` is unknown, the preset's
-                topic filter matches none of the bag's topics, or a random
-                split is asked to write ``lerobot`` or ``rlds``.
+                topic filter matches none of the bag's topics, a random
+                split is asked to write ``lerobot`` or ``rlds``, or
+                ``sync_tolerance_ms`` is negative or ``sync_anchor`` isn't
+                one of the synced topics.
             EarlierExportError: ``output`` holds an export of another
                 recording, a file this one would write that isn't the
                 earlier export's own, or files this one doesn't write, and
                 ``overwrite`` is False (a ``FileExistsError``); nothing is
                 written.
+            NotAnActionError: One of the ``action_topics`` has data that an
+                action has no place for: a camera, a point cloud, a
+                trajectory, bytes, or only text in ``lerobot`` (also a
+                ``ValueError``); nothing is written.
             EpisodeTooLargeError: ``rlds`` of more data than one 2 GB
                 record holds; nothing is written.
             TopicNotFoundError: A topic isn't in the bag (also a
                 ``KeyError`` and a ``ValueError``); nothing is written.
-            EmptyExportError: None of the topics has a message in the
-                exported range (also a ``ValueError``); nothing is written.
+            EmptyExportError: None of the topics, or the anchor of a synced
+                table, has a message in the exported range (also a
+                ``ValueError``); nothing is written.
             ImportError: The format's optional dependency is missing
                 (``[all-exports]`` for zarr / rlds, ``[lerobot]`` on
                 Python 3.12+ for lerobot). Raised before anything is
@@ -1297,10 +1359,10 @@ class BagFrame:
             # Writes ./splits/train/, ./splits/val/, ./splits/test/
         """
         from resurrector.core.export import (
-            Exporter, apply_topic_filter, check_topics, resolve_preset, warn_unused,
+            Exporter, check_anchor, check_known, chosen_topics, resolve_preset, warn_unused,
         )
         from resurrector.core.splits import check_strategy, split_export
-        from resurrector.core.sync import SYNC_METHODS
+        from resurrector.core.sync import check_method
 
         topics, action_topics = topic_list(topics), topic_list(action_topics, "action_topics", may_be_empty=True)
         resolved = resolve_preset(
@@ -1312,47 +1374,34 @@ class BagFrame:
             topics=topics,
         )
 
-        # Topic filter (from preset) only applies if user didn't supply explicit topics
-        if resolved["topics"] is None:
-            topic_filter = resolved.pop("topic_filter")
-            topic_names = apply_topic_filter(self, topic_filter)
-            if not topic_names and topic_filter:
-                kind = {"images": "image", "non-images": "non-image"}.get(topic_filter, topic_filter)
-                raise ValueError(
-                    f"The {preset!r} preset exports {kind} topics, and "
-                    f"{self._path.name} has none (topics: "
-                    f"{', '.join(self.topic_names) or 'none'})."
-                )
-        else:
-            topic_names = resolved["topics"]
-            resolved.pop("topic_filter")
-
-        selected = list(topic_names) if topic_names is not None else self.topic_names
+        selected = topic_names = chosen_topics(self, resolved, preset)
         actions = list(action_topics or []) if resolved["format"] in ("lerobot", "rlds") else []
+        check_anchor(self, sync_anchor, [*selected, *actions], resolved["format"], resolved["sync"])
         undecodable = self.undecodable_topics([*selected, *(t for t in actions if t not in selected)])
         if undecodable:
             if not skip_undecodable:
                 raise UndecodableTopicError(undecodable, export=True)
-            left_out = {t.topic for t in undecodable}
-            topic_names = [t for t in selected if t not in left_out]
-            action_topics = [t for t in action_topics or [] if t not in left_out]
+            gone = {t.topic for t in undecodable}
+            topic_names = [t for t in selected if t not in gone]
+            action_topics = [t for t in action_topics or [] if t not in gone]
             if not topic_names:
                 raise UndecodableTopicError(undecodable)
-            logger.warning(
-                "Left out %s: the message type can't be decoded. The health checks still cover %s.",
-                ", ".join(sorted(left_out)), "it" if len(left_out) == 1 else "them",
-            )
+            logger.warning("%s", went_without(undecodable))
 
         # Checked even where they do nothing, so a typo doesn't pass for a setting.
-        if resolved["sync_method"] not in SYNC_METHODS:
-            raise ValueError(f"Unknown sync method: {resolved['sync_method']}. Use {', '.join(SYNC_METHODS)}.")
+        check_method(resolved["sync_method"])
         if split_strategy not in ("time", "stratified"):
             check_strategy(split_strategy, resolved["format"] if split else "parquet")
-        check_topics(self, action_topics or [])
-        chosen = list(topic_names) if topic_names is not None else self.topic_names
+        if sync_tolerance_ms is not None:
+            sync_tolerance_ms = read_limit("sync_tolerance_ms", sync_tolerance_ms)
+        check_known(self, [*(action_topics or []), *([] if sync_anchor is None else [sync_anchor])])
         warn_unused(
-            resolved["format"], len({*chosen, *actions}), sync=bool(sync or sync_method),
-            synced=resolved["sync"], split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
+            resolved["format"], len({*topic_names, *actions}), sync=bool(sync), synced=resolved["sync"],
+            sync_settings=[name for name, given in (
+                ("sync_method", sync_method), ("sync_tolerance_ms", sync_tolerance_ms), ("sync_anchor", sync_anchor),
+            ) if given is not None],
+            split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
+            allow_any_action=allow_any_action,
         )
 
         # Split path: compute splits, export each into its own subdir
@@ -1370,6 +1419,9 @@ class BagFrame:
                 task=task,
                 action_topics=action_topics or (),
                 overwrite=overwrite,
+                sync_tolerance_ms=sync_tolerance_ms,
+                sync_anchor=sync_anchor,
+                allow_any_action=allow_any_action,
             )
 
         exporter = Exporter()
@@ -1383,7 +1435,10 @@ class BagFrame:
             downsample_hz=resolved["downsample_hz"],
             task=task,
             action_topics=action_topics or (),
+            sync_tolerance_ms=sync_tolerance_ms,
+            sync_anchor=sync_anchor,
             overwrite=overwrite,
+            allow_any_action=allow_any_action,
         )
 
     def __repr__(self) -> str:
@@ -1527,6 +1582,22 @@ class TimeslicedBagFrame(BagFrame):
             f"TimeslicedBagFrame('{self._path.name}', "
             f"{_window_text(self._bag, self._start_ns, self._end_ns)})"
         )
+
+
+def _in_the_files_around(path: Path, topics: list[TopicInfo]) -> tuple[dict[str, MCAPParser], dict[str, MCAPParser]]:
+    """For a file of a split recording: which of its topics have messages in an earlier file,
+    and in a later one, each with the nearest file that does. Looks at three files each way."""
+    found: tuple[dict[str, MCAPParser], dict[str, MCAPParser]] = {}, {}
+    for files, here in zip(files_around(path), found):
+        for file in files[:3]:
+            if len(here) == len(topics):
+                break
+            with contextlib.suppress(UnreadableBagError, OSError):  # whoever checks that file is told
+                parser = parse_bag(file)
+                infos = parser._infos()  # noqa: SLF001
+                here.update({t.name: parser for t in topics
+                             if t.name not in here and t.name in infos and infos[t.name].message_count})
+    return found
 
 
 def _count_window(

@@ -11,7 +11,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskPr
 
 from resurrector.cli.console import Console, Table
 from resurrector.core.bag_diff import RATE_CHANGE, BagDiff
-from resurrector.core.bag_text import length_text, rate_text, short_names
+from resurrector.core.bag_text import length_text, rate_text, rates_apart, short_names
 from resurrector.ingest.health_check import BagHealthReport, HealthIssue, Severity, TopicHealth
 from resurrector.ingest.parser import BagMetadata
 
@@ -27,8 +27,10 @@ def format_size(size_bytes: int) -> str:
     return f"{size_bytes:.1f} PB"
 
 
-def health_badge(score: int) -> Text:
+def health_badge(score: int | None) -> Text:
     """Create a colored health score badge."""
+    if score is None:
+        return Text(" ? ", style="bold white on red")
     if score >= 90:
         return Text(f" {score}/100 ", style="bold white on green")
     elif score >= 70:
@@ -174,7 +176,7 @@ def print_bag_list(bags: list[dict[str, Any]]):
     A terminal gets the shortest name that tells each bag apart from the
     others; a pipe gets full paths. A bag whose file is gone (``missing``) or
     isn't the one that was scanned (``changed``) shows that instead of the
-    score it had.
+    score it had, and part of a recording (``missing_part``) shows it beside.
     """
     if not bags:
         console.print("[dim]No bags found.[/dim]")
@@ -194,6 +196,8 @@ def print_bag_list(bags: list[dict[str, Any]]):
         score = bag.get("health_score")
         health = _score_text(score) if score is not None and score >= 0 else (
             "[red]damaged[/red]" if bag.get("damage") else "[dim]?[/dim]")
+        if bag.get("missing_part"):
+            health += " [red]incomplete[/red]"
         table.add_row(
             str(bag["id"]),
             escape(names.get(bag["path"], bag["path"])),
@@ -222,17 +226,18 @@ def print_diff(meta1: BagMetadata, meta2: BagMetadata, diff: BagDiff):
 
     console.print(table)
 
-    counts1 = {t.name: t.message_count for t in meta1.topics}
-    counts2 = {t.name: t.message_count for t in meta2.topics}
-    shared = sorted(set(counts1) & set(counts2))
-    if shared:
+    if shared := diff.shared_topics:
         console.print(f"\n[bold]Shared topics ({len(shared)}):[/bold]")
         topic_table = Table(show_header=True, header_style="bold")
         topic_table.add_column("Topic", style="cyan")
         topic_table.add_column(f"Count ({name1})", justify="right")
         topic_table.add_column(f"Count ({name2})", justify="right")
-        for name in shared:
-            topic_table.add_row(escape(name), f"{counts1[name]:,}", f"{counts2[name]:,}")
+        topic_table.add_column(f"Hz ({name1})", justify="right")
+        topic_table.add_column(f"Hz ({name2})", justify="right")
+        for t in shared:
+            a, b = t.rate_a_hz, t.rate_b_hz
+            rates = rates_apart(a, b) if a and b and a != b else ("-" if r is None else rate_text(r) for r in (a, b))
+            topic_table.add_row(escape(t.topic), f"{t.count_a:,}", f"{t.count_b:,}", *rates)
         console.print(topic_table)
 
     for name, only in ((name1, diff.topics_removed), (name2, diff.topics_added)):

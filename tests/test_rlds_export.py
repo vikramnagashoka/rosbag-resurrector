@@ -186,6 +186,30 @@ def test_several_bags_are_episodes_of_one_dataset(tf, bags, tmp_path):
     assert seen == [(1, 2, "run0.mcap"), (2, 2, "run1.mcap")]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_an_action_keeps_its_name_when_another_episode_has_a_clash(tf, tmp_path, monkeypatch, reverse, streaming):
+    from resurrector.core import sync
+    from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+    monkeypatch.setattr(sync, "LARGE_TOPIC_THRESHOLD", 0 if streaming else 100)
+    episodes = []
+    for i, names in enumerate([["/cmd", "/obs"], ["/cmd", "/obs", "/CMD"]]):
+        rows = [(k * 10**9, topic, {"data": 10.0 * (j + 1) + k}) for j, topic in enumerate(names) for k in range(3)]
+        path = write_typed_bag(tmp_path / f"run{i}.mcap", dict.fromkeys(names, FLOAT), rows)
+        episodes.append((BagFrame(path), names))
+    if reverse:
+        episodes.reverse()
+    out = tmp_path / "out"
+    export_rlds(episodes, out, sync=True, sync_anchor="/obs", action_topics=["/cmd"])
+    for episode in read_rlds(out):
+        steps = episode["steps"]
+        assert steps["action/cmd_2__data"] == [10.0, 11.0, 12.0]
+        assert "observation/cmd__data" not in steps
+        if episode["bag"] == "run1.mcap":
+            assert steps["observation/CMD__data"] == [30.0, 31.0, 32.0]
+
+
 def test_an_episode_too_big_for_a_record_writes_nothing(tf, bags, tmp_path, monkeypatch):
     """Would catch: a record over 2 GB, which readers fail on."""
     monkeypatch.setattr(rlds_export, "MAX_RECORD_BYTES", 10_000)

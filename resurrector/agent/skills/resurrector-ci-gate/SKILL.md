@@ -96,6 +96,8 @@ installed it, and stop: retrying won't help.
      `resurrector diff reference.mcap candidate.mcap --fail-on-change`.
      Any change in a topic's message count fails it, so two healthy runs of
      different length fail: use it for fixed-length or replayed runs only.
+     A rate counts as changed from 10%; `shared_topics` in the JSON has both
+     rates of every topic, for a tighter limit of your own.
    - Numeric metrics against a committed baseline (capture it once with
      `--update-baseline`):
      `resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression`.
@@ -108,9 +110,10 @@ installed it, and stop: retrying won't help.
 - **A contract checks each topic's average rate over the whole bag.** A
   short drop barely moves the average. A topic silent for a second (and at
   least five of its typical intervals) or missing a fifth of its messages
-  is a health error, which `qc --fail-on-error` catches; shorter gaps, rate
-  drops, fewer lost messages and a late start or early end are warnings,
-  which `qc` reports (`n_warnings` in its JSON) but doesn't fail on. `qc` notes a
+  is a health error, which `qc --fail-on-error` catches; so is a second in
+  which the whole recording lost messages. Shorter gaps, rate changes, fewer
+  lost messages and a late start or early end are warnings, which `qc` reports
+  (`n_warnings` in its JSON) but doesn't fail on. `qc` notes a
   topic with no messages without failing, and can't judge one with under 10
   messages or no steady rate; the contract's `no_messages` and `rate_low`
   cover those. Tell the user which of these the gate covers.
@@ -121,6 +124,9 @@ installed it, and stop: retrying won't help.
   read is never a pass: the command exits 1 or 2 with or without the flag
   (`benchmark` writes a baseline that isn't there yet, except with
   `--fail-on-regression`).
+- **A split recording with one of its files missing** fails `qc`, `contract
+  check` (`bag_incomplete`) and `benchmark` with their flags, and `diff`
+  doesn't compare it. The other files still read and export, with a note.
 - **Outputs are bounded for the tools, not for the CI commands.** Tool
   results fit about 24 KB (a `truncated` key means more); `--json` from the
   CI commands is the full report, so on a big folder write it to a file and

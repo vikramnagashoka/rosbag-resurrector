@@ -185,7 +185,7 @@ def demo(tmp_path_factory):
 
 
 def _python_names(demo) -> set[str]:
-    from resurrector.core import bag_frame, exceptions, sync
+    from resurrector.core import bag_frame, exceptions
 
     names = set(dir(resurrector)) | set(dir(exceptions)) | set(dir(bag_frame)) | {"iter_synchronize"}
     for obj in demo["objects"].values():

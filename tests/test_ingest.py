@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
-from resurrector.ingest.scanner import scan_path, ScannedFile
+from resurrector.ingest.scanner import scan_path
 from resurrector.ingest.parser import MCAPParser, parse_bag
 from resurrector.ingest.indexer import BagIndex
 

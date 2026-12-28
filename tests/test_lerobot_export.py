@@ -178,6 +178,12 @@ class TestAsofOnGrid:
         got = asof_on_grid([df], np.array([99, 100, 150, 250], dtype=np.int64), ["x"])
         assert got["x"].to_list() == [1.0, 2.0, 2.0, 3.0]
 
+    @pytest.mark.parametrize("size", [1, 2, 3, 100])
+    def test_last_sample_at_a_grid_time_can_be_in_the_next_chunk(self, size):
+        df = pl.DataFrame({"timestamp_ns": [0, 1, 1, 1, 2, 2], "x": [11, 23, 34, 45, 56, 67]})
+        got = asof_on_grid(df.iter_slices(size), np.arange(4), None)
+        assert got["x"].to_list() == [11, 45, 67, 67]
+
 
 class TestColumnSelection:
     def test_numeric_columns_skip_bookkeeping(self):
@@ -513,6 +519,18 @@ def _values_bag(path: Path, topics: dict[str, list[float]], fields: str = "x") -
     return path
 
 
+def _lists_bag(path: Path, rows: list[dict[str, list[float] | None]]) -> Path:
+    """Every 50 ms, a float64 list for each topic of ``rows`` that has one."""
+    from tests.test_tables_and_rates import write
+
+    topics: dict[str, list] = {}
+    for i, row in enumerate(rows):
+        for topic, values in row.items():
+            if values is not None:
+                topics.setdefault(topic, []).append((i / 20, {"data": values}))
+    return write(path, {t: ("my_msgs/msg/L", "float64[] data\n", msgs) for t, msgs in topics.items()})
+
+
 class TestEpisodeRange:
     """A frame needs a value of every topic, so topics limit the episode."""
 
@@ -541,9 +559,116 @@ class TestEpisodeRange:
             self._frames(tmp_dir, fake_lerobot, {"/early": self.rate[:31], "/late": self.rate[90:]})
         assert not fake_lerobot.create
 
+    @pytest.fixture
+    def every_format(self, fake_lerobot, monkeypatch):
+        from tests.fixtures.rlds import fake_tensorflow
+
+        monkeypatch.setattr("resurrector.core.export.dependency_error", lambda format: None)
+        monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
+
+    @pytest.fixture
+    def pause(self, tmp_dir):
+        """/a for 20 s, and /b with none from 9 s to 17 s."""
+        tenths = [i / 10 for i in range(200)]
+        return _values_bag(tmp_dir / "pause.mcap", {"/a": tenths, "/b": tenths[:90] + tenths[170:]})
+
+    @pytest.mark.parametrize("door", ["split", "split a slice", "slice", "dataset", "cli split", "cli slice"])
+    def test_times_count_from_the_recordings_start(self, tmp_dir, every_format, caplog, pause, door):
+        """Would catch: "/b starts at 7.0 s" for the val split of a bag where
+        it starts at 17.0 s, and no word on which split that is."""
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+        from resurrector.core.dataset import BagRef, DatasetManager
+        from resurrector.core.lerobot_export import export_lerobot
+        from resurrector.core.splits import split_export
+
+        bf, out, topics, halves = BagFrame(pause), tmp_dir / "lr", ["/a", "/b"], {"train": 0.5, "val": 0.5}
+        if door == "split":
+            split_export(bf, topics, out, halves, format="lerobot")
+        elif door == "split a slice":
+            split_export(bf.time_slice(4, None), topics, out, halves, format="lerobot")
+        elif door == "slice":
+            export_lerobot([bf.time_slice(10, None)], topics, out)
+        elif door == "dataset":
+            datasets = DatasetManager(tmp_dir / "index.db")
+            datasets.create("d")
+            datasets.create_version("d", "1", [BagRef(str(pause), topics=topics, start_time="10s")],
+                                    export_format="lerobot")
+            datasets.export_version("d", "1", str(tmp_dir / "out"))
+            datasets.close()
+        else:
+            args = ["--split", "train=0.5", "--split", "val=0.5"] if door == "cli split" else ["--start", "10"]
+            done = CliRunner().invoke(app, ["export", str(pause), "-t", "/a", "-t", "/b", "-f", "lerobot", *args,
+                                            "-o", str(out)])
+            assert done.exit_code == 0, done.output
+        [said] = [r.getMessage() for r in caplog.records if "/b starts at" in r.getMessage()]
+        assert "/b starts at 17.0 s" in said
+        assert said.startswith("Split 'val': The episode" if "split" in door else "The episode")
+
+    def test_what_has_no_frame_names_the_split_or_the_bag(self, tmp_dir, every_format):
+        """Would catch: "/late starts at 1.0 s, after /early stops at 0.0 s",
+        with neither the split nor the bag it is about."""
+        from resurrector.core.lerobot_export import export_lerobot
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(100)]
+        never = _values_bag(tmp_dir / "never.mcap", {"/early": tenths[:70], "/late": tenths[:5] + tenths[80:]})
+        whole = _values_bag(tmp_dir / "whole.mcap", {"/early": tenths, "/late": tenths})
+        message = "/late starts at 8.0 s, after /early stops at 6.9 s"
+        with pytest.raises(ValueError, match=f"^Split 'val': {message}"):
+            split_export(BagFrame(never), ["/early", "/late"], tmp_dir / "s", {"train": 0.5, "val": 0.5}, format="lerobot")
+        with pytest.raises(ValueError, match=f"^never.mcap: {message}"):
+            export_lerobot([BagFrame(whole), BagFrame(never).time_slice(5, None)], None, tmp_dir / "b")
+
+    @pytest.mark.parametrize("format, file", [("parquet", "file"), ("csv", "file"), ("rlds", "dataset"), ("lerobot", "")])
+    def test_a_topic_a_split_lacks_is_named_with_the_split(self, tmp_dir, every_format, caplog, format, file):
+        """The other formats' word for the same thing."""
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(100)]
+        bag = _values_bag(tmp_dir / "b.mcap", {"/a": tenths, "/b": tenths[:40]})
+        try:
+            split_export(BagFrame(bag), ["/a", "/b"], tmp_dir / "out", {"train": 0.5, "val": 0.5}, format=format)
+        except ValueError as e:
+            assert format == "lerobot" and "val has no data on /b" in str(e)
+        [said] = [r.getMessage() for r in caplog.records if "no messages" in r.getMessage()]
+        assert "/b" in said and "'val'" in said and (not file or f"no {file} written" in said)
+
+    def test_a_split_of_a_slice_without_messages(self, tmp_dir, caplog):
+        from resurrector.core.splits import split_export
+
+        tenths = [i / 10 for i in range(101)]
+        bag = _values_bag(tmp_dir / "b.mcap", {"/a": tenths, "/b": tenths[:50]})
+        split_export(BagFrame(bag).time_slice(2, None), ["/b"], tmp_dir / "out", {"train": 0.75, "val": 0.25})
+        assert "Split 'val' (8.000s to 10.000s) has no messages" in caplog.text
+
 
 class TestSeveralBags:
     times = [i / 30 for i in range(31)]
+
+    @pytest.mark.parametrize("text_first", [True, False])
+    @pytest.mark.parametrize("action", [True, False])
+    def test_a_skipped_topic_cannot_swap_two_fields(self, tmp_dir, fake_lerobot, text_first, action):
+        from resurrector.core.lerobot_export import export_lerobot
+        from tests.fixtures.typed_bag import FLOAT, TEXT, write_typed_bag
+
+        def recording(note):
+            order = "xy" if note else "yx"
+            topics = {"/arm": ("lab/msg/Arm", "".join(f"float64 {c}\n" for c in order)), "/obs": FLOAT}
+            rows = [(0, "/arm", {"x": 10.0, "y": 20.0}), (0, "/obs", {"data": 1.0})]
+            if note:
+                topics["/ARM"] = TEXT  # shares /arm's label, but only in one recording
+                rows.append((0, "/ARM", {"data": "go"}))
+            path = tmp_dir / ("labeled.mcap" if note else "plain.mcap")
+            return BagFrame(write_typed_bag(path, topics, rows))
+
+        bags = [recording(text_first), recording(not text_first)]
+        result = export_lerobot(bags, None, tmp_dir / "lr", action_topics=["/arm"] if action else [])
+        names = result.action_names if action else result.state_names
+        for frame in fake_lerobot.frames:
+            values = dict(zip(names, frame["action" if action else "observation.state"]))
+            assert values["arm_2/x"] == 10.0 and values["arm_2/y"] == 20.0
 
     @pytest.mark.parametrize("text_first", [True, False])
     def test_each_episode_lists_its_own_skipped_topics(self, tmp_dir, fake_lerobot, text_first):
@@ -1113,7 +1238,10 @@ class TestGuardsRunBeforeLeRobot:
         bag = _raw_frames_bag(tmp_dir / "cut.mcap",
                               [("rgb8", rgb, 0)] * 3 + [("rgb8", rgb, 100)] + [("rgb8", rgb, 0)] * 3)
         export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
-        assert "1 frame(s) on /cam didn't decode (first at 1700000000300000000)" in caplog.text
+        assert "1 frame(s) on /cam didn't decode (first at 0.30 s)" in caplog.text
+        caplog.clear()
+        export_lerobot([BagFrame(bag).time_slice(0.2, None)], ["/cam"], tmp_dir / "slice")
+        assert "1 frame(s) on /cam didn't decode (first at 0.30 s)" in caplog.text
 
     def test_frame_with_no_encoding_counts_as_damaged(self, tmp_dir, fake_lerobot, caplog):
         """A frame whose header didn't parse has no encoding at all. Would
@@ -1143,6 +1271,45 @@ class TestGuardsRunBeforeLeRobot:
                      split={"a": 0.6, "gap": gap, "b": 0.4 - gap}, strategy="time", format="lerobot")
         assert len(fake_lerobot.create) == 2
         assert not (out / "gap").exists()
+
+    @pytest.mark.parametrize("last, said", [
+        ({"/e": None}, "val has no data on /e"),
+        ({"/e": [1.0, 2.0]}, r"val also has data\.1 on /e"),
+    ], ids=["a topic stops", "a list grows"])
+    def test_splits_have_the_same_fields_or_nothing_is_written(self, tmp_dir, fake_lerobot, monkeypatch, last, said):
+        """Would catch: a train split with two state fields next to a val
+        split with one, so the policy trained on it can't be run on val."""
+        from resurrector.core import export as export_module
+        from resurrector.core.exceptions import EpisodeMismatchError
+
+        monkeypatch.setattr(export_module, "require_export_dependencies", lambda f: None)
+        bag = BagFrame(_lists_bag(tmp_dir / "b.mcap", [{"/a": [1.0], "/e": [1.0]}] * 50 + [{"/a": [1.0], **last}] * 50))
+        with pytest.raises(EpisodeMismatchError, match=f"Compared with train, {said}.*Nothing was exported.*-t /a "):
+            bag.export(["/a", "/e"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        assert fake_lerobot.create == [] and not (tmp_dir / "o").exists()
+        bag.export(["/a"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        assert len(fake_lerobot.create) == 2
+
+    def test_splits_have_their_fields_in_one_order(self, tmp_dir, fake_lerobot, monkeypatch):
+        """Would catch: two topics' fields swapped between train and val,
+        because val saw them in another order."""
+        from resurrector.core import export as export_module, lerobot_export
+
+        monkeypatch.setattr(export_module, "require_export_dependencies", lambda f: None)
+        plan = lerobot_export._plan_episode
+
+        def swapped(bf, *args):
+            ep = plan(bf, *args)
+            if ep.grid[0] > bf.metadata.start_time_ns + 2_000_000_000:
+                ep = lerobot_export.replace(ep, state=ep.state[:, ::-1], state_names=ep.state_names[::-1])
+            return ep
+
+        monkeypatch.setattr(lerobot_export, "_plan_episode", swapped)
+        bag = BagFrame(_lists_bag(tmp_dir / "b.mcap", [{"/a": [1.0], "/e": [2.0]}] * 100))
+        bag.export(["/a", "/e"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        train, val = fake_lerobot.create
+        assert train["features"] == val["features"]
+        assert {tuple(f["observation.state"]) for f in fake_lerobot.frames} == {(1.0, 2.0)}
 
     def test_bag_export_with_topics_none_takes_every_topic(self, tmp_dir, fake_lerobot, monkeypatch):
         """Would catch: TypeError 'NoneType' object is not iterable from

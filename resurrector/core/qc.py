@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
 from resurrector.core.bag_frame import BagFrame
-from resurrector.core.bag_text import length_text, rates_apart, short_names, short_repr
+from resurrector.core.bag_text import length_text, no_rate_text, rate_text, rates_apart, short_names, short_repr
 from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.exceptions import bag_problem
 from resurrector.core.export_listing import some
@@ -279,9 +279,8 @@ def _check_schema_drift(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                         f"{first.types!r}"
                     ),
                 ))
-            elif ti.definitions != first.definitions and ti.schema_data and first.schema_data:
-                # Only flag if both have a schema; "" vs "..." isn't drift,
-                # it's a missing schema in one bag (separate issue)
+            elif ti.definitions != first.definitions:
+                here, there = (all(text for _, text in t.definitions) for t in (ti, first))
                 issues.append(QCIssue(
                     severity="warning",
                     code="schema_drift_data",
@@ -290,6 +289,9 @@ def _check_schema_drift(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                         f"schema_data differs from {first_path} (same type "
                         f"{ti.types}, but the .msg definition strings "
                         f"don't match — possible message-version drift)"
+                    ) if here == there else (
+                        f"this bag has {'the' if here else 'no'} message definition of {ti.types}, "
+                        f"and {first_path} has {'the definition' if there else 'none'}"
                     ),
                 ))
     return issues
@@ -328,14 +330,14 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     rates: dict[str, list[tuple[str, Any]]] = {}
     for path, meta in bag_metas:
         for ti in meta.topics:
-            if ti.frequency_hz is not None and ti.frequency_hz > 0:
+            if ti.message_count:  # one without a rate too: a camera that stopped after a frame
                 rates.setdefault(ti.name, []).append((path, ti))
 
     issues: list[QCIssue] = []
     for topic, observations in rates.items():
         if len(observations) < 2 or not most_have_a_typical_rate([ti for _, ti in observations]):
             continue
-        sorted_rates = sorted(ti.frequency_hz for _, ti in observations)
+        sorted_rates = sorted(ti.frequency_hz for _, ti in observations if ti.frequency_hz)
         n = len(sorted_rates)
         median = (
             sorted_rates[n // 2]
@@ -345,6 +347,15 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
             continue
         for path, ti in observations:
             hz = ti.frequency_hz
+            if not hz:
+                issues.append(QCIssue(
+                    severity="warning",
+                    code="rate_anomaly",
+                    bag=path, topic=topic,
+                    message=f"Its rate is {no_rate_text(ti.message_count)}; the cross-bag median is {rate_text(median)} Hz "
+                            f"(across {n} bags)",
+                ))
+                continue
             deviation = abs(hz - median) / median
             if deviation > _RATE_DRIFT_THRESHOLD:
                 rate, usual = rates_apart(hz, median)

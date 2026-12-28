@@ -92,6 +92,10 @@ def converted_copy(path: Path) -> Path | None:
     path = user_path(path)
     copy = converted_path(path)
     if copy.is_file() and recording_mtime_ns(copy) == recording_mtime_ns(path) and not _replaced_since(path, copy):
+        if path.is_dir() and missing_note(path):
+            # Losing an older shard doesn't change the newest file's time.
+            # Let _convert_ros2 name the missing part, as for a first open.
+            return None
         return copy
     return _converted_by_hand(path)
 
@@ -474,8 +478,9 @@ def _no_ros2(path: Path) -> ConversionError:
 
 def _no_recording(path: Path) -> str | None:
     """Why ``path`` is no recording whatever would convert it, as its size and
-    first bytes tell: the first empty file, or one that something else wrote.
-    Asked before a converter is looked for, which can't help."""
+    first bytes tell: the first empty file, one that something else wrote, or
+    a ``.db3`` that was cut off. Asked before a converter is looked for, which
+    can't help."""
     for file in ros2_shards(path) if path.is_dir() else [path]:
         start, what = {".db3": (b"SQLite format 3\0", "an SQLite database, as a .db3 recording is"),
                        ".bag": (b"#ROSBAG V", "a ROS 1 bag")}.get(file.suffix.lower(), (None, None))
@@ -483,12 +488,23 @@ def _no_recording(path: Path) -> str | None:
             continue
         name = "it" if file == path else file.name
         with open(file, "rb") as f:
-            head = f.read(len(start))
+            head, size = f.read(100), os.fstat(f.fileno()).st_size
         if not head:
             return f"{name} is empty (0 bytes)."
-        if head != start:
+        if not head.startswith(start):
             return f"{name} isn't {what}, or its start is damaged."
+        # An SQLite header holds the page size (1 stands for 64 KiB) and how many pages there are,
+        # which is up to date if the two change counters are the same.
+        page = int.from_bytes(head[16:18], "big")
+        whole = (65536 if page == 1 else page) * int.from_bytes(head[28:32], "big")
+        if file.suffix.lower() == ".db3" and head[24:28] == head[92:96] and size < whole:
+            return f"{name} is cut off: {size:,} of its {whole:,} bytes are there. {_recover(file)}"
     return None
+
+
+def _recover(file: Path) -> str:
+    return (f"Copy it again from where it was recorded if you can. "
+            f"If not, sqlite3 {shlex.quote(str(file))} .recover | sqlite3 fixed.db3 may get part of it back.")
 
 
 def _damaged_db3(path: Path) -> str | None:
@@ -498,23 +514,14 @@ def _damaged_db3(path: Path) -> str | None:
     for file in ros2_shards(path) if path.is_dir() else [path]:
         if file.suffix.lower() != ".db3":
             continue
-        name, size = "it" if file == path else file.name, file.stat().st_size
-        with open(file, "rb") as f:
-            head = f.read(100)
-        # The header holds the page size (1 stands for 64 KiB) and how many pages there are.
-        page = int.from_bytes(head[16:18], "big")
-        whole = (65536 if page == 1 else page) * int.from_bytes(head[28:32], "big")
         try:
             with closing(sqlite3.connect(f"{file.resolve().as_uri()}?mode=ro&immutable=1", uri=True)) as db:
                 [(found,)] = db.execute("PRAGMA quick_check(1)").fetchall()
         except sqlite3.Error as e:
             found = str(e)
-        if found == "ok":
-            continue
-        what = (f"is cut off: {size:,} of its {whole:,} bytes are there" if len(head) == 100 and size < whole
-                else f"is damaged ({' '.join(found.split())[:200]})")
-        return (f"{name} {what}. Copy it again from where it was recorded if you can. "
-                f"If not, sqlite3 {shlex.quote(str(file))} .recover | sqlite3 fixed.db3 may get part of it back.")
+        if found != "ok":
+            return (f"{'it' if file == path else file.name} is damaged ({' '.join(found.split())[:200]}). "
+                    f"{_recover(file)}")
     return None
 
 

@@ -128,7 +128,7 @@ class TestFramesAppearWhole:
 
 class TestExportVideo:
     def test_export_video_mp4(self, tmp_dir, bag_with_images):
-        cv2 = pytest.importorskip("cv2")
+        pytest.importorskip("cv2")
         from resurrector.core.bag_frame import BagFrame
         from resurrector.core.export import Exporter
 

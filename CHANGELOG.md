@@ -24,11 +24,12 @@ Python 3.12, memory added by the call:
 - The streaming sync engine, which these topics use, works in chunks of
   10,000 rows (`SYNC_CHUNK_SIZE`, was 50,000). The rows and columns are the
   same; only the chunk boundaries move. Pass `chunk_size=` to
-  `iter_synchronize` to change it.
+  `iter_synchronize` to change it. `nearest` holds two samples of a topic
+  whatever the tolerance, so none is too wide.
 - `resurrector scan` takes 1.5 s for a 1.6 GB camera bag (6.6 s in 0.9.0).
 - A second scan of a folder reads only the bags that are new or changed.
-- `health` on a 344 MB recording without chunks (ROS 2's `fastwrite`)
-  takes 77 MB of memory (710 MB in 0.9.0).
+- `health` on a 346 MB recording without chunks (ROS 2's `fastwrite`)
+  adds 5 MB of memory (355 MB in 0.9.0).
 
 ### Coding agents
 
@@ -97,15 +98,18 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - **Sync**: a tolerance you pass limits every method,
   `sample_and_hold` and `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was
-  recorded, and takes in text and list fields. Dataset versions made before
+  recorded, and takes in text and list fields. Of several messages with one
+  time, `nearest` takes the last. Dataset versions made before
   0.10.0 keep the rules they were made with.
 - **Topic rates** are measured from a topic's first message to its last. For
   topics that start late or end early, make contracts and benchmark
   baselines from 0.9.0 again.
 - **Health scores**: weighted by how much of a topic is lost, so scores
   move. One gap is one issue; it's an error from 1 s of silence or a fifth
-  of the topic. An empty bag scores 0. Impossible log times, and one time
-  for every message, are errors. Rescan to update the scores in your index.
+  of the topic. A pause of the whole recording is told once and takes up to
+  20 points off the bag, none off its topics. An empty bag scores 0.
+  Impossible log times, and one time for every message, are errors. Rescan
+  to update the scores in your index.
 - **Exports**: an export appears whole or not at all. Exporting the same
   recording again replaces its files, and another topic or format goes
   beside them, in the same splits too. RLDS and LeRobot datasets need a
@@ -127,8 +131,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   replace a file.
 - **Filters** without a value (`health:`, an empty `--has-topic`) and scores
   over 100 are errors, in `list`, `search()` and the dashboard's search alike.
-- **Contracts, benchmarks and `diff --fail-on-change`** read the whole bag,
-  about a second per GB, and fail on one with a damaged part.
+- **Contracts, benchmarks and `diff`** read the whole bag, about a second per
+  GB, and fail on one with a damaged part or, as gates, on a split recording
+  with a file missing, which `diff` doesn't compare. A contract whose version
+  isn't 1, or with a rate under 0, is an error.
 - **Limits**: a time or value exactly on a limit is within it, in sync,
   trims, health, contracts and benchmarks. NaN matches no comparison, and a
   benchmark metric over a field with NaN in it fails.
@@ -202,8 +208,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   for a new version, and see what each version holds.
 - A topic of text shows its messages, in the notebook and the Explorer.
 - Plot lines break where a topic was silent, and so does a line around a
-  damaged part of a bag; the rest is drawn. A health finding's time opens a
-  plot of that moment.
+  damaged part of a bag; the rest is drawn, and the Explorer's strip of
+  messages over time marks that part. A health finding's time opens a plot
+  of that moment.
 - Every point is at the time it was recorded, in overlays and with many fields
   too. What is drawn in part says so: 7,500 of 30,000 points of a cloud, or
   2,000 points for 20,002 messages.
@@ -215,8 +222,12 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - Derived series follow the zoom and can be removed. The Explorer's address
   keeps the topic and the zoom, and a drag on the message ribbon zooms. A
   zoom in value stays when you add a bookmark.
-- The notebook's sync cell has method, tolerance and anchor controls, and
-  the cursor moves its table. The Library search is on the notebook too.
+- Method, tolerance and anchor can be set wherever topics are aligned: the
+  notebook's sync cell, whose table follows the cursor, the Explorer's Sync
+  tab, the export dialogs and a dataset's new version. The notebook syncs
+  camera topics too: with one as the anchor, a row per frame. The Sync tab
+  shows rows of the settings on screen only. The memory for a synced
+  table stops growing at 300,000 messages. The Library search is on the notebook too.
 - A page that can't load says why: the file moved, another program has the
   index open, the dashboard stopped. Pages keep answering during a long
   scan, export or explanation.
@@ -251,15 +262,39 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 ### Exports and datasets
 
 - RLDS exports hold one episode per bag and keep each field's type.
+- `bf.export` takes `sync_tolerance_ms` and `sync_anchor`, for a split too.
+  `resurrector export` and `dataset add-version` have `--sync-tolerance-ms`
+  and `--sync-anchor`, and the agent's `export` tool takes all three as `sync`.
+  A tolerance can be `"no limit"` everywhere. A synced export says which
+  method, tolerance and anchor it used. Time splits, and the bags of a
+  dataset version, share one anchor, and their RLDS or LeRobot datasets the
+  same fields and types.
+- A sync without a limit says how many rows show a topic's value from after
+  its last message or before its first, and how old it is.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
-  has to be the observation.
+  has to be the observation. An action topic with data that an action has no
+  place for (a camera, a point cloud, a trajectory, a CAN frame), or without a
+  message, is refused with the reason; `--allow-any-action` exports it anyway.
 - A LeRobot dataset skips a bag with no messages and names it, and names the
   fields with NaN or infinity in them.
+- LeRobot export and splits by time don't take the result of
+  `concatenate_bags`, and say what to use.
+- NumPy export of `concatenate_bags` with `downsample_hz` works.
+- `export_lerobot` makes a camera that is only in `action_topics` an
+  observation, as every other way to export does.
 - LeRobot lists text fields and topics without numbers as left out, and
-  refuses a rate over 240 with a camera before it reads the bag.
-- A dataset version without bags, with an anchor its bags don't have or with
-  metadata of the wrong type is refused when it's made. RLDS datasets carry
+  refuses a rate over 240 with a camera before it reads the bag. What it says
+  about a split or a slice names the split, in seconds from the bag's start.
+- What is logged while several splits or bags are exported, overlaid, joined
+  or indexed for search starts with the split's or bag's name, and a note on
+  a column names its table.
+- `split_manifest.json` gives each time split's range in seconds from the
+  bag's start, also when a slice was split (`--start`, `bf.time_slice`), so
+  `bf.time_slice(start_sec, end_sec)` cuts the same rows out again.
+- A dataset version without bags, with an anchor its bags don't have, with
+  nothing to export or with metadata of the wrong type is refused when it's
+  made, and what will stop its export as things are is said. RLDS datasets carry
   the description, license and citation.
 - 16-bit colour cameras keep their colours in JPEG, video, the dashboard and
   reports.
@@ -311,10 +346,14 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. `scan` indexes one
-  that reads in part, and `list` and the dashboard mark it. Exports and syncs
-  of all topics check an uncompressed bag's checksums too. A missing message
-  or a changed time is found in bags without checksums as well, and a cut or
-  damaged `.db3` says so.
+  that reads in part, `list` and the dashboard mark it, and `info` and
+  `quicklook` show its topics and counts with the error. A read of some
+  topics of an uncompressed bag checks its checksums too. A missing message
+  or a changed time is found in bags without checksums as well. Where the
+  index or a chunk's header has wrong times, or none, reads go by the
+  messages' own; wrong ones are a warning, and `health` lists it. Files
+  without an index or statistics get the same checks.
+- A `.db3` that was cut off says so, with or without ROS 2.
 - Camera topics in a video codec (H.264, H.265) are refused with the reason.
 - Trimmed MCAP files start with the latest latched messages, so `/tf_static`
   and maps work in the clip.
@@ -322,9 +361,45 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   exports and `iter_messages()`. A topic recorded with more than one type
   has each of them in `info`, `diff`, `contract` and `qc`.
 - `scan --full-hash` covers every file of a recording folder.
+- `health` judges a topic of several nodes, such as `/tf`, or of a node that
+  sends many messages at a time, by how many messages come: it tells a silence,
+  and when one of the nodes stops. Where the times look the same for lost
+  messages and for how a topic sends (most messages missing at random, every
+  third one missing, the same ones missing in every cycle), one warning names
+  both, with the share that would be missing. It costs one point at most.
+- `health` finds a rate that rose during the recording, slower stretches of
+  topics with uneven intervals, and header stamps that stand still or are
+  missing. What a slower stretch lacks counts as missing, unless the node sends
+  whenever it is done with something. A topic that ends 10 seconds before the
+  recording is an error and costs a point per percent of it. Messages that only
+  came late aren't counted as missing. It names the topics it can't judge, and
+  why, and says when a file has no checksums to find damage with. A file
+  without an index gets the same report as one with it.
+- Messages smaller or larger than usual, such as a list that is empty for a
+  while, are a warning in `health` and cost one point at most. The health of a
+  time slice notes a topic that is a quarter or more slower there than on
+  average.
+- `contract check` fails for a topic that stopped before the end of the
+  recording, if its average up to there is too low. `contract init` names what
+  health found in the good run.
+- A bag recorded with the `noRepeatedSchemas` storage option is decoded
+  like any other, and `trim` keeps its message definitions. A definition that
+  was in a damaged part isn't guessed: the topic says which seconds held it.
+- `diff` shows both rates of each topic, in its table and its JSON. A rate or a
+  message definition that only one of the bags has is a change, and a warning
+  in a folder's `qc`.
 - A recording in several files with one of them gone names it, in every
-  command, the health report and the agent tools. For `.db3` files the error
-  has the `ros2 bag reindex` command that makes the rest readable.
+  command, the agent tools and what is made from it: `export --json`, an
+  export's record, a dataset's README and card, a contract. It is an error in
+  the health report and a violation in `contract check`, so `qc`, `contract
+  check` and `benchmark` fail as gates, `diff` and `report --baseline` don't
+  compare it, no baseline is written from it, and the library and `list` mark
+  it and say which file. For a `.db3` folder the error has the `ros2 bag
+  reindex` command that makes the rest readable. Files copied without their
+  `metadata.yaml` get a warning when a number is skipped.
+- `export --json` has the export's `notes`, as the agent tool does.
+- A note about a dataset version's sync names the options of
+  `dataset add-version`, where they are set.
 
 ### Bridge
 

@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
-import { knownBag, removeCopies, withBag } from './knownBag'
+import { addCopies, knownBag, removeCopies, withBag } from './knownBag'
 
 // The bags a page can trip over (damaged in one place, empty, one message,
 // long topic names, text) and the small things that get in the way of using
@@ -160,6 +160,10 @@ test.describe('Explorer', () => {
       await expect(note).toContainText('from 14.000 s to 20.001 s')
       const drawn = await page.locator('div:not([role=region]) > .js-plotly-plot').evaluate((el: any) => [el.data[0].x[0], el.data[0].x.at(-1)])
       expect(drawn).toEqual([0, 13.99])
+      // Would catch: the strip of messages over time left out for such a bag.
+      const strip = page.getByRole('region', { name: 'Messages over time, per topic' }).locator('.js-plotly-plot')
+      await expect(strip).toBeVisible({ timeout: 15_000 })
+      expect(await strip.evaluate((el: any) => [el.layout.shapes[0].x0, el.layout.shapes[0].x1])).toEqual([14, 20.001])
 
       await page.getByRole('button', { name: 'Trim manually…' }).click()
       const dialog = page.getByRole('dialog', { name: 'Trim and export' })
@@ -186,6 +190,78 @@ test.describe('Explorer', () => {
         await expect(page.getByRole('img', { name: /frame 13$/i })).toHaveJSProperty('naturalWidth', slider === 'Frame' ? 640 : 480)
       }
     })
+  })
+
+  test('a topic whose definition is in a damaged part says so, and is not decoded without it', async ({ page, request }) => {
+    // Would catch: values read one field to the left of where they are, from a changed
+    // definition; "the bag doesn't say what type it is"; and a folder of definitions asked for.
+    await withBag(request, bag.root, 'lost_definition', 'lost_definition', async ({ id }) => {
+      await page.goto(`/n/nb-bag-${id}`)
+      const notice = page.getByRole('region', { name: "Topics that can't be decoded" })
+      await expect(notice).toContainText(/\/own\s*unknown\s*its definition was in a damaged part of the bag, from 0\.000 s to \d\.\d+ s: its checksum doesn't match/)
+      await expect(notice).toContainText('Copy the bag again from where it was recorded if you can.')
+      await expect(notice.getByLabel('Folder of .msg files')).toHaveCount(0)
+      const read = (topic: string) => request.get(`/api/bags/${id}/topics/${topic}`, { params: { start_sec: 6, end_sec: 9 } })
+      expect((await read('/own')).status()).toBe(422)
+      expect((await read('/later')).ok()).toBe(true)
+
+      await page.locator('.nb-cmd-input').fill('bf["/own"].plot()')
+      await page.locator('.nb-cmd-input').press('Enter')
+      await expect(page.getByText("/own has no decoder, so its fields can't be read. The notice above says why.")).toBeVisible()
+      await notice.getByRole('button', { name: 'Hide' }).click()
+      await page.getByRole('button', { name: 'Why?' }).click()
+      await expect(notice).toBeVisible()
+    })
+  })
+
+  test('part of a split recording is marked until the rest is back', async ({ page, request }) => {
+    // Would catch: a green score for a trip with half its files gone, and the
+    // note only in the terminal the dashboard was started from.
+    const folder = join(bag.root, 'half')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, 'metadata.yaml'),
+      'rosbag2_bagfile_information:\n  storage_identifier: mcap\n  relative_file_paths:\n    - half_0.mcap\n    - half_1.mcap\n')
+    const says = 'Part of this recording is missing: the metadata.yaml in half lists half_1.mcap, which isn\'t in the folder.'
+    try {
+      const [half] = await addCopies(request, bag.root, 'half', ['half_0.mcap'])
+      await page.goto('/n/library')
+      const card = page.getByRole('button', { name: /^half_0\.mcap/ })
+      await expect(card).toContainText('INCOMPLETE')
+      await expect(card.getByTitle(says)).toHaveAttribute('title', /This file alone: health score \d+ of 100\.$/)
+      await card.click()
+      await expect(page.locator('.nb-health-pill')).toContainText('INCOMPLETE')
+      await page.locator('.nb-cmd-input').fill('bf.health().report()')
+      await page.locator('.nb-cmd-input').press('Enter')
+      await expect(page.locator('.nb-cell').getByText(says).first()).toBeVisible({ timeout: 15_000 })
+
+      await page.goto('/classic')
+      const row = page.getByRole('link', { name: /half_0\.mcap/ })
+      await expect(row).toContainText('INCOMPLETE')
+      await row.click()
+      await expect(page.getByText(says)).toBeVisible()
+
+      const opened = page.url()
+      await request.post('/api/datasets', { data: { name: 'of-half' } })
+      expect((await request.post('/api/datasets/of-half/versions', {
+        data: { version: '1', bag_refs: [{ path: half.path }], topics: ['/ramp'] },
+      })).ok()).toBe(true)
+      for (const datasets of ['/n/datasets', '/classic/datasets']) {
+        await page.goto(datasets)
+        await page.getByRole('button', { name: /^of-half/ }).click()
+        await page.getByText('1 bag incomplete').click()
+        await expect(page.getByRole('listitem').filter({ hasText: says })).toBeVisible()
+      }
+
+      copyFileSync(half.path, join(folder, 'half_1.mcap'))
+      await page.goto(opened)
+      await expect(page.getByRole('heading', { name: 'half_0.mcap' })).toBeVisible()
+      await expect(page.getByText(says)).toHaveCount(0)
+      await page.goto('/classic')
+      await expect(page.getByRole('link', { name: /half_0\.mcap/ })).toContainText(/\d+\/100/)
+    } finally {
+      await request.delete('/api/datasets/of-half')
+      await removeCopies(request, bag.root, 'half')
+    }
   })
 
   test('a recording cut by a crash is scanned, marked and opened', async ({ page, request }) => {
@@ -710,6 +786,45 @@ test.describe('Every page', () => {
       await expect(page.getByText(/No datasets yet/)).toHaveCount(0)
     }
   })
+
+  for (const [name, path] of [['notebook', '/n/datasets'], ['classic', '/classic/datasets']]) {
+    test(`${name}: a version says the sync its export uses, and a field why it's wrong`, async ({ page, request }) => {
+      // Would catch: a version of LeRobot, which has a grid of its own, said to
+      // be synced; "within Infinity ms"; a reason tied to no field.
+      const dataset = `sync-of-${name}`
+      const scene = (await (await request.get('/api/bags')).json()).find((b: { id: number }) => b.id === bag.id)
+      try {
+        expect((await request.post('/api/datasets', { data: { name: dataset } })).ok()).toBe(true)
+        for (const [version, export_format, tolerance_ms] of [['far', 'csv', 'no limit'], ['near', 'csv', 20], ['robot', 'lerobot', 20]]) {
+          const made = await request.post(`/api/datasets/${dataset}/versions`, { data: {
+            version, export_format, bag_refs: [{ path: scene.path }], topics: ['/ramp', '/late_ramp'],
+            sync_config: { method: 'nearest', tolerance_ms, anchor: '/late_ramp' } } })
+          expect(made.ok(), await made.text()).toBe(true)
+        }
+        await page.goto(path)
+        await page.getByRole('button', { name: new RegExp(`^${dataset}`) }).click()
+        const summary = (version: string) => page.getByRole('row', { name: new RegExp(`^${version}`) }).locator('summary')
+        await expect(summary('far')).toHaveText('1 bag, 2 topics, nearest with no limit, anchor /late_ramp')
+        await expect(summary('near')).toHaveText('1 bag, 2 topics, nearest within 20 ms, anchor /late_ramp')
+        await expect(summary('robot')).toHaveText('1 bag, 2 topics')
+
+        await page.getByRole('button', { name: 'New version' }).click()
+        const form = page.getByRole('dialog', { name: `New version of ${dataset}` })
+        await form.getByRole('button', { name: /known_values/ }).first().click()
+        await form.getByLabel('Synchronize topics').selectOption('nearest')
+        await form.getByLabel('Tolerance').fill('2O')
+        await form.getByLabel('Downsample (Hz)').fill('5O')
+        await expect(form.getByLabel('Tolerance')).toHaveAccessibleDescription('The tolerance must be a number of milliseconds, 0 or more, or “no limit”.')
+        await expect(form.getByLabel('Downsample (Hz)')).toHaveAccessibleDescription('The rate must be a number, e.g. 50.')
+        await expect(form.getByText(/must be a number/)).toHaveCount(2)
+        for (const field of ['Tolerance', 'Downsample (Hz)']) {
+          await expect(form.getByLabel(field)).toHaveAttribute('aria-invalid', 'true')
+        }
+      } finally {
+        await request.delete(`/api/datasets/${dataset}`)
+      }
+    })
+  }
 
   test('a dataset can be created once it has a name', async ({ page }) => {
     // Would catch: Create doing nothing, and saying nothing, on an empty name.

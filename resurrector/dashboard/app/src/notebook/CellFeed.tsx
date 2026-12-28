@@ -24,6 +24,7 @@ interface Props {
   bagId?: number
   allBags: Bag[]
   plottableTopics: string[]
+  syncableTopics: string[]
   imageTopics: string[]
   pointcloudTopics: string[]
   messageCountFor: (topic: string) => number | undefined   // undefined: another bag's
@@ -76,7 +77,7 @@ function topicSelect(
 
 export default function CellFeed(props: Props) {
   const {
-    cells, bagId, allBags, plottableTopics, imageTopics, pointcloudTopics, messageCountFor,
+    cells, bagId, allBags, plottableTopics, syncableTopics, imageTopics, pointcloudTopics, messageCountFor,
     sceneAtSec, runtime, cursorFor, onDelete, onRuntime, onPatchCell,
     onCursor, onToggleLink, onOpenFrame, onPlot, onOtherFile,
   } = props
@@ -120,8 +121,8 @@ export default function CellFeed(props: Props) {
           case 'sync':
             body = (
               <SyncCell
-                bagId={bagId} topics={cell.topics} choices={plottableTopics} messageCountFor={messageCountFor}
-                method={cell.method} toleranceMs={cell.toleranceMs} anchor={cell.anchor}
+                bagId={bagId} topics={cell.topics} choices={syncableTopics} messageCountFor={messageCountFor}
+                method={cell.method} toleranceMs={cell.toleranceMs} toleranceTyped={cell.toleranceTyped} anchor={cell.anchor}
                 onRuntime={rt} onPatch={patch} cursor={cursorFor(cell)}
               />
             )

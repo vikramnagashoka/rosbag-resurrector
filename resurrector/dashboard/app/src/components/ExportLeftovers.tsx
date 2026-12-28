@@ -9,6 +9,7 @@
 import React from 'react'
 import type { ExportLeftovers as Leftovers } from '../api'
 import { count } from '../lib/format'
+import { NO_LIMIT } from '../lib/syncSettings'
 import { useFirstFew } from './FirstFew'
 
 const MANY = 3 // bags or splits named in full
@@ -57,7 +58,11 @@ export default function ExportLeftovers({ result, className, style }: {
 }) {
   const skipped = byReason(result.skipped_topics)
   const [shown, more] = useFirstFew(result.fields_left_out, 5, 'topics with fields left out')
+  const { sync } = result
+  const anchors = sync?.anchor ?? Object.entries(sync?.anchors ?? {}).map(([part, topic]) => `${topic} in ${part}`).join(', ')
   const notes = [
+    ...(sync ? [`Aligned to ${anchors} (${sync.method.replace(/_/g, ' ')}, ${
+      sync.tolerance_ms === NO_LIMIT ? `${NO_LIMIT} on the tolerance` : `within ${sync.tolerance_ms} ms`}).`] : []),
     ...(result.replaced ? ['Took the place of the earlier export there.'] : []),
     ...(result.beside?.length ? [`Beside it, from earlier exports: ${someOf(result.beside)}.`] : []),
     ...(result.notes ?? []),

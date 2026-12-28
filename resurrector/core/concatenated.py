@@ -29,9 +29,11 @@ from typing import Iterator
 
 import polars as pl
 
-from resurrector.core.bag_frame import BagFrame, share_warnings
+from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD, BagFrame, share_warnings
 from resurrector.core.bag_text import length_text
 from resurrector.core.cross_bag import unique_labels
+from resurrector.core.exceptions import LargeTopicError
+from resurrector.core.part import named
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.ingest.parser import Message, TopicInfo
@@ -53,10 +55,10 @@ class ConcatenatedTopicView:
         self._topic = topic
         # Find the per-bag views that have this topic; bags missing the
         # topic are silently skipped (the schema may differ across bags).
-        self._views = []
-        for bf in parent._bag_frames:
-            if topic in {ti.name for ti in bf.metadata.topics}:
-                self._views.append(bf[topic])
+        having = [(label, bf) for label, bf in zip(parent._labels, parent._bag_frames)
+                  if topic in {ti.name for ti in bf.metadata.topics}]
+        self._views = [bf[topic] for _, bf in having]
+        self._labels = [label if parent.n_bags > 1 else "" for label, _ in having]
 
     @property
     def name(self) -> str:
@@ -86,18 +88,24 @@ class ConcatenatedTopicView:
         don't span bag boundaries. If you want a single contiguous
         DataFrame, call ``to_polars()`` (which collects + concats).
         """
-        for i, view in enumerate(self._views):
-            yield from view.iter_chunks(chunk_size=chunk_size)
+        for i, (label, view) in enumerate(zip(self._labels, self._views)):
+            yield from named(view.iter_chunks(chunk_size=chunk_size), bag=label)
             # The next bags leave out the same fields: one warning for all.
             share_warnings(view, self._views[i + 1:])
 
-    def to_polars(self) -> pl.DataFrame:
+    def to_polars(self, force: bool = False) -> pl.DataFrame:
         """Concatenate all bags' messages into one DataFrame.
 
         Memory: O(sum of message counts × per-row size). For very large
         N-bag concatenations, prefer ``iter_chunks()`` and process
         chunk-by-chunk.
+
+        Raises:
+            LargeTopicError: The bags have over ``LARGE_TOPIC_THRESHOLD``
+                messages together, and ``force`` is False.
         """
+        if not force and self.message_count > LARGE_TOPIC_THRESHOLD:
+            raise LargeTopicError(self._topic, self.message_count, LARGE_TOPIC_THRESHOLD)
         return concat_chunks(self.iter_chunks())
 
     def __len__(self) -> int:
@@ -224,6 +232,8 @@ class ConcatenatedBagFrame:
         """Sum of underlying bag durations (no overlap detection)."""
         return sum(bf.metadata.duration_sec for bf in self._bag_frames)
 
+    duration_sec = total_duration_sec  # as BagFrame has it
+
     def undecodable_topics(self, topics: list[str] | None = None) -> list:
         """:meth:`BagFrame.undecodable_topics` over every bag, one entry per topic."""
         found: dict = {}
@@ -255,9 +265,10 @@ class ConcatenatedBagFrame:
 
     def iter_messages(self, topic: str) -> Iterator[Message]:
         """Stream every message on a topic from every bag in order."""
-        for bf in self._bag_frames:
-            if topic in {ti.name for ti in bf.metadata.topics}:
-                yield from bf[topic].iter_messages()
+        if topic in self:
+            view = self[topic]
+            for label, one in zip(view._labels, view._views):
+                yield from named(one.iter_messages(), bag=label)
 
     def __repr__(self) -> str:
         return (

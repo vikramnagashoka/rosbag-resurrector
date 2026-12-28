@@ -67,6 +67,9 @@ export default function DecoderNotice({
     setHealthOnly(on)
   }
   const it = n === 1 ? 'it' : 'them'
+  // Definitions can't help with a type that isn't known, or with JSON.
+  const loadable = topics.some(t => t.loadable)
+  const copyAgain = topics.some(t => t.damaged) ? 'Copy the bag again from where it was recorded if you can. ' : ''
 
   if (n === 0) {
     if (!success) return null
@@ -86,7 +89,9 @@ export default function DecoderNotice({
           <span className="nb-decoder-mono">{topics.map(t => t.topic).join(', ')}</span>
           {': health only, no decoder.'}
         </span>
-        <button className="nb-decoder-link" onClick={() => chooseHealthOnly(false)}>Load definitions…</button>
+        <button className="nb-decoder-link" onClick={() => chooseHealthOnly(false)}>
+          {loadable ? 'Load definitions…' : 'Why?'}
+        </button>
       </div>
     )
   }
@@ -130,11 +135,19 @@ export default function DecoderNotice({
           </li>
         ))}
       </ul>
+      {!loadable && (
+        <p className="nb-decoder-body">
+          {copyAgain}{n === 1 ? 'Its' : 'Their'} fields can't be plotted, queried or exported, and no
+          definitions can help with that.{' '}
+          <button type="button" className="nb-decoder-link" onClick={() => chooseHealthOnly(true)}>Hide</button>
+        </p>
+      )}
+      {loadable && <>
       <p className="nb-decoder-body">
-        Resurrector has no decoder for {n === 1 ? 'this message type' : 'these message types'}, so{' '}
+        {copyAgain}Resurrector has no decoder for {n === 1 ? 'this message type' : 'these message types'}, so{' '}
         {n === 1 ? 'its' : 'their'} fields can't be plotted, queried or exported. Point it at a folder
         of .msg files (your ROS workspace's src/, or an installed share/ folder) to decode {it}, or keep
-        going with health only: the health checks still cover {it}.
+        going with health only{copyAgain ? '' : <>: the health checks still cover {it}</>}.
       </p>
       <form className="nb-decoder-form" onSubmit={load}>
         <label htmlFor={inputId} className="nb-decoder-label">Folder of .msg files</label>
@@ -158,6 +171,7 @@ export default function DecoderNotice({
       {error && <div id={errorId} className="nb-decoder-error">{error}</div>}
       {before && path === before && !note && !error && <KeepLoaded path={before} />}
       {note && !error && <div className="nb-decoder-note">{note}</div>}
+      </>}
     </section>
   )
 }

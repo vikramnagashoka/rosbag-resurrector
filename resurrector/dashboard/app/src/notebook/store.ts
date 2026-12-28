@@ -1,4 +1,5 @@
 import type { Bag } from '../api'
+import { NO_LIMIT } from '../lib/syncSettings'
 import { attachBagToNotebook, bagFields, defaultTitle, notebooksFromBags, withBagFacts } from './build'
 import { Cell, CellType, Folder, NO_BAG_HEALTH, Notebook } from './types'
 
@@ -58,7 +59,8 @@ const CELL_FIELDS: { [K in Exclude<keyof Cell, 'id' | 'type'>]: (v: unknown) => 
   topic: isText, topics: listOf(isText), frame: isNumber, query: isText, minSimilarity: isNumber,
   op: isText, column: isText, expression: isText,
   params: v => !!v && typeof v === 'object' && Object.values(v).every(isNumber),
-  bagPaths: listOf(isText), method: isText, toleranceMs: isNumber, anchor: isText,
+  bagPaths: listOf(isText), method: isText, anchor: isText,
+  toleranceMs: v => isNumber(v) || v === NO_LIMIT, toleranceTyped: isText,
   shown: listOf(isText), window: v => listOf(isNumber)(v) && v.length === 2 && v[0] < v[1],
   collapsed: v => typeof v === 'boolean', ownTime: v => typeof v === 'boolean',
 }

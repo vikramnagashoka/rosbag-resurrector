@@ -26,13 +26,16 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
+from functools import partial
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 import polars as pl
 
-from resurrector.core.bag_frame import BagFrame
+from resurrector.core.bag_frame import BagFrame, TopicView, share_warnings
+from resurrector.core.part import named, naming
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import (
     as_floats, concat_chunks, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
@@ -44,6 +47,8 @@ from resurrector.ingest.ros2msg import field_column
 from resurrector.ingest.scanner import BAG_EXTENSIONS
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 def unique_labels(bag_paths: list[str | Path], extension: bool = False) -> list[str]:
@@ -98,6 +103,18 @@ def _open_topic(path: Path, topic: str):
     return view, start, int(bf.metadata.end_time_ns or start + 1)
 
 
+def _of_each_bag(bag_paths: Sequence[str | Path], topic: str, labels: Sequence[str],
+                 read: Callable[..., _T]) -> Iterator[tuple[_T, TopicView, int]]:
+    """``(read(view), view, bag start)`` for each bag's ``topic``. What a read
+    logs names its bag, but for the fields a table leaves out: once for all."""
+    opened = [_open_topic(user_path(path), topic) for path in bag_paths]
+    for i, (view, start, end) in enumerate(opened):
+        with naming(bag=labels[i] if len(opened) > 1 else ""):
+            got = read(view, bag_start_ns=start, bag_end_ns=end)
+        share_warnings(view, [v for v, *_ in opened[i + 1:]])
+        yield got, view, start
+
+
 def series_of_bags(
     bag_paths: list[str | Path],
     topic: str,
@@ -116,14 +133,13 @@ def series_of_bags(
         turns its times into the common axis,
         ``(t - start_ns) / 1e9 + offset_sec``, and how many messages it's of.
     """
-    out = []
-    for raw_path, offset in zip(bag_paths, _checked_offsets(bag_paths, offsets_sec)):
-        view, start, end = _open_topic(user_path(raw_path), topic)
-        series = series_of_view(
-            view, max_points=max(4, whole_number("max_points_per_bag", max_points_per_bag)),
-            bag_start_ns=start, bag_end_ns=end)
-        out.append((series, start, float(offset), view.message_count))
-    return out
+    offsets = _checked_offsets(bag_paths, offsets_sec)
+    max_points = whole_number("max_points_per_bag", max_points_per_bag)
+    return [
+        (series, start, float(offset), view.message_count)
+        for offset, (series, view, start) in zip(offsets, _of_each_bag(
+            bag_paths, topic, unique_labels(bag_paths), partial(series_of_view, max_points=max_points)))
+    ]
 
 
 def difference_of_bags(
@@ -163,7 +179,7 @@ def difference_of_bags(
     has_column = set()
 
     def chunks(view, zero: int, name: str) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        for chunk in view.iter_chunks(chunk_size=50_000):
+        for chunk in named(view.iter_chunks(chunk_size=50_000), bag=name):
             if not chunk.height:
                 continue
             kind = chunk.schema.get(column)
@@ -190,7 +206,7 @@ def difference_of_bags(
             yield pl.DataFrame({"timestamp_ns": t, "delta": -delta if flip else delta})
 
     t, v = stream_series(
-        frames(), max_points=max(4, whole_number("max_points", max_points)), message_count=base.message_count,
+        frames(), max_points=whole_number("max_points", max_points), message_count=base.message_count,
         time_range=(first - base_zero, last - base_zero), gap_ns=silence_ns(base),
     ).get("delta", (np.array([], dtype=np.int64), np.array([])))
     for _, _, name, _ in sides:
@@ -343,13 +359,9 @@ def align_bags_by_offset(
     max_points_per_bag = whole_number("max_points_per_bag", max_points_per_bag)
 
     pieces: list[pl.DataFrame] = []
-    for i, raw_path in enumerate(bag_paths):
-        path = user_path(raw_path)
-        view, bag_start, bag_end = _open_topic(path, topic)
-        # Stream-aggregate this bag's topic to bucketed min/max points.
-        df = stream_bucketed_minmax_from_view(
-            view, max_points=max_points_per_bag, bag_start_ns=bag_start, bag_end_ns=bag_end,
-        )
+    # Stream-aggregate each bag's topic to bucketed min/max points.
+    read = partial(stream_bucketed_minmax_from_view, max_points=max_points_per_bag)
+    for i, (df, _, bag_start) in enumerate(_of_each_bag(bag_paths, topic, labels, read)):
         if df.height == 0:
             logger.warning("%s has no messages on %s, so it isn't in the overlay.", labels[i], topic)
             continue

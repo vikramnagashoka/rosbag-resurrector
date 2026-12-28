@@ -17,7 +17,7 @@ import hashlib
 import json
 import re
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -140,8 +140,9 @@ def generate_dataset_readme(
     metadata: dict[str, Any],
     manifest: dict[str, str],
     listing: dict[str, Any] | None = None,
-    no_data: Sequence[int] = (),
+    no_data: Mapping[int, Mapping[str, str]] = {},
     not_synced: Sequence[int] = (),
+    notes: Sequence[str] = (),
 ) -> Path:
     """Generate a README.md in the export directory.
 
@@ -154,10 +155,11 @@ def generate_dataset_readme(
         manifest: File manifest {filename: sha256}.
         listing: What the export records about itself
             (``.resurrector-export.json``): which topic each file holds.
-        no_data: Places in ``bag_refs`` of the bags with no messages to
-            export, which have no episode.
+        no_data: The bags with nothing to export, by their place in
+            ``bag_refs``: the topics with the reasons, as ``listing`` has them.
         not_synced: Places of the bags that only one topic is taken from,
             so ``sync_config`` has nothing to align there.
+        notes: What the export did otherwise than the version says.
 
     Returns:
         Path to the generated README.md.
@@ -206,7 +208,8 @@ def generate_dataset_readme(
     from resurrector.core.dataset import bag_folder_names
     from resurrector.core.export import listed_prefixes, topic_of_file
     from resurrector.core.export_listing import some
-    from resurrector.core.sync import effective_tolerance_ms
+    from resurrector.core.sync import tolerance_used
+    from resurrector.core.units import NO_LIMIT
 
     folders = None if one_dataset else bag_folder_names(bag_refs)
     lines.extend(["## Source Bags", ""])
@@ -214,7 +217,7 @@ def generate_dataset_readme(
     for i, ref in enumerate(bag_refs):
         path = _bag_name(ref)
         if one_dataset and i in no_data:
-            line = f"- `{path}` (no messages to export, so no episode)"
+            line = f"- `{path}` ({_why_none(no_data[i])}, so no episode)"
         elif one_dataset:
             line = f"- Episode {episode}: `{path}`"
             episode += 1
@@ -222,7 +225,7 @@ def generate_dataset_readme(
                              for k in manifest):
             line = f"- `{folders[i]}/`: `{path}`"
         elif folders:
-            line = f"- `{path}` (no messages to export, so no `{folders[i]}/` folder)"
+            line = f"- `{path}` ({_why_none(no_data.get(i, {}))}, so no `{folders[i]}/` folder)"
         else:
             line = f"- `{path}`"
         start, end = _bound(ref.get("start_time")), _bound(ref.get("end_time"))
@@ -231,6 +234,8 @@ def generate_dataset_readme(
         if ref.get("topics"):
             line += f" — topics: {', '.join(ref['topics'])}"
         lines.append(line)
+        if ref.get("missing_part"):
+            lines.append(f"  - {ref['missing_part']}")
     lines.append("")
 
     # Topics
@@ -257,15 +262,23 @@ def generate_dataset_readme(
             lines.append("- **Sync**: none, as one topic has nothing to align to")
         elif sync_cfg:
             lines.append(f"- **Sync method**: `{sync_cfg['method']}`")
-            tolerance = effective_tolerance_ms(sync_cfg["method"], sync_cfg.get("tolerance_ms"))
-            lines.append("- **Sync tolerance**: " + ("no limit" if tolerance is None else f"`{tolerance}ms`"))
-            if sync_cfg.get("anchor"):
-                lines.append(f"- **Anchor topic**: `{sync_cfg['anchor']}`")
+            used = (listing or {}).get("sync") or {
+                **sync_cfg, "tolerance_ms": tolerance_used(sync_cfg["method"], sync_cfg.get("tolerance_ms"))}
+            tolerance = used["tolerance_ms"]
+            lines.append("- **Sync tolerance**: " + (NO_LIMIT if tolerance == NO_LIMIT else f"`{tolerance}ms`"))
+            if used.get("anchor"):
+                lines.append(f"- **Anchor topic**: `{used['anchor']}`")
+            lines += [f"- **Anchor topic** of `{bag}`: `{anchor}`" for bag, anchor in used.get("anchors", {}).items()]
+            if "hold" in (edges := used.get("boundary") or {}):
+                held = [f"`{bag}`" for bag, how in edges.items() if how == "hold"] if isinstance(edges, dict) else []
+                lines.append(f"- **Outside a topic's own time**{f' ({some(held)})' if held else ''}: its first or last "
+                             f"value")
             if not_synced:
                 single = some([f"`{_bag_name(bag_refs[i])}`" for i in not_synced])
                 lines.append(f"- **Not synced**, as there is only one topic from it: {single}")
         if downsample_hz:
             lines.append(f"- **Downsampled to**: `{downsample_hz}Hz`")
+    lines += [f"- **Older version**: {note}" for note in notes]
     lines.append("")
 
     # Files
@@ -326,6 +339,13 @@ def generate_dataset_readme(
     # dataset export crash hard on Windows.
     readme_path.write_text(with_checksum("\n".join(lines)), encoding="utf-8")
     return readme_path
+
+
+def _why_none(reasons: Mapping[str, str]) -> str:
+    """Why a bag has nothing in an export, from why each of its topics hasn't."""
+    from resurrector.core.export import NO_MESSAGES
+
+    return "; ".join(dict.fromkeys(why for why in reasons.values() if why != NO_MESSAGES)) or f"{NO_MESSAGES} to export"
 
 
 def _bag_name(ref: dict[str, Any]) -> str:

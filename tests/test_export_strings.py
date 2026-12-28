@@ -364,7 +364,7 @@ def test_held_null_rows_are_appended_in_chunk_sized_pieces(monkeypatch):
     chunks.append(pl.DataFrame({"s": ["a", "b"]}))
     appended: list[tuple[str, int, bool]] = []
     rows, failures = export_module._write_numpy_columns(
-        iter(chunks), lambda col, arr, text: appended.append((col, len(arr), text)),
+        iter(chunks), lambda col, arr, text: appended.append((col, len(arr), text)), "table",
     )
     assert (rows, failures) == (22, [])
     assert appended == [("s", 4, True)] * 5 + [("s", 2, True)]

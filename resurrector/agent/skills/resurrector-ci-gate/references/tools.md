@@ -41,7 +41,8 @@ The others read the index that ``resurrector scan`` fills; without it they
 are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
 left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
 ``no_score`` and, for ``topic:``, ``not_converted``. Walks at most 5,000 files per call. Returns bag paths to pass to the other tools.
-Health scores appear once health_check has run on a bag.
+Health scores appear once health_check has run on a bag. ``missing_part``
+says which files of a split recording aren't there.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -80,9 +81,11 @@ Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-
 One streaming pass over message headers (no decoding), cached when the
 system tracks file changes. Works on topics that can't be decoded. Each
 topic is judged against its own typical interval; one with no steady rate
-gets an info issue instead of gaps, and one with no messages scores null.
+gets a note instead of gaps, or a warning if it may have lost most of its
+messages, and one with no messages scores null.
 Issues come most severe first, with start_sec/end_sec from the bag's
-first message; pass ``topics`` to keep only those topics.
+first message; pass ``topics`` to keep only those topics and what holds
+for the whole bag.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -253,7 +256,7 @@ Time-align two or more topics into one table and write it as Parquet.
 one with the most messages in the window); the result names the one
 used. A message at ``start`` is in the window, one at ``end`` isn't
 (unless the bag ends there). ``tolerance_ms`` is the largest time
-difference that still counts as a match: 50 for ``nearest`` when you leave it out,
+difference that still counts as a match, or ``"no limit"``: 50 for ``nearest`` when you leave it out,
 no limit for the other two; set it and held samples older than it, and
 interpolation across longer gaps, come out as NaN. Writes the table in
 chunks.
@@ -272,7 +275,7 @@ too late in a large topic for the table to hold.
 | `bag` | `str` | required |
 | `topics` | `list[str]` | required |
 | `method` | `str` | `"nearest"` |
-| `tolerance_ms` | `float \| None` | `null` |
+| `tolerance_ms` | `float \| str \| None` | `null` |
 | `anchor` | `str \| None` | `null` |
 | `start` | `float \| None` | `null` |
 | `end` | `float \| None` | `null` |
@@ -290,8 +293,12 @@ when the export finishes, so a folder under its final name is always
 complete. ``topics`` defaults to every topic. ``preset`` sets the format,
 sync, rate and topics together: lerobot, rlds, training-tabular (synced
 Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
-``format`` defaults to the preset's, else parquet. Topics that can't be
-decoded stop the export unless ``skip_undecodable`` is true. Returns the
+``format`` defaults to the preset's, else parquet. ``sync`` aligns the
+topics into one table, with sync_topics' ``method``, ``tolerance_ms`` and
+``anchor``, each optional: ``{"method": "interpolate", "tolerance_ms": 20}``,
+or ``{}`` for the defaults. With a preset it changes the preset's sync.
+The result's ``sync`` has the three that were used.
+Topics that can't be decoded stop the export unless ``skip_undecodable`` is true. Returns the
 folder, the files written with their sizes and the ``topic`` each holds
 (none when it holds several), and what they leave out:
 ``skipped_topics`` had nothing to write, with the reason,
@@ -306,6 +313,7 @@ read.
 | `format` | `str \| None` | `null` |
 | `preset` | `str \| None` | `null` |
 | `skip_undecodable` | `bool` | `false` |
+| `sync` | `dict[str, Any] \| None` | `null` |
 
 Writes files under the output folder or remembers state; long-running (reports progress, stops within one chunk when cancelled).
 
@@ -315,9 +323,11 @@ Shell: `resurrector tool export --bag <bag>`
 
 Compare two bags: topics added or removed, and count, rate and duration changes.
 
-Use it for "what changed between the good run and the bad run". Reads
-summaries only, so it is fast on any size. Each list holds up to 100
-entries; ``offset`` skips that many in every list to reach the rest.
+Use it for "what changed between the good run and the bad run".
+``topic_changes`` has rate changes of 10% or more; ``shared_topics`` has
+both rates of every topic. Reads both bags to their end; one with a
+damaged part or a missing file is an error that names it. Each list holds
+up to 100 entries; ``offset`` skips that many in every list to reach the rest.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -325,7 +335,7 @@ entries; ``offset`` skips that many in every list to reach the rest.
 | `b` | `str` | required |
 | `offset` | `int` | `0` |
 
-Read-only.
+Read-only; long-running (reports progress, stops within one chunk when cancelled).
 
 Shell: `resurrector tool compare_bags --a <a> --b <b>`
 

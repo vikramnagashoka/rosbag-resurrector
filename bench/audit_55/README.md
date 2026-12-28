@@ -1,8 +1,8 @@
 # Replaying the PR #55 review
 
-Open [index.html](index.html) locally for the reasons behind the fixes. [comparison.csv](comparison.csv) records each result. The baseline is [PR #55 at e1ac14c](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e1ac14c180b371659f1156597ef1c16a741fc308).
+Open [index.html](index.html) locally for the reasons behind the fixes. [comparison.csv](comparison.csv) compares [PR #55 at e1ac14c](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e1ac14c180b371659f1156597ef1c16a741fc308), [the next 54 commits through e6f17a8](https://github.com/vikramnagashoka/rosbag-resurrector/compare/e1ac14c...e6f17a8) and PR #56 with those changes incorporated.
 
-Of 36 targeted checks, 10 passed on the baseline and 36 passed on the follow-up. Several cases cover the same finding. The optional writer repeats three scenarios on disk. The checks target specific failure modes and cannot estimate a failure rate for real deployments.
+Of 36 targeted checks, the same 10 passed on both revisions of #55 and 36 passed on the follow-up. Several cases cover the same finding. The optional writer repeats three scenarios on disk. These checks target specific failure modes and cannot estimate a failure rate for real deployments.
 
 ## Run on fresh recordings
 
@@ -14,11 +14,26 @@ export PYTHONPATH="$PWD" RESURRECTOR_HOME="$(mktemp -d)"
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 python -m pytest -q "$checks"/test_*.py --tb=short
 python "$checks"/stdio.py
+python -m pytest -q "$checks"/reader_layouts.py
+python "$checks"/sync_stdio.py
 ```
 
 After changing checkouts, export `PYTHONPATH="$PWD"` again. The tests generate temporary ROS 2 MCAPs using the checkout's definitions and writers. They require no prior bag, hardware, credentials or model provider. The camera cases require a filesystem that exposes change time when modification time is restored. The comparison used macOS, Python 3.14 and Polars 1.42.1.
 
 The stdio test starts a real MCP subprocess. The first reading of a four-sample counter exceeds a threshold by one after squaring. Adding a later large reading to the query must leave the event start at zero. The result should cover four readings in the full recording and three with the end set to 2.9 seconds.
+
+The separate reader matrix generates an out-of-order, three-joint recording for each combination of compression, index structure and summary layout. It compares each selective read with the original sequence sorted by log time. In the 12 layouts without repeated channels, the check requires explicit recovery guidance. All 36 cases passed on both e6f17a8 and #56.
+
+The second MCP script writes wheel readings and duplicate commands, then compares the preview with both Parquet files from `sync_topics` and `export`. A 1.9 ns maximum matched four commands at e6f17a8. Only two qualify. Exactly 2 ns and “no limit” both allow four. Each match must use the last command at the tied timestamp.
+
+To check interactions with the new #55 functionality, run these repository tests from the #56 checkout. They cover partial files and rescans, pause accounting, synchronization, action selection and per-episode field names.
+
+```sh
+python -m pytest -q tests/test_missing_file.py tests/test_same_size_and_time.py \
+  tests/test_silences.py tests/test_health_files.py tests/test_counter_signals.py \
+  tests/test_dataset.py tests/test_action_topics.py tests/test_lerobot_export.py \
+  tests/test_rlds_export.py tests/test_api_odd_input.py
+```
 
 ## Browser checks
 

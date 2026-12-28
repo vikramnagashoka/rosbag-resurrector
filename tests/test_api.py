@@ -145,8 +145,9 @@ class TestBagsAPI:
         good = {"topics": "/imu/data,/joint_states"}
         async with app_client as client:
             for params, status, words in [
-                ({**good, "method": "banana"}, 400, "Unknown sync method: banana"),
-                ({**good, "tolerance_ms": -1}, 400, "tolerance_ms must be a number, 0 or more, got -1"),
+                ({**good, "method": "banana"}, 400, "Unknown sync method 'banana'"),
+                ({**good, "anchor": "/tf"}, 400, "The anchor /tf isn't one of the synced topics: /imu/data, /joint_states."),
+                ({**good, "tolerance_ms": -1}, 400, 'tolerance_ms must be a number, 0 or more, or "no limit", got'),
                 ({"topics": "/imu/data,/nope"}, 404, "/nope"),
                 ({"topics": " , "}, 400, "Name at least one topic"),
             ]:

@@ -834,6 +834,7 @@ class TestApi:
         body = r.json()
         [left] = body.pop("fields_left_out")
         assert body == {
-            "status": "completed", "output_path": str(out), "skipped_topics": [], "replaced": False, "beside": [], "notes": []}
+            "status": "completed", "output_path": str(out), "skipped_topics": [], "replaced": False, "beside": [],
+            "sync": None, "notes": []}
         assert left["topic"] == "/imu/data" and all(f.endswith("_covariance") for f in left["fields"])
         assert (out / "imu_data.csv").is_file()

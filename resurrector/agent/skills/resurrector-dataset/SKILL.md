@@ -63,14 +63,21 @@ installed it, and stop: retrying won't help.
 4. **Check alignment.** `sync_topics(bag, topics, anchor)` on one bag, with
    the slowest topic as the anchor
    (`resurrector tool sync_topics --bag run.mcap --topics /camera/image_raw --topics /joint_states --anchor /camera/image_raw --end 30`).
-   `match_rate` near 1.0 per topic means they line up within `tolerance_ms`.
-   If it's low, say so before exporting.
+   `match_rate` near 1.0 per topic means they line up within `tolerance_ms`,
+   50 ms for `nearest`. The other methods have no limit unless you pass one,
+   and then it says little: read the `notes` for rows that show an old value.
+   If it's low, say so before exporting. The sync you settle on goes into
+   step 5; `lerobot` samples every topic at its fps instead.
 5. **Export each bag.** `export(bag, topics, format)` with `format` set to
    `lerobot`, `rlds` or `parquet`
    (`resurrector tool export --bag run.mcap --topics /camera/image_raw --topics /joint_states --format lerobot`),
    or a `preset` such as `lerobot` (`resurrector export --list-presets --json -`
    lists them).
    Only `lerobot` carries camera images (see Pitfalls).
+   Without `sync`, `parquet` has a file per topic and `rlds` a dataset per
+   topic. For the rows of step 4, pass `sync` with the `method`,
+   `tolerance_ms` and `anchor` you gave there:
+   `resurrector tool export --bag run.mcap --topics /camera/image_raw --topics /joint_states --format parquet --sync '{"anchor": "/camera/image_raw"}'`.
    The result's `skipped_topics` and `fields_left_out` say what the files
    don't have; pass that on.
    A `missing_extra` error names the install command to give the user;
@@ -78,10 +85,15 @@ installed it, and stop: retrying won't help.
    For settings the tool doesn't take (fps, action topics, the task label, a
    train/val split), use the CLI:
    `resurrector export run.mcap --preset lerobot --downsample 30 --action-topic /cmd_vel --task "pick up the cube" -o ./lerobot_data --json -`.
+   It refuses an action topic with data that an action has no place for (a
+   camera, a point cloud, a trajectory, a CAN frame). Give the user the
+   reason, and add `--allow-any-action` only if they still want it.
    For one dataset with an episode per bag, use a dataset version:
    `resurrector dataset create pick-place`, then
    `resurrector dataset add-version pick-place 1.0 -b run1.mcap -b run2.mcap -f lerobot --task "pick up the cube"`,
-   then `resurrector dataset export pick-place 1.0 -o ./datasets`.
+   then `resurrector dataset export pick-place 1.0 -o ./datasets`. For step
+   4's rows in another format, `add-version` and `resurrector export` take
+   `--sync nearest --sync-anchor /camera/image_raw --sync-tolerance-ms 50`.
 6. **Publish, if asked.** `resurrector publish ./lerobot_data --repo-id owner/name --dry-run`
    writes the dataset card for the user to read; without `--dry-run` it
    uploads to the Hugging Face Hub. Only upload when the user says so.
@@ -106,10 +118,13 @@ installed it, and stop: retrying won't help.
   agent's shell tool), run it again in the background or with a longer
   timeout.
 - **One folder per recording.** Exports of one recording add up in a folder,
-  but an RLDS or LeRobot dataset needs one of its own. Another recording's
-  export, or one of this recording with other settings or splits, is
-  refused, so old and new data don't mix. Use a new folder, or
-  `--overwrite` if the user wants the old export gone.
+  but an RLDS or LeRobot dataset needs one of its own. Exporting the same
+  topics and format again replaces the earlier files, also when the settings
+  are other ones, and says so: to keep both, use a new folder. Refused, so
+  old and new data don't mix: another recording's export, a file someone put
+  there or edited, and an export with other settings or splits that the new
+  one would replace only in part. Use a new folder, or `--overwrite` if the
+  user wants the old files gone.
 - **Only LeRobot exports camera images.** Parquet, CSV, HDF5, NumPy, Zarr
   and RLDS keep the header and sizes of each image and point cloud message,
   not the pixels or points, and the export result names those topics. For

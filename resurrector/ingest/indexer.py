@@ -30,14 +30,13 @@ import duckdb
 import numpy as np
 import pyarrow as pa
 
-from resurrector import __version__
 from resurrector.core.exceptions import ConversionError, DamagedBagError, UnreadableBagError, bag_problem
-from resurrector.core.invocation import command_prefix
+from resurrector.core.invocation import code_version, command_prefix
 from resurrector.core.paths import default_index_path, user_path
 from resurrector.core.units import number, whole_number
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
-from resurrector.ingest.parser import BagMetadata, TopicInfo
+from resurrector.ingest.parser import BagMetadata
 from resurrector.ingest.scanner import FINGERPRINT_BYTES, ScannedFile, recording_ctime_ns, recording_mtime_ns, recording_size
 
 logger = logging.getLogger("resurrector.ingest.indexer")
@@ -325,10 +324,11 @@ def _write_bag(
 
 
 def _recording_changed(
-    scanned: ScannedFile, fingerprint: str, mtime: float, ctime_ns: int | None, digest: str | None,
+    scanned: ScannedFile, fingerprint: str, size: int, mtime: float, ctime_ns: int | None, digest: str | None,
 ) -> bool:
     """Can frames or a digest in this entry belong to a previous copy?"""
-    if fingerprint != scanned.fingerprint:
+    # Removing an older shard leaves both the newest file times and metadata.yaml unchanged.
+    if fingerprint != scanned.fingerprint or size != scanned.size_bytes:
         return True
     if digest and scanned.sha256_full:
         return digest != scanned.sha256_full
@@ -351,7 +351,7 @@ def _scored_by(score: int | None, ctime_ns: int | None) -> str | None:
     so there a damaged copy with the same size and time passes for it."""
     if score is None and ctime_ns is None:
         return None
-    return f"{__version__}:{'damaged' if score is None else score}:{ctime_ns or ''}"
+    return f"{code_version()}:{'damaged' if score is None else score}:{ctime_ns or ''}"
 
 
 # The bags as get_bag, list_bags and search give them. A bag with a score reads
@@ -360,7 +360,7 @@ def _scored_by(score: int | None, ctime_ns: int | None) -> str | None:
 _BAGS = ("(SELECT bags.*, CASE WHEN bags.health_score IS NULL THEN s.damage END AS damage, "
          "try_cast(split_part(s.scored_by, ':', -1) AS BIGINT) AS scored_ctime_ns "
          "FROM bags LEFT JOIN bag_scores s ON s.bag_id = bags.id)")
-_INDEXED_COPY = f"SELECT id, fingerprint, path, mtime, scored_ctime_ns, sha256_full FROM {_BAGS}"
+_INDEXED_COPY = f"SELECT id, fingerprint, path, size_bytes, mtime, scored_ctime_ns, sha256_full FROM {_BAGS}"
 
 
 def search_terms(query: str) -> list[str]:
@@ -607,8 +607,8 @@ class BagIndex:
         with self._lock:
             row = self.conn.execute(
                 "SELECT b.id, b.health_score, s.scored_by, b.sha256_full FROM bags b JOIN bag_scores s ON s.bag_id = b.id "
-                "WHERE b.path = ? AND b.fingerprint = ? AND b.mtime = ?",
-                [str(scanned.path), scanned.fingerprint, scanned.mtime]).fetchone()
+                "WHERE b.path = ? AND b.fingerprint = ? AND b.size_bytes = ? AND b.mtime = ?",
+                [str(scanned.path), scanned.fingerprint, scanned.size_bytes, scanned.mtime]).fetchone()
             if row is None or row[2] is None or row[2] != _scored_by(row[1], scanned.ctime_ns):
                 return False
             if frame_offsets and self.conn.execute(
@@ -657,11 +657,7 @@ class BagIndex:
                 if not here or moved:
                     self._datasets_follow(moved[2] if moved else None, scanned)
                 if existing and _recording_changed(scanned, existing[1], *existing[3:]):
-                    # Another recording at the same path, or one that grew:
-                    # its frames aren't the ones these rows describe.
-                    self.conn.execute("DELETE FROM frame_embeddings WHERE bag_id = ?", [bag_id])
-                    self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
-                    self.conn.execute("UPDATE bags SET sha256_full = NULL WHERE id = ?", [bag_id])
+                    self._forget_copy(bag_id)
                 self._write_bag(bag_id, scanned, metadata, is_new=not existing)
                 self.conn.commit()
             except BaseException:
@@ -672,7 +668,15 @@ class BagIndex:
                 raise
             return bag_id
 
-    def _moved_from(self, scanned: ScannedFile) -> tuple[int, str, str, float, int | None, str | None] | None:
+    def _forget_copy(self, bag_id: int) -> None:
+        """Discard results specific to a previous copy, even if the new copy can't be read or scored."""
+        self.conn.execute("DELETE FROM frame_embeddings WHERE bag_id = ?", [bag_id])
+        self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
+        self.conn.execute("UPDATE bags SET sha256_full = NULL, health_score = NULL WHERE id = ?", [bag_id])
+        self.conn.execute("UPDATE topics SET health_score = NULL WHERE bag_id = ?", [bag_id])
+        self.conn.execute("UPDATE bag_scores SET scored_by = NULL, damage = NULL WHERE bag_id = ?", [bag_id])
+
+    def _moved_from(self, scanned: ScannedFile) -> tuple[int, str, str, int, float, int | None, str | None] | None:
         """Index entry of the bag this file was before it was
         moved or renamed: the same recording at a path where there's no file
         any more, or another recording. One of the same name first, when
@@ -695,9 +699,13 @@ class BagIndex:
         for version_id, text in self.conn.execute(
                 "SELECT id, config_json FROM dataset_versions WHERE contains(config_json, ?) OR contains(config_json, ?)",
                 [scanned.fingerprint, json.dumps(Path(old_path or scanned.path).name)[1:]]).fetchall():
-            config = json.loads(text)
+            try:  # 0.9.0 stored anything
+                config = json.loads(text)
+                refs = [ref for ref in config["bag_refs"] if isinstance(ref["path"], str)]
+            except (ValueError, KeyError, TypeError):
+                continue
             changed = False
-            for ref in config.get("bag_refs", []):
+            for ref in refs:
                 path = str(user_path(ref["path"]).resolve())
                 # A folder's fingerprint in a version is "<size>-<fingerprint>".
                 same = ref.get("fingerprint", scanned.fingerprint).rpartition("-")[2] == scanned.fingerprint
@@ -778,20 +786,20 @@ class BagIndex:
         its file reads now. A bag the index doesn't know stays out of it.
 
         Its size and time are this file's, so :func:`has_changed` tells when
-        that changes. The rest is still the last good one's: a scan finds that
+        that changes. Its fingerprint is still the last good one's: a scan finds that
         recording by its fingerprint if it was moved. No file is up to date
         with this ``scored_by``, so each scan says again what is wrong."""
         with self._lock:
             row = self.conn.execute("SELECT id FROM bags WHERE path = ?", [str(scanned.path)]).fetchone()
             if row is None:
                 return
-            self.conn.execute("UPDATE bags SET health_score = NULL, size_bytes = ?, mtime = ? WHERE id = ?",
-                              [scanned.size_bytes, scanned.mtime, row[0]])
-            self.conn.execute("UPDATE topics SET health_score = NULL WHERE bag_id = ?", [row[0]])
+            self._forget_copy(row[0])
+            self.conn.execute("UPDATE bags SET size_bytes = ?, mtime = ?, sha256_full = ? WHERE id = ?",
+                              [scanned.size_bytes, scanned.mtime, scanned.sha256_full, row[0]])
             self.conn.execute(
                 "INSERT INTO bag_scores VALUES (?, ?, ?) "
                 "ON CONFLICT (bag_id) DO UPDATE SET scored_by = excluded.scored_by, damage = excluded.damage",
-                [row[0], f"{__version__}:unreadable:{scanned.ctime_ns or ''}", why])
+                [row[0], f"{code_version()}:unreadable:{scanned.ctime_ns or ''}", why])
 
     def drop_other_copy(self, bag_id: int, scanned: ScannedFile, damage: str | None) -> None:
         """Forget what holds for one copy of a recording only, once a copy
@@ -1341,7 +1349,7 @@ class BagIndex:
     def update_annotation(self, annotation_id: int, text: str) -> bool:
         """Update an annotation's text. Returns True if it existed."""
         with self._lock:
-            result = self.conn.execute(
+            self.conn.execute(
                 "UPDATE annotations SET text = ?, updated_at = current_timestamp "
                 "WHERE id = ?",
                 [text, annotation_id],

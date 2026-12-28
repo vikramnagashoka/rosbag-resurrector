@@ -65,10 +65,13 @@ from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
 from resurrector.core.bag_text import sec_text, short_names
 from resurrector.core.exceptions import (
+    COPY_AGAIN,
     DAMAGED_PARTS_NAMED,
     ConversionError,
     DamagedBagError,
+    EmptyExportError,
     ImpossibleTimeError,
+    IncompleteBagError,
     LargeTopicError,
     LeRobotFrameShapeError,
     MissingExtraError,
@@ -76,8 +79,10 @@ from resurrector.core.exceptions import (
     ResurrectorError,
     TopicNotFoundError,
     UnreadableBagError,
+    UndecodableTopic,
     UndecodableTopicError,
     UnsupportedImageEncodingError,
+    anchor_problem,
     bag_problem,
 )
 from resurrector.core import invocation
@@ -91,10 +96,12 @@ from resurrector.core.paths import (
 from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
-from resurrector.core.topic_names import comma_note, renamed, safe_names, topic_of_column
+from resurrector.core.topic_names import anchor_name, comma_note, not_synced, renamed, safe_names, topic_of_column
 from resurrector.core.units import ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
-from resurrector.ingest.scanner import SAID, add_bag_file, is_ros2_bag_directory, recording_size, ros2_mcap_files
+from resurrector.ingest.scanner import (
+    SAID, add_bag_file, is_ros2_bag_directory, missing_note, recording_size, ros2_mcap_files,
+)
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -165,41 +172,50 @@ UNDECODABLE_CHOICES = ["load_definitions", "health_only", "stop"]
 UNDECODABLE_CAP = 50
 
 
-def _undecodable_follow_up(name: str, args: dict[str, Any], und_names: list[str],
+def _undecodable_follow_up(name: str, args: dict[str, Any], topics: list[UndecodableTopic],
                            selected: list[str] | None = None) -> dict[str, Any]:
     """The exact call behind each choice of an ``undecodable_topics`` error.
 
     ``health_only`` means: export the other topics (``skip_undecodable``),
-    sync the other topics (when two remain and the anchor isn't one of
-    the undecodable ones), or read the health check instead. An export
-    that already skipped and still failed had nothing decodable left, so
-    it gets the health check, never the same call again. ``selected`` is
-    the call's topic selection when the caller knows it (export's default
-    is every topic).
+    sync the other topics (when two remain), or read the health check
+    instead. An export that already skipped and still failed had nothing
+    decodable left, so it gets the health check, never the same call again,
+    and so does a sync or an export whose anchor is the topic. A topic whose
+    definition was in a damaged part gets none: the check reads that part too.
+    ``selected`` is the call's topic selection when the caller knows it
+    (export's default is every topic).
     """
     bag = args.get("bag")
     follow: dict[str, Any] = {
         "load_definitions": {"tool": "load_definitions", "args": {"path": "<folder of .msg files>"},
                              "then": f"retry {name} with the same arguments"},
     }
-    und = set(und_names)
+    und = {t.topic for t in topics}
     selected = selected if selected is not None else (args.get("topics") or [])
-    if name == "export" and not args.get("skip_undecodable") and not (selected and set(selected) <= und):
+    rest = [t for t in selected if t not in und]
+    can_go_on = anchor_of(args) not in und
+    if can_go_on and name == "export" and not args.get("skip_undecodable") and (rest or not selected):
         follow["health_only"] = {"tool": "export", "args": {**args, "skip_undecodable": True}}
-    elif name == "sync_topics" and args.get("anchor") not in und and len([t for t in selected if t not in und]) >= 2:
-        follow["health_only"] = {"tool": "sync_topics",
-                                 "args": {**args, "topics": [t for t in selected if t not in und]}}
-    else:
-        follow["health_only"] = {"tool": "health_check", "args": {"bag": bag, "topics": und_names[:UNDECODABLE_CAP]}}
+    elif can_go_on and name == "sync_topics" and len(rest) >= 2:
+        follow["health_only"] = {"tool": "sync_topics", "args": {**args, "topics": rest}}
+    elif checked := [t.topic for t in topics if not t.damaged]:
+        follow["health_only"] = {"tool": "health_check", "args": {"bag": bag, "topics": checked[:UNDECODABLE_CAP]}}
     return follow
 
 
+def anchor_of(args: dict[str, Any]) -> Any:
+    """The anchor a call of sync_topics or export gives, or None."""
+    sync = args.get("sync")
+    return args.get("anchor") or (sync.get("anchor") if isinstance(sync, dict) else None)
+
+
 def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
-                       selected: list[str] | None = None) -> ToolError:
-    """The ``undecodable_topics`` error: topics, the three choices, and the call behind each.
+                       selected: list[str] | None = None, anchor: str | None = None) -> ToolError:
+    """The ``undecodable_topics`` error: topics, the choices that can help, and the call behind each.
 
     ``call`` is the (tool, arguments) the follow-up calls repeat; it
-    defaults to the running call. ``selected`` is the topics the call reads.
+    defaults to the running call. ``selected`` is the topics the call reads,
+    ``anchor`` the sync's when that is the topic.
     The listed topics are cut to 200 characters (bag text; ``reason``
     quotes the bag's schema encoding); ``follow_up`` keeps the full names,
     so its calls name topics that exist.
@@ -213,18 +229,30 @@ def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
         data.update(topics_total=len(topics), topics_truncated=True,
                     topics_hint="bag_summary(offset=...) marks every such topic with decodable: false.")
     call = call or _current_call.get(None)
+    loadable, damaged = any(u.loadable for u in und), any(u.damaged for u in und)
     if call is not None:
-        data["follow_up"] = _undecodable_follow_up(call[0], call[1], [u.topic for u in und], selected)
+        data["follow_up"] = _undecodable_follow_up(call[0], call[1], und, selected)
+        if "health_only" not in data["follow_up"]:
+            data["choices"].remove("health_only")
+    if not loadable:  # their type isn't known, or they aren't ROS messages
+        data["choices"].remove("load_definitions")
+        data.get("follow_up", {}).pop("load_definitions", None)
+    them = "it" if len(topics) == 1 else "them"
+    why = (f"{'its' if len(topics) == 1 else 'their'} message definition was in a part of the bag that is damaged"
+           if damaged and not loadable else f"the bag has no usable message definition for {them}")
+    go_on = (f"Or go on without {'this topic' if len(topics) == 1 else 'these topics'}: follow_up.health_only is that "
+             f"call{'' if damaged else f' (the health checks still cover {them})'}.")
     return ToolError(
         "undecodable_topics",
-        f"Resurrector can't decode {names}: the bag has no usable message definition for "
-        f"{'it' if len(topics) == 1 else 'them'}.",
-        hint=(
-            "Find the folder of .msg definitions: look in the workspace (<package>/msg/<Type>.msg, e.g. "
-            "under ~/ros2_ws/src), or ask the user. Call load_definitions(path) with it, then retry this "
-            "call. Or go on without these topics: follow_up.health_only is that call (the health checks "
-            "still cover them)."
-        ),
+        f"Resurrector can't decode {names}: {why}." if anchor is None else anchor_problem(UndecodableTopic(**topics[0])),
+        hint=" ".join([
+            *([COPY_AGAIN] if damaged else []),
+            *(["Find the folder of .msg definitions: look in the workspace (<package>/msg/<Type>.msg, e.g. "
+               "under ~/ros2_ws/src), or ask the user. Call load_definitions(path) with it, then retry this "
+               "call."] if loadable else ["No definitions can help with that."]),
+            *(["Or pass another anchor, or none for the topic with the most messages."] if anchor is not None else
+              [go_on] if "health_only" in data["choices"] else []),
+        ]),
         **data,
     )
 
@@ -381,7 +409,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         ).to_dict()
     if isinstance(e, UndecodableTopicError):
         # Same shape as the tools' own check (its text names the Python API, not the tools).
-        return _undecodable_error(e.topics).to_dict()
+        return _undecodable_error(e.topics, anchor=e.anchor).to_dict()
     if isinstance(e, LargeTopicError):
         return ToolError("large_topic", str(e), hint=(
             'Pass format="parquet", which takes any number of messages.' if e.export_format
@@ -430,6 +458,8 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         return ToolError("tool_failed", str(e), hint=(
             "Export without that camera topic (topics=[...])." if _current_call.get(("", {}))[0] == "export" else
             "Its undecoded messages are in Python: for m in BagFrame(bag)[topic].iter_messages(): m.raw_data")).to_dict()
+    if isinstance(e, IncompleteBagError):
+        return ToolError("tool_failed", str(e), hint="The tools that read one bag still work, on the file that is there.").to_dict()
     if isinstance(e, UnreadableBagError) and "mcap recover" not in e.why:
         return ToolError("tool_failed", str(e), hint=_NO_PATH_HINT).to_dict()  # empty, or not a bag at all
     if _is_damaged_bag(e):  # before ValueError: the fast reader's _Unreadable is one
@@ -650,11 +680,14 @@ def _tool(read_only: bool = True, long_running: bool = False, trim_hint: budget.
 
 
 def _validation_message(e) -> str:
-    parts = []
+    said: dict[str, list[str]] = {}
     for err in e.errors():
-        loc = ".".join(str(x) for x in err.get("loc", ()) if x != "__root__")
-        parts.append(f"{loc}: {err.get('msg')}" if loc else str(err.get("msg")))
-    return "; ".join(parts) or str(e)
+        loc = [str(x) for x in err.get("loc", ()) if x != "__root__"]
+        if len(loc) > 1 and loc[-1] in ("float", "str"):  # one error for each type it could have
+            loc.pop()
+        said.setdefault(".".join(loc), []).append(str(err.get("msg")))
+    return "; ".join((f"{loc}: " if loc else "") + " or ".join([msgs[0], *(m.removeprefix("Input should be ") for m in msgs[1:])])
+                     for loc, msgs in said.items()) or str(e)
 
 
 # Core warnings that a result has a field for: how each one's text starts, and that field.
@@ -664,6 +697,7 @@ _REPORTED = {
     "%s would get the same": "column_prefixes",
     "Topic %s gained columns": "left_out_columns",
     "Topic '%s' has no messages": "skipped_topics",
+    "Topic %s has no messages": "skipped_topics",
     "Topic %s has no numeric fields": "skipped_topics",
     "%s Skipping that bag.": "skipped_topics",
     "CDR parse error": "decode_failures",
@@ -676,13 +710,15 @@ class _CoreWarnings(logging.Handler):
 
     They say what the core changed or left out (integers a synced table
     rounds, frames that didn't decode). The MCP server runs calls at the same
-    time, so each keeps only its own thread's.
+    time, so each keeps only its own thread's. With ``show`` they go to stderr
+    too, as they do when nothing listens: Python stops that once something does.
     """
 
     LIMIT = 1000  # kept, so one warning per message can't fill the memory
 
-    def __init__(self) -> None:
+    def __init__(self, show: bool = False) -> None:
         super().__init__(logging.WARNING)
+        self._show = show
         self._records: dict[str, str] = {}  # text -> format string
 
     def __enter__(self) -> _CoreWarnings:
@@ -697,9 +733,12 @@ class _CoreWarnings(logging.Handler):
         SAID.reset(self._said)
 
     def emit(self, record: logging.LogRecord) -> None:
+        if self._show and logging.lastResort and not (
+                logging.getLogger().handlers or logging.getLogger("resurrector").handlers != [self]):
+            logging.lastResort.handle(record)
         if (_warned.get(None) is self and len(self._records) < self.LIMIT
                 and record.name.startswith(("resurrector.core.", "resurrector.ingest."))):
-            self._records.setdefault(record.getMessage(), str(record.msg))
+            self._records.setdefault(record.getMessage(), getattr(record, "unnamed", str(record.msg)))
 
     def notes(self, result: dict[str, Any]) -> list[str]:
         """What ``result`` doesn't say already, each at most 500 characters (a long list of names
@@ -753,13 +792,16 @@ class CoreNotes(_CoreWarnings):
 
 def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
     """``args`` without the nulls that stand for an argument's default, which many hosts send for each one
-    they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed."""
+    they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed.
+    So is ``true`` for a number, which pydantic reads as 1."""
     params = inspect.signature(spec.fn).parameters
     for name, value in args.items():
         if value == "" and name in params and params[name].default != "":
             needed = params[name].default is inspect.Parameter.empty
             raise ToolError("invalid_arguments", f"{name} is empty.",
                             hint="Give it a value." if needed else "Give it a value, or leave it out.")
+        if isinstance(value, bool) and name in params and "bool" not in str(params[name].annotation):
+            raise ToolError("invalid_arguments", f"{name} can't be {str(value).lower()}.", hint=_arguments_hint())
     return {k: v for k, v in args.items()
             if v is not None or k not in params or params[k].default is inspect.Parameter.empty}
 
@@ -1009,7 +1051,9 @@ def _topic_info(bf: BagFrame, topic: str):
                     hint="bag_summary lists the topics.", **data)
 
 
-def _check_decodable(bf: BagFrame, topics: list[str]) -> None:
+def _check_decodable(bf: BagFrame, topics: list[str], anchor: str | None = None) -> None:
+    if anchor and (und := bf.undecodable_topics([anchor])):
+        raise _undecodable_error(und, anchor=anchor)
     und = bf.undecodable_topics(topics)
     if und:
         raise _undecodable_error(und, selected=topics)
@@ -1372,26 +1416,43 @@ def _note_failures(out: dict[str, Any], seen: dict[str, list]) -> None:
                                   for t, (n, error) in seen.items()}
 
 
-def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None]:
-    """The topic's median interval over the whole bag, which health_check judges gaps by too, and
-    the rate to expect. Of messages that come a few at once: that between two sends, and the average."""
-    import statistics
-
+def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None, float | None]:
+    """The interval the topic was sent at, by the whole bag, which health_check judges gaps by too, and
+    the rate to expect. Of messages that come a few at once: that between two sends, and the average.
+    Third: a shorter interval it may have been sent at, if many messages are lost (sent_every)."""
+    from resurrector.ingest.health_check import sent_every, typical_interval
     from resurrector.ingest.parser import between_sends
 
     intervals = bf._parser.intervals_ns(info.name)
+    steps = sent_every(bf._parser.interval_runs(info.name))
     sends = between_sends(intervals)
-    middle = float(statistics.median(sends.tolist() or [0]))
+    middle = typical_interval(sends)
     average = info.frequency_hz or None
     if middle > 0:
-        return middle, 1e9 / middle if len(sends) == len(intervals) else average
-    return 1e9 / average if average else None, average
+        return middle, 1e9 / middle if len(sends) == len(intervals) else average, steps
+    return 1e9 / average if average else None, average, steps
 
 
 def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> dict[str, Any]:
-    """The bag's health report, from the cache or one streaming pass (then cached).
+    """The bag's health report (:func:`_own_health`), with the missing file of
+    a split recording: the cache watches the bag's file, not its folder."""
+    from resurrector.ingest.health_check import MISSING_FILE_ADVICE, missing_file_issue
+
+    report, missing = _own_health(bf, on_progress), missing_file_issue(bf.path)
+    if missing is None:
+        return report
+    issues = [{"severity": missing.severity.value, "topic": None, "check": missing.check_name,
+               "message": missing.message, "start_sec": None, "end_sec": None}, *report["issues"]]
+    return {**report, "issues": sorted(issues, key=lambda i: _SEVERITY_ORDER.get(i["severity"], 9)),
+            "recommendations": [MISSING_FILE_ADVICE, *report["recommendations"]]}
+
+
+def _own_health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> dict[str, Any]:
+    """The health of the bag's own file, from the cache or one streaming pass (then cached).
     ``on_progress`` replaces this bag's own progress, for a call over several bags
     (which has checked the time they all take)."""
+    from resurrector.ingest.health_check import MISSING_FILE_ADVICE
+
     ctx = _ctx()
     key, cached = ctx.cache.lookup("health", bf.path)
     if cached is not None:
@@ -1415,19 +1476,21 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
     issues = []
     for i in rep.issues:
         if i.check_name == "missing_file":
-            continue  # about the bag's folder, which the cache doesn't watch; every tool's notes say it
+            continue  # see _health
         sev = i.severity.value if hasattr(i.severity, "value") else str(i.severity)
         a, b = i.start_time_ns, i.end_time_ns
         issues.append({"severity": sev, "topic": i.topic, "check": i.check_name, "message": i.message,
                        "start_sec": None if a is None else _sec(a - t0),
                        "end_sec": None if b is None else _sec(b - t0),
+                       # A line about several topics (too few messages to judge): which ones.
+                       **({"topics": i.details["topics"]} if i.topic is None and "topics" in i.details else {}),
                        **({} if a is None else {"start_ns": a}), **({} if b is None else {"end_ns": b})})
     issues.sort(key=lambda x: (_SEVERITY_ORDER.get(x["severity"], 9), x["start_sec"] if x["start_sec"] is not None else -1))
     value = {
         "score": rep.score,
         "topic_scores": {t: None if th.empty else th.score for t, th in rep.topic_scores.items()},
         "issues": issues,
-        "recommendations": list(rep.recommendations),
+        "recommendations": [r for r in rep.recommendations if r != MISSING_FILE_ADVICE],
     }
     ctx.cache.put(key, value)
     return value
@@ -1503,7 +1566,7 @@ def _drop_partial(partial: Path, e: BaseException) -> None:
     shutil.rmtree(partial, ignore_errors=True)
 
 
-def _payload_note(bf: BagFrame, topics: list[str] | None, format: str, preset: str | None) -> dict[str, Any]:
+def _payload_note(bf: BagFrame, topics: list[str], format: str) -> dict[str, Any]:
     """Name the exported topics whose pixels or points the files leave out.
 
     The built-in Image, CompressedImage and PointCloud2 decoders keep each
@@ -1511,21 +1574,13 @@ def _payload_note(bf: BagFrame, topics: list[str] | None, format: str, preset: s
     NumPy, Zarr and RLDS get no image or point data. LeRobot writes images
     as one video per camera, but no format writes points.
     """
-    from resurrector.core.export import apply_topic_filter, resolve_preset
     from resurrector.ingest import parser
 
-    if topics is None:
-        try:
-            chosen = apply_topic_filter(bf, resolve_preset(preset)["topic_filter"])
-        except ValueError:
-            chosen = bf.topic_names
-    else:
-        chosen = topics
     types = {t.name: t.message_type for t in bf.metadata.topics}
     left = []
-    for t in chosen:
+    for t in topics:
         mt = types.get(t, "")
-        if mt not in parser._METADATA_ONLY or parser._DECODER_REGISTRY.get(mt) not in parser._METADATA_DECODERS:
+        if not mt or not any(parser.described(bf[t])):
             continue  # a .msg override decodes the whole message
         if format == "lerobot" and mt != "sensor_msgs/msg/PointCloud2":
             continue
@@ -1590,7 +1645,8 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
     left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
     ``no_score`` and, for ``topic:``, ``not_converted``. Walks at most 5,000 files per call. Returns bag paths to pass to the other tools.
-    Health scores appear once health_check has run on a bag.
+    Health scores appear once health_check has run on a bag. ``missing_part``
+    says which files of a split recording aren't there.
     """
     ctx = _ctx()
     topic_terms, text_terms, index_terms = _split_query(query)
@@ -1714,6 +1770,8 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
                 "undecodable_topics": len(s["undecodable"]),
                 "health_score": _cached_health_score(f),
             })
+            if missing := missing_note(f):
+                entry["missing_part"] = missing
         else:
             if topic_terms:
                 not_converted += 1
@@ -1830,10 +1888,14 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     One streaming pass over message headers (no decoding), cached when the
     system tracks file changes. Works on topics that can't be decoded. Each
     topic is judged against its own typical interval; one with no steady rate
-    gets an info issue instead of gaps, and one with no messages scores null.
+    gets a note instead of gaps, or a warning if it may have lost most of its
+    messages, and one with no messages scores null.
     Issues come most severe first, with start_sec/end_sec from the bag's
-    first message; pass ``topics`` to keep only those topics.
+    first message; pass ``topics`` to keep only those topics and what holds
+    for the whole bag.
     """
+    from resurrector.ingest.health_check import MISSING_FILE_ADVICE, naming
+
     bf = _open_bag(bag)
     for t in topics or []:
         _topic_info(bf, t)
@@ -1843,13 +1905,19 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     issues, scores, recs = h["issues"], h["topic_scores"], h["recommendations"]
     if topics:
         wanted = set(topics)
-        issues = [i for i in issues if i["topic"] in wanted]
+        # What is said of the whole recording (a pause, a missing file) holds for these, too.
+        issues = [i for i in issues if (i["topic"] in wanted if i["topic"] else wanted.intersection(i.get("topics", wanted)))]
+        # A line about several topics names the first ten: name the ones asked for.
+        issues = [{**i, "message": naming(i["message"].partition(": ")[0],
+                                          {t: v for t, v in i["topics"].items() if t in wanted})}
+                  if "topics" in i else i for i in issues]
         scores = {t: s for t, s in scores.items() if t in wanted}
-        recs = [r for r in recs if _about(r, wanted)]
+        recs = [r for r in recs if _about(r, wanted) or r == MISSING_FILE_ADVICE]
     out: dict[str, Any] = {"bag": str(bf.path), "score": h["score"]}
     # A robot stack can have 1,000 topics; scores come in bag order, like bag_summary's topics.
     budget.put_list(out, "topic_scores", scores, TOPIC_CAP,
                     "In bag order. Pass topics=[...] for others; issues covers every topic, worst first.")
+    issues = [{k: v for k, v in i.items() if k != "topics"} for i in issues]  # its message names them
     budget.put_list(out, "issues", issues, ISSUE_CAP,
                     "Most severe first. Pass topics=[...] for one topic's, or explain_window(start=..., end=...) "
                     "for a time range.")
@@ -1992,6 +2060,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     """
     import numpy as np
 
+    from resurrector.ingest.health_check import lost_or_now_and_then
+
     ctx = _ctx()
     bf = _open_bag(bag)
     info = _topic_info(bf, topic)
@@ -2000,7 +2070,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
-    interval, expected_hz = _typical_interval_ns(bf, info)
+    interval, expected_hz, steps = _typical_interval_ns(bf, info)
     gap_ns = int(interval * 2.0) if interval else None
 
     count = 0
@@ -2067,6 +2137,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
         gaps.update(largest_total=gap_count, largest_truncated=True,
                     largest_hint="The longest ones. A shorter start=/end= lists the ones in that time.")
     out["gaps"] = gaps
+    if steps and count > 1 and 1 + span / steps - count >= 0.5:  # some are missing in this window, too
+        out["rate_note"] = lost_or_now_and_then(steps, count, span) + ". Compare with the publisher's rate."
     _note_failures(out, failures)
     _note_empty(out, empty)
     _note_left_out(out, _left_out(bf, topic, s_ns, stop_ns))
@@ -2802,11 +2874,13 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     }
 
 
+_SYNC_HINT = ("A sync takes method (nearest, interpolate or sample_and_hold), tolerance_ms (milliseconds, or \"no limit\") "
+              "and anchor (one of the topics, with messages). Each has a default.")
 _WHOLE_SYNC = "result.json beside the Parquet file holds all of it."
 
 
 @_tool(read_only=False, long_running=True, trim_hint=_WHOLE_SYNC)
-def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_ms: float | None = None,
+def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_ms: float | str | None = None,
                 anchor: str | None = None, start: float | None = None,
                 end: float | None = None) -> dict[str, Any]:
     """Time-align two or more topics into one table and write it as Parquet.
@@ -2816,7 +2890,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     one with the most messages in the window); the result names the one
     used. A message at ``start`` is in the window, one at ``end`` isn't
     (unless the bag ends there). ``tolerance_ms`` is the largest time
-    difference that still counts as a match: 50 for ``nearest`` when you leave it out,
+    difference that still counts as a match, or ``"no limit"``: 50 for ``nearest`` when you leave it out,
     no limit for the other two; set it and held samples older than it, and
     interpolation across longer gaps, come out as NaN. Writes the table in
     chunks.
@@ -2843,19 +2917,17 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     if len(topics) < 2:
         raise ToolError("invalid_arguments", "Pass at least two different topics to sync.",
                         hint="bag_summary lists the topics; read_series reads one topic alone.")
-    if method not in ("nearest", "interpolate", "sample_and_hold"):
-        raise ToolError("invalid_arguments", f"Unknown method {method!r}.",
-                        hint="Use nearest, interpolate or sample_and_hold.")
     try:
+        sync_module.check_method(method)
         tolerance_ms = sync_module.effective_tolerance_ms(method, tolerance_ms)
     except ValueError as err:
-        raise ToolError("invalid_arguments", f"{err}.",
-                        hint="Pass tolerance_ms= in milliseconds, or leave it out for the method's own.") from None
-    for t in topics:
-        _topic_info(bf, t)
-    if anchor is not None and anchor not in topics:
-        raise ToolError("invalid_arguments", f"anchor {anchor!r} must be one of the topics.",
-                        hint="Add it to topics=[...], or leave anchor out for the fastest topic.")
+        raise ToolError("invalid_arguments", str(err), hint=_SYNC_HINT) from None
+    if anchor is not None:
+        _topic_info(bf, anchor)
+        _check_decodable(bf, [], anchor)
+        if anchor not in topics:
+            raise ToolError("invalid_arguments", not_synced(anchor, topics),
+                            hint="Add it to topics=[...], or leave anchor out for the topic with the most messages.")
     _check_decodable(bf, topics)
     s, e, s_ns, stop_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
@@ -2944,7 +3016,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                 for t in topics for k, v in _left_out(bf, t, s_ns, stop_ns).items()]
         late = sorted(left_out.values(), key=lambda c: c["starts_sec"])
         out = {
-            "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": tolerance_ms,
+            "bag": str(bf.path), "topics": topics, "method": method,
+            "tolerance_ms": sync_module.tolerance_used(method, tolerance_ms),
             "anchor": anchor, "window": {"start_sec": s, "end_sec": e}, "path": "synced.parquet", "rows": rows,
             "match_rate": {p: budget.round_sig(n / rows) for p, n in matched.items()},
             "preview": preview, "columns_total": columns_total,
@@ -2987,7 +3060,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
 @_tool(read_only=False, long_running=True, trim_hint=lambda key, kept, result: (
     "The folder at path holds them all." if key == "files" else "Pass fewer topics=[...] to see the rest."))
 def export(bag: str, topics: list[str] | None = None, format: str | None = None,
-           preset: str | None = None, skip_undecodable: bool = False) -> dict[str, Any]:
+           preset: str | None = None, skip_undecodable: bool = False,
+           sync: dict[str, Any] | None = None) -> dict[str, Any]:
     """Export topics to ML-ready files: parquet, csv, hdf5, numpy, zarr, lerobot or rlds.
 
     Streams in chunks (memory stays flat). The output folder appears only
@@ -2995,8 +3069,12 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     complete. ``topics`` defaults to every topic. ``preset`` sets the format,
     sync, rate and topics together: lerobot, rlds, training-tabular (synced
     Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
-    ``format`` defaults to the preset's, else parquet. Topics that can't be
-    decoded stop the export unless ``skip_undecodable`` is true. Returns the
+    ``format`` defaults to the preset's, else parquet. ``sync`` aligns the
+    topics into one table, with sync_topics' ``method``, ``tolerance_ms`` and
+    ``anchor``, each optional: ``{"method": "interpolate", "tolerance_ms": 20}``,
+    or ``{}`` for the defaults. With a preset it changes the preset's sync.
+    The result's ``sync`` has the three that were used.
+    Topics that can't be decoded stop the export unless ``skip_undecodable`` is true. Returns the
     folder, the files written with their sizes and the ``topic`` each holds
     (none when it holds several), and what they leave out:
     ``skipped_topics`` had nothing to write, with the reason,
@@ -3006,22 +3084,26 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     """
     from resurrector.core.export import (
         EXPORT_FORMATS,
+        check_anchor,
         check_format,
+        chosen_topics,
         dependency_error,
         listed_files,
         listed_prefixes,
         resolve_preset,
     )
     from resurrector.core.output_folder import read_listing
+    from resurrector.core.sync import check_method, effective_tolerance_ms
 
     ctx = _ctx()
     if topics == []:
         raise ToolError("invalid_arguments", "topics is empty.", hint="Name the topics, or leave it out for all of them.")
     bf = _open_bag(bag)
     try:
-        format = resolve_preset(preset, format=format)["format"]
+        resolved = resolve_preset(preset, format=format, sync=None if sync is None else True, topics=topics)
     except ValueError as e:
         raise ToolError("invalid_arguments", str(e), hint="Pass one of those as preset, or leave preset out.") from e
+    format = resolved["format"]
     try:
         check_format(format)
     except ValueError as e:
@@ -3035,24 +3117,48 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
                         hint="find_bags(path=...) shows each bag's message_count.")
     for t in topics or []:
         _topic_info(bf, t)
+    try:
+        chosen = chosen_topics(bf, resolved, preset)
+    except ValueError as e:
+        raise ToolError("invalid_arguments", str(e), hint="Name the topics=[...], or pass another preset.") from e
+    settings = {k: v for k, v in (sync or {}).items() if v is not None}
+    try:
+        if unknown := [k for k in settings if k not in ("method", "tolerance_ms", "anchor")]:
+            raise ValueError(f"sync has no {', '.join(map(repr, unknown))}.")
+        method = settings.get("method", resolved["sync_method"])
+        check_method(method)
+        effective_tolerance_ms(method, settings.get("tolerance_ms"))
+        if anchor_name(anchor := settings.get("anchor")):
+            _topic_info(bf, anchor)
+        check_anchor(bf, anchor, chosen, format, resolved["sync"])
+    except UndecodableTopicError:
+        raise
+    except ValueError as e:
+        raise ToolError("invalid_arguments", str(e), hint=_SYNC_HINT) from None
     if not skip_undecodable:
-        _check_decodable(bf, topics or bf.topic_names)
-    _preflight(bf, "decode", topics=topics)
+        _check_decodable(bf, chosen)
+    _preflight(bf, "decode", topics=chosen)
     partial = _partial_dir()
     try:
         with _count_failures() as failures:
             bf.export(topics=topics, format=format, output=str(partial), preset=preset,
+                      sync=None if sync is None else True,
+                      **{f"sync_{name}": value for name, value in settings.items()},
                       skip_undecodable=skip_undecodable)
         ctx.tick(message="export written")  # a cancel here still leaves only the .partial folder
         final = _finish_partial(partial, f"export-{bf.path.stem}-{format}-{_stamp()}")
     except BaseException as e:
         _drop_partial(partial, e)
+        if isinstance(e, EmptyExportError) and e.anchor:
+            raise ToolError("invalid_arguments", str(e), hint=_SYNC_HINT) from None
         raise
     listing = read_listing(final)
     files = listed_files(listing)
     out = {"bag": str(bf.path), "format": format, "path": str(final)}
     budget.put_list(out, "files", files, EXPORT_FILE_CAP, "The folder at path holds them all.")
     out["bytes"] = sum(f["bytes"] for f in files)
+    if used := listing.get("sync"):
+        out["sync"] = used
     if prefixes := listed_prefixes(listing):
         out["column_prefixes"] = prefixes
     fields = [{"topic": t, "field": f, "holds": what}
@@ -3062,16 +3168,18 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
         if entries:
             budget.put_list(out, key, entries, cap, "Pass fewer topics=[...] to see the rest.")
     _note_failures(out, failures)
-    return {**out, **_payload_note(bf, topics, format, preset)}
+    return {**out, **_payload_note(bf, chosen, format)}
 
 
-@_tool(read_only=True, trim_hint=_next_page)
+@_tool(read_only=True, long_running=True, trim_hint=_next_page)
 def compare_bags(a: str, b: str, offset: int = 0) -> dict[str, Any]:
     """Compare two bags: topics added or removed, and count, rate and duration changes.
 
-    Use it for "what changed between the good run and the bad run". Reads
-    summaries only, so it is fast on any size. Each list holds up to 100
-    entries; ``offset`` skips that many in every list to reach the rest.
+    Use it for "what changed between the good run and the bad run".
+    ``topic_changes`` has rate changes of 10% or more; ``shared_topics`` has
+    both rates of every topic. Reads both bags to their end; one with a
+    damaged part or a missing file is an error that names it. Each list holds
+    up to 100 entries; ``offset`` skips that many in every list to reach the rest.
     """
     from resurrector.core.bag_diff import diff_bags
 
@@ -3080,10 +3188,15 @@ def compare_bags(a: str, b: str, offset: int = 0) -> dict[str, Any]:
         if not p.exists():
             raise ToolError("not_found", f"No bag at {p}.", hint="find_bags lists the bags under a folder.")
     offset = _page(offset)
-    diff = diff_bags(pa, pb)
+    total = 0
+    for p in (pa, pb):
+        with contextlib.suppress(UnreadableBagError):  # diff_bags names it, and the other if that is broken too
+            total += _AgentBagFrame(p).metadata.message_count
+    _refuse_slow(total / SCAN_MSGS_PER_SEC, "read", {"a": str(pa), "b": str(pb)})
+    diff = diff_bags(pa, pb, progress=lambda n: _ctx().tick(n, total, "compare_bags"))
     out: dict[str, Any] = {"a": str(pa), "b": str(pb), **({"offset": offset} if offset else {})}
-    # A third of the budget each, so one long list leaves room for the others.
-    leave = {"topics_added": budget.max_bytes() * 2 // 3, "topics_removed": budget.max_bytes() // 3}
+    # A quarter of the budget each, so one long list leaves room for the others.
+    leave = {k: budget.max_bytes() * n // 4 for k, n in (("topics_added", 3), ("topics_removed", 2), ("topic_changes", 1))}
     for k, v in diff.to_dict().items():
         if isinstance(v, list):
             budget.put_list(out, k, v[offset:], 100, lambda n: _next_page(k, n, out), reserve=leave.get(k, 1200))

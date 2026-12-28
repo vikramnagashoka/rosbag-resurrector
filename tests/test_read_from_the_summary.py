@@ -193,8 +193,8 @@ def test_a_time_past_2262_is_no_change_of_rate(pair, last_time, turned):
     with pytest.raises(ImpossibleTimeError):
         infer_contract([bad])
     if not turned:
-        with pytest.raises(ImpossibleTimeError):
-            generate_incident_report(good, 1.0, 2.0, output_path=folder / "r.md", fmt="md", baseline_bag=bad)
+        report = generate_incident_report(good, 1.0, 2.0, output_path=folder / "r.md", fmt="md", baseline_bag=bad)
+        assert report.sections["diff"] is None and "past the year 2262" in report.sections["diff_note"]
 
 
 @pytest.mark.parametrize("hz, said", [(110.0, True), (90.0, True), (109.0, False), (91.0, False)])

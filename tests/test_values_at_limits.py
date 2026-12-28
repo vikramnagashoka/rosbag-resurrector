@@ -148,7 +148,7 @@ def clock_jump_sec(tmp_path, at):
     times += [times[-1] + round(at * SEC) + t for t in times]
     path = bag(tmp_path / "a.mcap", {n: (*F64, [(t, {"data": 1.0}) for t in times]) for n in ("/x", "/y")})
     report = BagFrame(path).health_report(HealthConfig(clock_jump_min_sec=at))
-    return any("Clock jump" in i.message for i in report.issues)
+    return any("No topic has a message for" in i.message for i in report.issues)
 
 
 def contract_min_hz(tmp_path, at):
@@ -248,12 +248,13 @@ def test_infinite_health_thresholds_switch_a_check_off(tmp_path):
                 if i.severity.name == "ERROR"]
 
 
-@pytest.mark.parametrize("value", [NAN, -5.0, "5"])
 @pytest.mark.parametrize("engine", ["eager", "streaming"])
-@pytest.mark.parametrize("name", ["max_lateness_ms", "tolerance_ms"])
+@pytest.mark.parametrize("name, value", [
+    *[(name, value) for name in ("max_lateness_ms", "tolerance_ms") for value in (NAN, -5.0, "5s", True, [5])],
+    ("max_lateness_ms", "5")])   # a tolerance is also taken as text
 def test_sync_refuses_a_time_that_is_no_limit(value, engine, name):
     """Would catch: a lateness of -5 ms dropping every message, NaN a raw error."""
-    with pytest.raises(ValueError, match=f"{name} must be a number, 0 or more, got"):
+    with pytest.raises(ValueError, match=f"{name} must be a number, 0 or more, (or \"no limit\", )?got"):
         synchronize({"/a": Regressing(0, 1, 2)}, engine=engine, out_of_order="reorder", **{name: value})
 
 

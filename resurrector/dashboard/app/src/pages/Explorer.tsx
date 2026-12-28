@@ -330,6 +330,9 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
               Damaged: {bag.damage}
             </div>
           )}
+          {bag.missing_part && (
+            <div style={{ color: '#d29922', fontSize: '14px', marginTop: '4px', overflowWrap: 'anywhere' }}>{bag.missing_part}</div>
+          )}
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
           <button

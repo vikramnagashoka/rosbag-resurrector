@@ -153,7 +153,9 @@ class TestTopicsThatStartStopOrPause:
         text = explain_time_range(odd, 3.0, 9.0, use_llm=False).narrative
         assert "time_gaps [/pauses]: Gap of 1500.0ms detected (~149 missing messages), at 5.00s" in text
         md = generate_incident_report(odd, 3.0, 9.0, fmt="md").content
-        assert "/pauses: Gap of 1500.0ms detected (~149 missing messages), at 5.00s" in md.split("## Summary")[0]
+        head = md.split("## Summary")[0]
+        assert "**Probable cause:** /dies: Topic ends 13.0s before bag end, and 1 more error" in head
+        assert "- time_gaps: Gap of 1500.0ms detected (~149 missing messages), at 5.00s" in head
         assert "| 100.0 Hz (from 8.00s) |" in md and "| 100.0 Hz (until 6.99s) |" in md
 
     def test_the_agent_tool_says_the_same(self, odd):

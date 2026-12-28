@@ -1,40 +1,40 @@
-area,finding,file,test,PR55_e1ac14c,follow_up
-Index,A rescan returns the wrong camera frame,test_delta.py,test_replace_healthy_camera[False],fail,pass
-Index,A rescan returns the wrong camera frame,test_delta.py,test_replace_healthy_camera[True],fail,pass
-Datasets,Clock diagnostics disappear in LeRobot,test_delta.py,test_preserve_timing_flags,fail,pass
-Datasets,Publication changes the report,test_delta.py,test_upload_config_quotes,fail,pass
-Datasets,Version status disagrees with export,test_delta.py,test_changed_before_export,fail,pass
-Benchmarks,A one-tick increase vanishes at 2⁵³,test_delta.py,test_one_tick_increase[9007199254740992],fail,pass
-Benchmarks,A one-tick increase vanishes at 2⁵³,test_delta.py,test_one_tick_increase[9007199254740993],pass,pass
-Datasets,A one-topic path fails at version creation,test_delta.py,test_one_topic_path_object,fail,pass
-Datasets,Episode order controls export success,test_delta.py,test_robot_order[True],fail,pass
-Datasets,Episode order controls export success,test_delta.py,test_robot_order[False],pass,pass
-Benchmarks,Invalid readings fail the gate,test_delta.py,test_unusable_metric_fails_gate[min],pass,pass
-Benchmarks,Invalid readings fail the gate,test_delta.py,test_unusable_metric_fails_gate[max],pass,pass
-Benchmarks,An extra tick passes a regression gate,test_delta.py,test_integer_gate_exact_boundary[0],pass,pass
-Benchmarks,An extra tick passes a regression gate,test_delta.py,test_integer_gate_exact_boundary[1],fail,pass
-Datasets,Publication changes the report,test_delta.py,test_publish_keeps_topic_and_report_identity[identities],fail,pass
-Datasets,Publication changes the report,test_delta.py,test_publish_keeps_topic_and_report_identity[topic],fail,pass
-Plots,A late joint hides an earlier peak,test_delta.py,test_late_column_does_not_erase_an_earlier_peak,fail,pass
-Signals,A slow tail hides an earlier outage,test_delta.py,test_rate_change_keeps_earlier_gap[9],pass,pass
-Signals,A slow tail hides an earlier outage,test_delta.py,test_rate_change_keeps_earlier_gap[19],fail,pass
-Signals,An event moves with the query window,test_signal_delta.py,test_square_predicate_does_not_change_with_window,fail,pass
-Signals,An event moves with the query window,test_signal_delta.py,test_cube_keeps_low_bit_when_result_fits_int64,fail,pass
-Signals,Counter resets flatten motion,test_signal_delta.py,test_counter_rate[steady],pass,pass
-Signals,Counter resets flatten motion,test_signal_delta.py,test_counter_rate[after_reset],fail,pass
-Signals,Counter resets flatten motion,test_signal_delta.py,test_counter_difference[steady],pass,pass
-Signals,Counter resets flatten motion,test_signal_delta.py,test_counter_difference[after_reset],fail,pass
-Signals,Samples with a tied timestamp keep their order,test_signal_delta.py,test_equal_times_match_in_order,pass,pass
-Signals,Repeated timestamps delay the first output,test_signal_delta.py,test_equal_times_do_not_require_reading_entire_second_stream,fail,pass
-Scene,Transform lookup respects the recording clock,test_scene_delta.py,test_tf_on_a_different_clock,pass,pass
-Scene,A new calibration moves an old scan,test_scene_delta.py,test_a_later_recalibration_does_not_move_the_first_cloud,fail,pass
-Scene,Invalid returns vanish from sensor counts,test_scene_delta.py,test_invalid_points_still_count_as_recorded,fail,pass
-Scene,The marker budget multiplies across lines,test_scene_delta.py,test_marker_budget_is_for_the_whole_message,fail,pass
-Datasets,A comma changes which signal gets exported,test_scene_delta.py,test_an_unselected_non_ros_topic_does_not_replace_both_exported_signals,fail,pass
-Plots,A late joint hides an earlier peak,test_peak_delta.py,test_bulk_rows_keep_peak_after_second_joint_appears,fail,pass
-Plots,A late joint hides an earlier peak,test_peak_delta.py,test_rows_keep_one_force_spike_at_the_smallest_supported_budget,fail,pass
-Scene,A partial organized row loses complete points,test_cloud_delta.py,test_a_cut_organized_cloud_keeps_complete_points_in_partial_rows[1],fail,pass
-Scene,A partial organized row loses complete points,test_cloud_delta.py,test_a_cut_organized_cloud_keeps_complete_points_in_partial_rows[3],fail,pass
-Optional writer,LeRobot 0.7.1 on disk,real_lerobot.py,test_preserve_nonclock_fields_on_disk,fail,pass
-Optional writer,LeRobot 0.7.1 on disk,real_lerobot.py,test_optional_text_topic[True],fail,pass
-Optional writer,LeRobot 0.7.1 on disk,real_lerobot.py,test_optional_text_topic[False],pass,pass
+area,finding,file,test,PR55_e1ac14c,PR55_e6f17a8,PR56
+Index,A rescan returns the wrong camera frame,test_delta.py,test_replace_healthy_camera[False],fail,fail,pass
+Index,A rescan returns the wrong camera frame,test_delta.py,test_replace_healthy_camera[True],fail,fail,pass
+Datasets,Clock diagnostics disappear in LeRobot,test_delta.py,test_preserve_timing_flags,fail,fail,pass
+Datasets,Publication changes the report,test_delta.py,test_upload_config_quotes,fail,fail,pass
+Datasets,Version status disagrees with export,test_delta.py,test_changed_before_export,fail,fail,pass
+Benchmarks,A one-tick increase vanishes at 2⁵³,test_delta.py,test_one_tick_increase[9007199254740992],fail,fail,pass
+Benchmarks,A one-tick increase vanishes at 2⁵³,test_delta.py,test_one_tick_increase[9007199254740993],pass,pass,pass
+Datasets,A one-topic path fails at version creation,test_delta.py,test_one_topic_path_object,fail,fail,pass
+Datasets,Episode order controls export success,test_delta.py,test_robot_order[True],fail,fail,pass
+Datasets,Episode order controls export success,test_delta.py,test_robot_order[False],pass,pass,pass
+Benchmarks,Invalid readings fail the gate,test_delta.py,test_unusable_metric_fails_gate[min],pass,pass,pass
+Benchmarks,Invalid readings fail the gate,test_delta.py,test_unusable_metric_fails_gate[max],pass,pass,pass
+Benchmarks,An extra tick passes a regression gate,test_delta.py,test_integer_gate_exact_boundary[0],pass,pass,pass
+Benchmarks,An extra tick passes a regression gate,test_delta.py,test_integer_gate_exact_boundary[1],fail,fail,pass
+Datasets,Publication changes the report,test_delta.py,test_publish_keeps_topic_and_report_identity[identities],fail,fail,pass
+Datasets,Publication changes the report,test_delta.py,test_publish_keeps_topic_and_report_identity[topic],fail,fail,pass
+Plots,A late joint hides an earlier peak,test_delta.py,test_late_column_does_not_erase_an_earlier_peak,fail,fail,pass
+Signals,A slow tail hides an earlier outage,test_delta.py,test_rate_change_keeps_earlier_gap[9],pass,pass,pass
+Signals,A slow tail hides an earlier outage,test_delta.py,test_rate_change_keeps_earlier_gap[19],fail,fail,pass
+Signals,An event moves with the query window,test_signal_delta.py,test_square_predicate_does_not_change_with_window,fail,fail,pass
+Signals,An event moves with the query window,test_signal_delta.py,test_cube_keeps_low_bit_when_result_fits_int64,fail,fail,pass
+Signals,Counter resets flatten motion,test_signal_delta.py,test_counter_rate[steady],pass,pass,pass
+Signals,Counter resets flatten motion,test_signal_delta.py,test_counter_rate[after_reset],fail,fail,pass
+Signals,Counter resets flatten motion,test_signal_delta.py,test_counter_difference[steady],pass,pass,pass
+Signals,Counter resets flatten motion,test_signal_delta.py,test_counter_difference[after_reset],fail,fail,pass
+Signals,Samples with a tied timestamp keep their order,test_signal_delta.py,test_equal_times_match_in_order,pass,pass,pass
+Signals,Repeated timestamps delay the first output,test_signal_delta.py,test_equal_times_do_not_require_reading_entire_second_stream,fail,fail,pass
+Scene,Transform lookup respects the recording clock,test_scene_delta.py,test_tf_on_a_different_clock,pass,pass,pass
+Scene,A new calibration moves an old scan,test_scene_delta.py,test_a_later_recalibration_does_not_move_the_first_cloud,fail,fail,pass
+Scene,Invalid returns vanish from sensor counts,test_scene_delta.py,test_invalid_points_still_count_as_recorded,fail,fail,pass
+Scene,The marker budget multiplies across lines,test_scene_delta.py,test_marker_budget_is_for_the_whole_message,fail,fail,pass
+Datasets,A comma changes which signal gets exported,test_scene_delta.py,test_an_unselected_non_ros_topic_does_not_replace_both_exported_signals,fail,fail,pass
+Plots,A late joint hides an earlier peak,test_peak_delta.py,test_bulk_rows_keep_peak_after_second_joint_appears,fail,fail,pass
+Plots,A late joint hides an earlier peak,test_peak_delta.py,test_rows_keep_one_force_spike_at_the_smallest_supported_budget,fail,fail,pass
+Scene,A partial organized row loses complete points,test_cloud_delta.py,test_a_cut_organized_cloud_keeps_complete_points_in_partial_rows[1],fail,fail,pass
+Scene,A partial organized row loses complete points,test_cloud_delta.py,test_a_cut_organized_cloud_keeps_complete_points_in_partial_rows[3],fail,fail,pass
+Optional writer,LeRobot 0.7.1 on disk,real_lerobot.py,test_preserve_nonclock_fields_on_disk,fail,fail,pass
+Optional writer,LeRobot 0.7.1 on disk,real_lerobot.py,test_optional_text_topic[True],fail,fail,pass
+Optional writer,LeRobot 0.7.1 on disk,real_lerobot.py,test_optional_text_topic[False],pass,pass,pass

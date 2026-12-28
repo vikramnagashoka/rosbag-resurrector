@@ -19,7 +19,6 @@ from resurrector.core.contract import check_contract, infer_contract
 from resurrector.core.copilot import window_activity
 from resurrector.core.cross_bag import difference_of_bags, series_of_bags
 from resurrector.core.exceptions import ResurrectorError, UnreadableBagError
-from resurrector.dashboard.series import held_value_notes
 from resurrector.ingest.parser import flatten_into, parse_bag
 from tests.fixtures.ros2_definitions import DEFINITIONS
 
@@ -384,16 +383,18 @@ class TestWithoutAMessageIndex:
         bag = write(tmp_path / "a.mcap", {"/whole": scalars(whole, [np.sin(t) for t in whole]), "/late": scalars(late)})
         return bag, without_an_index(bag, how)
 
-    def test_every_answer_is_the_same(self, pair):
+    def test_every_answer_is_the_same(self, pair, caplog):
         a, b = map(BagFrame, pair)
         assert [vars(t) for t in a.topics] == [vars(t) for t in b.topics]
         assert b.topics[0].first_time_ns == T0 + 20 * S
         assert a["/late"].frequency_hz == b["/late"].frequency_hz != None  # noqa: E711
         assert not diff_bags(*pair).topic_changes
         assert check_contract(pair[1], infer_contract([pair[0]])).passed
-        both = ["/whole", "/late"]
-        notes = [held_value_notes(bf.sync(both, method="sample_and_hold", anchor="/whole"), bf, both) for bf in (a, b)]
-        assert notes[0] == notes[1] and len(notes[1]) == 1 and "/late ends (25.00 s)" in notes[1][0]
+        caplog.clear()
+        for bf in (a, b):
+            bf.sync(["/whole", "/late"], method="sample_and_hold", anchor="/whole")
+        notes = [m for m in caplog.messages if "after the last message of /late" in m]
+        assert len(notes) == 2 and notes[0] == notes[1] and "up to 5.00 s old" in notes[0]
         assert window_activity(a, 15, 25) == window_activity(b, 15, 25)
 
     def test_every_line_is_the_same(self, pair):

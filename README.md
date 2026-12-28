@@ -149,8 +149,8 @@ Then restart the agent (Claude Code: approve the `resurrector` server when it as
 | `explain_window` | Which topics were active or silent in a window, and the health issues that overlap it |
 | `get_frame` | The camera frame nearest a time, saved as a JPEG (attached as an image over MCP) |
 | `sync_topics` | Two or more topics time-aligned into one Parquet file, with match rates and a preview |
-| `export` | Topics to Parquet, CSV, HDF5, NumPy, Zarr, LeRobot or RLDS |
-| `compare_bags` | Topics added or removed between two bags, and count, rate and duration changes |
+| `export` | Topics to Parquet, CSV, HDF5, NumPy, Zarr, LeRobot or RLDS, one table each or aligned into one |
+| `compare_bags` | Topics added or removed between two bags, both rates of each topic, and count, rate and duration changes |
 | `run_qc` | Pass or fail for one bag or a folder, with the reasons, optionally against a contract |
 | `load_definitions` | Loads a folder of `.msg` files so undecodable topics can be read |
 
@@ -379,12 +379,16 @@ Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-res
 
 Every bag and every topic gets a quality score (0-100), and every point off has an issue that says why:
 
-- **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. (With half or more gone, what is left sets the topic's usual interval, and fewer count as missing.) Catches the classic rosbag buffer overflow
+- **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
 - **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
-- **Rate drops** — a stretch where a topic published more slowly
+- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster. Below 30 Hz it takes longer to tell: about 5 s at 5 Hz. On a topic that is judged by its count (see below), 8% fewer or more messages than usual. What a slower stretch lacks counts as missing, except on a node that sends whenever it is done with something, where one interval says nothing about the next: it took longer, and that is a warning
+- **Pauses of the whole recording** — a second or more, and a hundred intervals of the fastest topic, without a message on any topic: the recording was paused or stalled, or its clock was set. Told once for the bag and not as a gap of each topic
 - **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
+- **Stuck and missing stamps** — a `header.stamp` that stands still for a second or more while 10 or more messages come, or that isn't set on some of them
 - **Partial topics** — topics that start late, end early or recorded no messages
-- **Message size anomalies** — sudden changes indicating corruption or config changes
+- **Missing files** — a file of a split recording that its `metadata.yaml` lists and that isn't in the folder
+- **Message size anomalies** — sudden changes, which can be a setting that changed or messages cut short. Sizes that change all the time are noted, and cost nothing
+- **No checksums** — a note when the file has none, as `ros2 bag record` writes it by default: a value changed by damage can't be told from a real one there
 
 ```python
 report = bf.health_report()
@@ -395,17 +399,55 @@ for issue in report.issues:
 # Health score: 100/100
 # On a recording that lost lidar scans:
 # Health score: 95/100
+# /lidar/scan About 21 of 100 messages missing (21.0%), in 2 short drops, 3 gaps and 1 slower stretch. Typical interval: 100.0ms
 # /lidar/scan Message rate dropped to 3.3Hz (expected ~10.0Hz) for 900ms
 # /lidar/scan Gap of 500.0ms detected (~4 missing messages)
 # /lidar/scan Gap of 700.0ms detected (~6 missing messages)
 # /lidar/scan Gap of 400.0ms detected (~3 missing messages)
-# /lidar/scan About 15 of 94 messages missing (16.0%), in 2 short drops and 3 gaps. Typical interval: 100.0ms
 # /tf Recorded no messages
 ```
 
-"Expected" is the topic's own typical (median) interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps.
+"Expected" is the topic's own typical interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps. The report names those it can't judge, and why, except the latched ones.
 
-Missing messages are an **error** when a topic is silent for a second or more (and at least five of its intervals) or lost a fifth of its messages, and a warning otherwise: five lost messages of a 1 kHz IMU are 6 ms. A log time that can't be right is an error too: 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, or the same for every message. `resurrector qc --fail-on-error` fails on errors only. A topic that publishes only on events, such as contacts, has silences that look like gaps: leave it out with `--ignore-topic /contact` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/contact"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
+**Topics judged by their count.** On a topic of several nodes, such as `/tf`, no interval between two messages says that one is missing. The same goes for a node that sends many messages at a time, and for very uneven times. Health judges these by how many messages come. It tells a silence of the whole topic, and one of several nodes that stops, if that one sent about a tenth of the messages. In a short recording, or with nodes of 1 or 2 Hz, only a larger one shows. The report says how large, or that it can't judge the topic.
+
+**Two readings.** Some times look the same whether messages were lost or the topic sends that way. The report then has a warning that names both, with the share that would be missing. It costs one point at most:
+
+| What the times show | Lost messages, or |
+|---|---|
+| Intervals that are multiples of a shorter one, such as 10, 30 and 20 ms, with most of them missing | a topic that publishes now and then, as a detector does |
+| Every third, fourth or tenth message missing | two nodes with different rates, or a sensor read by a slightly faster loop |
+| The same number of messages missing in every cycle | a node that sends several in a row and then pauses |
+| Up to 8 messages at a time, 6 on average | a node that doesn't always send the same number |
+| Time for 30% more messages between those that came | one of several nodes that sends many at a time |
+| A rate that falls ten times or more, and is the lower one for most of the recording | a topic that has two rates |
+
+**What the times don't show:**
+
+- Every second message gone, all the way through, looks like half the rate.
+- Random loss all the way through, on a topic of several nodes or one whose intervals vary by 20% or more, is counted only in part or not at all. The report says so.
+- One of several nodes that stops, if it sent less than about 8% of the messages.
+- A silence on a topic that has nothing to send, such as `/cmd_vel`, `/joy`, contacts, or detections with nothing in view, looks like a gap. So does each pause of a second or more of a sensor that is switched on and off. Leave these out: see `--ignore-topic` below.
+- On a topic that sends one message for each object in view, fewer objects look like a slower rate.
+- A rate that changes, on a topic with fewer than about 30 messages.
+- In a time slice, a rate that is lower from its start to its end: a slice is judged by itself. A note says so when it is a quarter or more below the topic's average over the whole recording.
+
+A contract knows the rate: `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. The check fails when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`), or when the topic stopped before the end and its average up to there is. `contract init` says so when health has warnings or errors about the good run itself, but for those about message sizes, which a contract doesn't hold.
+
+What is an **error**, and what a warning:
+
+| Finding | Error | Warning |
+|---|---|---|
+| A topic is silent, or slower | A second or more between messages, and at least five of its intervals, or of its longest usual silences where it is judged by its count | Shorter, or slower than usual for most of the recording, or slower on a node that sends whenever it is done with something |
+| A topic ends before the recording does | 10 seconds before, or a fifth of a recording shorter than 50 seconds. It costs a point per percent of the recording | Less, from 5% of the recording on |
+| Message sizes | | Some are smaller or larger than usual: a shorter or longer list or text, a compressed picture with less in it, a setting that changed, or messages cut short. It costs one point at most |
+| Messages missing | A fifth of the topic | Fewer. Five lost messages of a 1 kHz IMU are 6 ms |
+| The whole recording pauses | Messages are missing. It takes up to 20 points off the bag's score, and none off a topic's | The messages came late and are all there |
+| Log times | 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, the same for every message, or a step back of 100 ms or more | A smaller step back |
+| A file of a split recording is missing | Always. The score is that of the files that are there | |
+| The file's index has wrong times | | Always. The messages' own times are used, and the score doesn't change |
+
+`resurrector qc --fail-on-error` fails on errors only. Leave out a topic that publishes only on events with `--ignore-topic /cmd_vel` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/cmd_vel"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
 
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
@@ -413,7 +455,7 @@ Missing messages are an **error** when a topic is silent for a second or more (a
 from resurrector.ingest.health_check import HealthConfig
 
 config = HealthConfig(
-    rate_drop_threshold=0.4,      # 40% drop before flagging (default: 25%)
+    rate_drop_threshold=0.4,      # 40% drop before flagging (default: 25%, 8% where it is judged by its count)
     gap_multiplier=3.0,           # 3x typical interval for gap detection (default: 2x)
     completeness_threshold=0.1,   # 10% start/end delay tolerance (default: 5%)
     size_deviation_threshold=0.8, # 80% size deviation tolerance (default: 50%)
@@ -618,7 +660,7 @@ synced = bf.sync(["/imu/data", "/joint_states"], method="interpolate")
 synced = bf.sync(["/imu/data", "/camera/rgb"], method="sample_and_hold")
 ```
 
-There is one row per message of the anchor topic (`anchor=`, by default the topic with the most messages). `tolerance_ms` is the largest time difference that still counts as a match: 50 ms for `nearest` unless you pass another, no limit for the other two unless you pass one. With it set, a held sample older than that, or interpolation across a longer gap between two samples, is no match. `interpolate` never extends past a topic's first or last sample; `boundary=` changes what happens to those rows (`"null"`, `"drop"`, `"hold"` or `"error"`).
+There is one row per message of the anchor topic (`anchor=`, by default the topic with the most messages). Of several messages with one time, `nearest` takes the last. `tolerance_ms` is the largest time difference that still counts as a match: 50 ms for `nearest` unless you pass another, no limit for the other two unless you pass one. With it set, a held sample older than that, or interpolation across a longer gap between two samples, is no match. Without a limit, rows from after a topic's last message show that message's value (`nearest` also has the first one's before it starts), and a warning says how many and how old. `interpolate` never extends past a topic's first or last sample; `boundary=` changes what happens to those rows (`"null"`, `"drop"`, `"hold"` or `"error"`).
 
 The anchor topic's columns keep their dtypes. Every other topic's integer and float columns come back as Float64, with NaN where a row has no match; booleans, strings and lists keep their dtype, null where unmatched. Float64 rounds integers beyond ±2^53, such as 64-bit IDs; a warning names the field, and making that topic the anchor keeps them exact. `interpolate` makes booleans Float64 too, and gives strings and lists the latest sample's value.
 
@@ -705,13 +747,15 @@ bf.export(topics=["/imu/data", "/joint_states"],
           downsample_hz=10)
 ```
 
+With `sync=True`, `sync_method=`, `sync_tolerance_ms=` and `sync_anchor=` are the `method`, `tolerance_ms` and `anchor` of [`bf.sync()`](#multi-stream-synchronization). So are `--sync`, `--sync-tolerance-ms` and `--sync-anchor` of `resurrector export` and `dataset add-version`, and the fields in the dashboard's export dialogs. The export says which three it used, also when it picked the anchor. Time splits of a bag, and the bags of a dataset version, all get one anchor: of the topics with messages in every one, the one with the most.
+
 `resurrector export run.mcap -t /imu/data -f hdf5 -o out` does the same from a terminal, and `--start 10s --end 1min` (or `bf.time_slice("10s", "1min").export(...)`) exports a part of the bag.
 
 Every topic you name must be in the bag; an unknown one fails the export before anything is written, with the bag's topic list in the message. A topic with no messages (in the bag, or in the exported time range) gets no file in any format (with `--sync`, no values in the table), with a warning, and an export whose topics are all empty (with `--sync`, whose synced table has no rows) fails instead of reporting success.
 
 The files appear in the output folder once all of them are written, so an export that fails, is stopped with Ctrl-C or fills the disk leaves nothing behind. One that is stopped while the files move to their names finishes that first and says so. If a `kill -9` or a power cut comes at that moment, the next export into the folder puts the earlier files back first. At any other moment it leaves a hidden `.resurrector-partial-...` folder, which the next export there removes (from another machine or container, once it is a day old).
 
-Exports of one recording add up in a folder: the same export again replaces its files, and another topic or format goes beside them, with `--split` too when the splits are the same. You can run several at once. An RLDS or LeRobot dataset needs a folder of its own.
+Exports of one recording add up in a folder: the same export again replaces its files (also with other settings, which it says), and another topic or format goes beside them, with `--split` too when the splits are the same. You can run several at once. An RLDS or LeRobot dataset needs a folder of its own. The splits of one are made to be read by one model: in RLDS they have the same columns and types, and LeRobot, which has no missing values, refuses a split whose fields or image sizes differ from the others', before it encodes anything.
 
 Anything else in the way stops the export before it writes: another recording's export, a file you put there or changed yourself, a synced table with a topic the new one doesn't have, or an earlier export that this one would replace only in part (some of its topics at another rate, an old `val` split), because old and new files would read as one dataset. `--overwrite` (`overwrite=True`) replaces and removes those. Your files under other names stay, and so do arrays you added to an exported Zarr store. If the store's rows would no longer be the ones you made the arrays for, that needs `--overwrite` too. A hidden `.resurrector-export.json` records what each export wrote, and holds in a copy of the folder as well.
 
@@ -719,7 +763,7 @@ Without `-o`, `resurrector export` writes to `./export`. When that holds another
 
 **What a table holds.** Every format but LeRobot is a table: one column per number, string or bool of the message, and one per element of a numeric list of up to 128 values. Image pixels, point clouds, longer lists (a LaserScan's `ranges`), lists of strings (joint names) or messages (`/tf`'s transforms), an Imu's covariances and every 6x6 covariance (Odometry's) aren't in it; any other 3x3 covariance is, such as a NavSatFix's `position_covariance`, as nine columns. The export names the fields it left out and what gets them: `resurrector export-frames` or the LeRobot format for images, `iter_messages()` in Python for the rest.
 
-`--split train=0.8 --split val=0.2` (or `split={"train": 0.8, "val": 0.2}`) writes one folder per split. The default `--split-strategy time` gives each split a contiguous time window; `random` sends each row (each synced row with `--sync`) to a split at random, the same way every run, reading the bag once per split. Both stream and honor the format, sync and downsample settings; `random` can't write LeRobot or RLDS, whose episodes are contiguous.
+`--split train=0.8 --split val=0.2` (or `split={"train": 0.8, "val": 0.2}`) writes one folder per split. The default `--split-strategy time` gives each split a contiguous time window, which `split_manifest.json` holds in seconds from the start of the recording; `random` sends each row (each synced row with `--sync`) to a split at random, the same way every run, reading the bag once per split. Both stream and honor the format, sync and downsample settings; `random` can't write LeRobot or RLDS, whose episodes are contiguous.
 
 Memory bounds vary by format — see [Performance contract](#performance-contract) for the precise rule. Exports to Parquet, HDF5, CSV, Zarr, and RLDS are chunk-streamed (memory bounded by a fixed chunk size, independent of topic size), with or without `--sync`: the synced table (also used by the `rlds` / `training-tabular` / `multimodal` presets) is written a chunk at a time. As in `bf.sync()`, topics under 1 M messages go through the eager sync engine, which loads them first; bigger ones stream. NumPy `.npz` accumulates per-topic and is hard-capped at 1 M rows; for very large topics, prefer Parquet. LeRobot streams its input but holds one episode's frame grid (duration × fps × numeric fields) in memory, because LeRobot's own writer buffers an episode before saving it; camera frames are spilled to disk.
 
@@ -740,6 +784,8 @@ String columns are written as text: variable-length UTF-8 in HDF5 and Zarr, fixe
 LeRobot needs `pip install 'rosbag-resurrector[lerobot]'` (Python 3.12+, LeRobot's own floor). Zarr and RLDS need `pip install 'rosbag-resurrector[all-exports]'`. RLDS writes TFRecords with tensorflow, which the extra installs only where tensorflow publishes stable wheels: Python 3.10-3.13 on Linux (x86_64, aarch64), Apple-silicon macOS, and Windows x64, and Python 3.10-3.12 on Intel macOS, where it installs tensorflow 2.16 (the last Intel-macOS release, which needs numpy below 2). Elsewhere (Python 3.14, for one) the extra installs Zarr only, and `resurrector doctor` says why RLDS is unavailable. Reading an RLDS dataset takes `pip install tensorflow-datasets` too.
 
 **How LeRobot export maps a bag.** Every topic is resampled onto a uniform `fps` grid (default 30, set with `--downsample`; at most 240 with a camera topic) using the latest sample at or before each frame time, so no future data leaks into a frame. One exception, logged as a warning: a field missing from a topic's first frames (a driver that starts publishing JointState velocity late) holds its first value in those frames, since NaN would make LeRobot's statistics for that field NaN. The grid spans only the window where all selected topics overlap; a topic with one message, such as a latched map, holds from then on. A topic that cuts the window short is named in a warning. Numeric fields become `observation.state`, without the message header and PX4's `timestamp` fields; image topics become `observation.images.<topic>` videos, and `--action-topic /cmd_vel` routes a topic into `action`. Text has no place in a frame: the export names the text fields and the topics it left out. LeRobot keeps numbers as float32, about seven digits, so a GPS latitude moves in steps of 0.4 m, and a Unix time or a long id is rounded; a warning names such fields. NaN, infinity or a number beyond 3.4e38 becomes NaN or infinity in the dataset, with a warning that names the fields. `--task "pick up the cube"` sets the task label. A multi-bag dataset version exports one episode per bag; bags whose fields or image sizes differ are refused before anything is encoded, with the differences. CI round-trips test exports through `LeRobotDataset` and checks frame values against the source bag.
+
+**The action has to have its data.** LeRobot and RLDS exports stop at an `--action-topic` with data that an action has no place for: a camera, a point cloud, a `JointTrajectory` or any other list of messages, a list of more than 128 numbers, and raw bytes such as those of a CAN frame. In LeRobot, also a message with only text. The action would be a picture's height and width, or nothing. The message says what would be left out and what the action would have. If that is the command, as in a message with joint targets and a debug list, or you want it anyway, `--allow-any-action` (`allow_any_action=True` in Python, a button in the dashboard) exports it. They also stop when no action topic has a message. The check reads the topic's whole exported range, also what comes after the last frame. Three things can be missing without a stop, and the export names them: text beside numbers, a covariance, and bytes that their name says are an id or a checksum (`uuid`, `crc`, `reserve`).
 
 ```bash
 resurrector export run.mcap --preset lerobot -o ./pick_cube \
@@ -782,7 +828,7 @@ It opens on the notebook. Cells share one time cursor, so hovering a plot moves 
 | **Transform** | A signal derived from one field: derivative, integral, moving average, low-pass, scale, absolute value, shift, or your own Polars expression |
 | **Statistics** | Min, mean, max and standard deviation of every numeric field, from every message |
 | **Health report** | The score, each check and the issues found |
-| **Synchronize** | Two or more topics aligned in time, one row per message of the fastest |
+| **Synchronize** | Two or more topics aligned in time, one row per message of the anchor: the topic with the most messages, or the one you pick, such as a camera |
 | **Compare bags** | One topic from several bags on one chart, each from its own start |
 | **Camera frames** | A camera topic, frame by frame or following the cursor |
 | **3D scene** | A point cloud with TF frames |
@@ -968,7 +1014,7 @@ Built ROS 2 first. MCAP is the modern ROS 2 default format (recommended since RO
 | Format | Extension | Status |
 |--------|-----------|--------|
 | **MCAP (ROS 2 default)** | `.mcap` | **Fully supported** — primary format |
-| ROS 2 MCAP (directory bag) | dir with `metadata.yaml` + `.mcap` | **Fully supported** — opened through the `.mcap` inside; a bag split into several files is one bag per file. When a file that `metadata.yaml` lists is missing, opening another one, its health report and the agent tools name it |
+| ROS 2 MCAP (directory bag) | dir with `metadata.yaml` + `.mcap` | **Fully supported** — opened through the `.mcap` inside; a bag split into several files is one bag per file. When a file that `metadata.yaml` lists is missing, the others still read and export, and every result names it: the health report has it as an error, `list` and the dashboard mark the bag as incomplete, and what is made from it (an export's record, a dataset's README, a contract) says so. `diff` and `report --baseline` don't compare such a bag, `benchmark` writes no baseline from it, and `qc`, `contract check` and `benchmark` fail it as gates. Without the `metadata.yaml`, files numbered `trip_0.mcap`, `trip_2.mcap` get a warning that `trip_1.mcap` isn't there |
 | ROS 2 SQLite (directory bag) | dir with `metadata.yaml` + `.db3` | Converted on first open by `ros2 bag convert`, split and compressed ones included; one bag per folder |
 | ROS 2 SQLite (single file) | `.db3` | Converted on first open by `ros2 bag convert` |
 | ROS 1 bag | `.bag` | Converted on first open by the `[ros1]` extra or the `mcap` command-line tool |
@@ -992,9 +1038,9 @@ Then open `trip_mcap`. `--src-typestore` is for a recording from before Iron and
 
 ### Damaged bags
 
-Every read of a compressed chunk, and every read of a whole bag (`scan`, `health`, an export or sync of all its topics), compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. `scan` indexes a bag with a damaged part without a health score, and `list` and the dashboard mark it as damaged. A message that is missing, or whose time isn't the one the bag's index has for it, is an error with or without checksums. Two cases can't be checked for a changed value inside a message: a bag recorded without chunk checksums, as `ros2 bag record` does by default (`health` says so), and reading only some topics of an uncompressed bag, where the check would mean reading the other topics as well. Run `resurrector health` on such a bag before you use its values.
+Every read compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. `info` and `quicklook` show the topics and counts of such a bag, then the error, and exit with 1. `scan` indexes it without a health score, and `list` and the dashboard mark it as damaged. A message that is missing, or whose time isn't the one the bag's index has for it, is an error with or without checksums. Where only the index or a chunk's header has wrong times, or none, the messages' own are used; wrong ones are a warning, which `health` lists too. A changed value inside a message can't be seen in a bag recorded without chunk checksums, as `ros2 bag record` does by default (`health` says so).
 
-A recording that was cut off has no index. `mcap recover run.mcap -o fixed.mcap`, from the [`mcap` command-line tool](https://mcap.dev/guides/cli), rebuilds it.
+A recording that was cut off has no index. `mcap recover run.mcap -o fixed.mcap`, from the [`mcap` command-line tool](https://mcap.dev/guides/cli), rebuilds it. A `.db3` that was cut off says so when you open it, one with damage inside when its conversion fails.
 
 ### Message types
 
@@ -1062,10 +1108,9 @@ Every knob below has a sensible default. Override per-call when you need to — 
 | `chunk_size=` | `50_000` | `iter_chunks()`, `materialize_ipc_cache()` | Lower for tighter RSS budgets on small machines; raise to reduce per-chunk overhead on fast NVMe |
 | `chunk_size=` | `10_000` | `iter_synchronize()`: rows per chunk of the synced table | The streaming sync engine holds a chunk of rows per topic plus one of output, so memory follows this, plus up to 64 MB. Lower it for many-topic or wide syncs. It doesn't change the table's columns: that engine takes them from each topic's first 50,000 messages |
 | `late_columns=` | `"drop"` | `iter_synchronize()`, streaming engine: a field that first appears after a topic's first 50,000 messages | `"drop"` leaves it out with a warning, so every chunk has the same columns. `"add"` adds it to the later chunks |
-| `max_buffer_messages=` | `100_000` | `bf.sync()`, streaming engine: the most messages of one topic held while matching | `nearest` holds every sample within `tolerance_ms` of the row, the other methods two. `SyncBufferExceededError` past the limit: lower `tolerance_ms`, or raise this if the topic really is that fast |
-| `tolerance_ms=` | `None`: 50 ms for `nearest`, no limit for the others | `bf.sync()`, every method: the largest time difference that counts as a match | Raise it for slow topics under `nearest`; set it under `sample_and_hold` or `interpolate` to get NaN instead of stale or bridged values |
+| `tolerance_ms=` | `None`: 50 ms for `nearest`, no limit for the others | `bf.sync()`, every method: the largest time difference that counts as a match, in milliseconds or `"no limit"`. Memory doesn't depend on it | Raise it for slow topics under `nearest`; set it under `sample_and_hold` or `interpolate` to get NaN instead of stale or bridged values |
 | `boundary=` | `"null"` | `bf.sync(method="interpolate")`: rows before a topic's first sample or after its last | `"drop"` leaves those rows out, `"hold"` takes the nearest sample, `"error"` raises `SyncBoundaryError` |
-| `out_of_order=`, `max_lateness_ms=` | `"error"`, `0.0` | `bf.sync()`, streaming engine: a topic whose timestamps go backwards | Never needed for a bag: messages are read in log-time order, whatever order they were written in. They cover views of your own passed to `resurrector.core.sync.synchronize` |
+| `out_of_order=`, `max_lateness_ms=`, `max_buffer_messages=` | `"error"`, `0.0`, `100_000` | `bf.sync()`, streaming engine: a topic whose timestamps go backwards. `"reorder"` holds up to that many messages back to sort them | Never needed for a bag: messages are read in log-time order, whatever order they were written in. They cover views of your own passed to `resurrector.core.sync.synchronize` |
 | `engine=` | `"auto"` | `bf.sync()` engine selector | `"auto"` picks eager when every topic is < 1 M messages, streaming otherwise. Force one explicitly to override |
 | `force=True` | `False` | `to_polars()`, `to_pandas()`, `to_numpy()` on a topic > 1 M messages | Escape hatch to materialize a large topic eagerly — you accept the RSS cost |
 
@@ -1108,6 +1153,7 @@ npm install && npm run build
 | test_sync | All 3 sync methods |
 | test_health | Health checks, recommendations, caching |
 | test_health_config | Configurable thresholds, edge cases |
+| test_health_loss, test_health_patterns, test_health_count, test_health_mixtures | Lost messages, several nodes on a topic, rate changes, pauses of the whole recording |
 | test_export | All export formats, downsampling |
 | test_topic_groups | Topic classification, custom patterns |
 | test_compressed_image | CompressedImage CDR parsing, decoding, iter_images |
