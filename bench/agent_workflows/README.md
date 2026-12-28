@@ -1,6 +1,6 @@
 ## Can an agent use Resurrector in a larger workflow?
 
-[Open the offline report](index.html) in a browser. The baseline is [PR #54 at e113a23](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e113a23ced0237f45207015cd3033b4898180bc8), including #55 and #56. The follow-up targets that branch. The [334-item audit](../audit_54/README.md) and [later regression checks](../audit_55/README.md) record earlier revisions. This review tests the agent-facing claims again with new inputs.
+The baseline is [PR #54 at e113a23](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e113a23ced0237f45207015cd3033b4898180bc8), including #55 and #56. The follow-up targets that branch. [audit_54](../audit_54/README.md) and [audit_55](../audit_55/README.md) hold the checks of earlier revisions. This review tests the agent-facing claims again with new inputs.
 
 ### Try it without a model
 
