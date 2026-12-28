@@ -6,7 +6,7 @@
     {
       "code": "rate_low",
       "topic": "/camera/rgb",
-      "message": "/camera/rgb: 20.9 Hz below contract min 24.0 Hz",
+      "message": "/camera/rgb: 20.8 Hz below contract min 24.0 Hz",
       "severity": "error"
     },
     {

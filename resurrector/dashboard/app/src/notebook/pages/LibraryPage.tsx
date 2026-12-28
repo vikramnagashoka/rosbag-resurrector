@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, Bag, ApiError, bagLabel } from '../../api'
+import { bagLabel } from '../../api'
 import ScanErrors from '../../components/ScanErrors'
 import ScanProgress from '../../components/ScanProgress'
 import { count, fmtDuration } from '../../lib/format'
+import { useLibrary } from '../../lib/useBags'
 import { useRemoveBag } from '../../lib/useRemoveBag'
 import { useScan } from '../../lib/useScan'
 import AddBag from '../AddBag'
@@ -21,28 +22,11 @@ function fmtSize(bytes: number): string {
 }
 
 export default function LibraryPage() {
-  const [bags, setBags] = useState<Bag[]>([])
-  const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const { bags, searched, asked, loading, problem, search, setSearch, find, showAll, refresh } = useLibrary()
   const [scanPath, setScanPath] = useState('')
-  const [search, setSearch] = useState('')
-  const [searched, setSearched] = useState('')  // what the cards below are filtered by
   const nav = useNavigate()
-
-  async function refresh(query = '') {
-    try {
-      setBags(await api.listBags(query ? { search: query } : undefined))
-      setSearched(query)
-      setLoadError(null)
-    } catch (err) {
-      setLoadError(err instanceof ApiError ? err.message : String(err))
-    } finally { setLoading(false) }
-  }
-  const showAll = () => { setSearch(''); return refresh() }   // new bags are among them
-  useEffect(() => { refresh() }, [])
-
-  const { scan, stop, job, stopping, scanning, line, errors, damaged } = useScan(showAll, () => refresh(searched))
-  const removeBag = useRemoveBag(() => refresh(searched))
+  const { scan, stop, job, stopping, scanning, line, errors, damaged } = useScan(showAll, refresh)
+  const removeBag = useRemoveBag(refresh)
 
   function runScan(e: React.FormEvent) {
     e.preventDefault()
@@ -70,8 +54,8 @@ export default function LibraryPage() {
         <ScanErrors errors={errors} damaged={damaged} className="nb-scan-errors nb-lib-scan-errors" />
       </form>
 
-      {(bags.length > 0 || searched) && (
-        <form className="nb-lib-scan" role="search" onSubmit={e => { e.preventDefault(); refresh(search.trim()) }}>
+      {(bags.length > 0 || asked) && (
+        <form className="nb-lib-scan" role="search" onSubmit={e => { e.preventDefault(); find() }}>
           <input
             className="nb-scan-input nb-lib-scan-input"
             value={search}
@@ -81,22 +65,18 @@ export default function LibraryPage() {
             spellCheck={false}
           />
           <button className="nb-btn" type="submit">Search</button>
-          {searched && <button className="nb-btn" type="button" onClick={showAll}>Show all</button>}
+          {asked && <button className="nb-btn" type="button" onClick={showAll}>Show all</button>}
           <span className="nb-lib-scan-msg" role="status">
-            {searched && bags.length === 0 ? 'No bags' : count(bags.length, 'bag')}
+            {bags.length > 0 ? count(bags.length, 'bag') : searched && 'No bags'}
             {searched && ` match${bags.length === 1 ? 'es' : ''} “${searched}”`}
           </span>
         </form>
       )}
 
-      {loadError && (
-        <div className="nb-export-error nb-ds-export-error" role="alert">
-          {bags.length > 0 ? loadError : `Couldn’t read the library. ${loadError}`}
-        </div>
-      )}
-      {loading ? (
+      {problem && <div className="nb-export-error nb-ds-export-error" role="alert">{problem}</div>}
+      {bags.length === 0 ? (loading ? (
         <div className="nb-panel nb-panel-empty">Loading…</div>
-      ) : bags.length === 0 ? (loadError || searched ? null : scanning ? (
+      ) : problem || asked ? null : scanning ? (
         <div className="nb-panel nb-panel-empty">Your bags appear here as they are read.</div>
       ) :
         <div className="nb-panel nb-panel-empty">

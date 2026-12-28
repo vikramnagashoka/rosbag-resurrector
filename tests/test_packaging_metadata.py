@@ -64,7 +64,7 @@ def test_typer_requirement_needs_no_extra(pyproject):
 @pytest.mark.parametrize("name, too_old, oldest, breaks", [
     ("polars", "1.32.3", "1.33.0", "find_events can't compare a mode with a list of texts"),
     ("duckdb", "1.2.1", "1.2.2", "scanning a bag again fails on its primary key"),
-    ("mcap", "1.1.1", "1.2.1", "a file without a chunk index reads as empty"),
+    ("mcap", "1.3.1", "1.4.0", "a file whose chunks have no message index reads as empty"),
     ("typer", "0.17.0", "0.18.0", "--help runs its examples together"),
     ("pyarrow", "15.0.2", "16.0.0", "a text column whose type changes can't be written"),
 ])
@@ -210,6 +210,14 @@ def test_deb_license_matches_pyproject(pyproject):
     script = (REPO_ROOT / "packaging" / "ubuntu" / "build_deb.sh").read_text()
     licenses = re.findall(r"--license\s+[\"']?([^\"'\s]+)", script)
     assert licenses == [pyproject["project"]["license"]]
+
+
+def test_deb_description_names_what_it_leaves_out():
+    """The build has no torch and no LeRobot, and `apt show` promised semantic search."""
+    text = re.search(r'--description "(.+)"', (REPO_ROOT / "packaging/ubuntu/build_deb.sh").read_text())[1].lower()
+    has, _, needs_pip = text.rpartition(". ")
+    assert "semantic" not in has and "frame search" not in has and "lerobot" not in has
+    assert needs_pip.startswith("the optional extras (frame search") and needs_pip.endswith("need the pip install.")
 
 
 def _run_in_scratch_checkout(tmp_path: Path, script: str, *args: str) -> str:

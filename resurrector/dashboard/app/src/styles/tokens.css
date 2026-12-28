@@ -188,6 +188,7 @@ body {
   scroll-margin-top: 64px;   /* under the navigation bar */
   overflow-wrap: anywhere;
 }
+.help-grid td:first-child a { white-space: nowrap; }   /* or "Compare" becomes "Compar e" */
 .help-toc {
   position: sticky;
   top: 64px;

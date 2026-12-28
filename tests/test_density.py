@@ -46,7 +46,7 @@ class TestComputeDensity:
         assert set(result.keys()) == {"/imu/data"}
 
     def test_rejects_zero_bins(self, sample_bag):
-        with pytest.raises(ValueError, match=">= 1"):
+        with pytest.raises(ValueError, match="1 or more, got 0"):
             compute_density(sample_bag, bins=0)
 
     def test_unknown_topic_returns_empty_histogram(self, sample_bag):

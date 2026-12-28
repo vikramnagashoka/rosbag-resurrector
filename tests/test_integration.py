@@ -117,12 +117,10 @@ class TestFullPipeline:
         index.close()
 
     def test_time_slice_and_export(self, bag_dir, tmp_dir):
-        """Time slice a bag and export the slice."""
+        """A time slice holds a part of the bag's messages."""
         bf = BagFrame(bag_dir / "healthy.mcap")
         sliced = bf.time_slice("0.5s", "1.5s")
 
-        export_dir = tmp_dir / "slice_export"
-        # Export from sliced view
         df = sliced["/imu/data"].to_polars()
         assert df.height > 0
         full_df = bf["/imu/data"].to_polars()

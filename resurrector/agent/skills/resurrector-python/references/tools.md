@@ -14,7 +14,7 @@ The same 13 tools run over MCP (`resurrector mcp`) and in a shell (`resurrector 
 
 ## Output contract
 
-- A result is at most 24576 bytes of JSON (`RESURRECTOR_AGENT_MAX_BYTES` changes it).
+- A result is at most 24576 bytes of JSON (`RESURRECTOR_AGENT_MAX_BYTES` changes it, 2048 at least).
 - Lists are capped: topics 200, issues 50, events 50, series rows `max_points` (default 500, at most 2000).
 - A list `x` comes with its full count, `x_total`. A cut one also has `x_truncated: true` and `x_hint`, which names the argument (`offset=`) or the tool (`topic_stats(topic=...)`) that gets the rest. When the final size guard had to trim, `truncated` is true and `budget` lists what it cut.
 - Integers and recorded samples are exact, and so are min and max. Computed numbers (rates, means) keep at least 10 significant digits. NaN and infinite values show as null, with a count beside them.
@@ -35,12 +35,14 @@ List bag files under a folder, with duration, start time, size and topic count.
 Start here when you don't know which bag to look at. ``path`` defaults to
 the working folder. ``query`` filters with ``topic:/imu/data``,
 ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``, ``before:`` and
-plain text, which matches the path. ``topic:`` and plain text always work.
-The others read the index that ``resurrector scan`` fills: ``not_in_index``
-counts the bags it can't answer for (``unreadable`` names the ones no scan
-can add, and why), and all filters are skipped (and reported) when the index is missing or held by another process. Walks at
-most 5,000 files per call. Returns bag paths to pass to the other tools.
-Health scores appear once health_check has run on a bag.
+plain text, which matches the path; quote a term with a space, as in
+``tag:"note:night run"``. ``topic:`` and plain text always work.
+The others read the index that ``resurrector scan`` fills; without it they
+are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
+left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
+``no_score`` and, for ``topic:``, ``not_converted``. Walks at most 5,000 files per call. Returns bag paths to pass to the other tools.
+Health scores appear once health_check has run on a bag. ``missing_part``
+says which files of a split recording aren't there.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -76,12 +78,14 @@ Shell: `resurrector tool bag_summary --bag <bag>`
 
 Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-order times.
 
-One streaming pass over message headers (no decoding), cached per bag, so
-repeat calls are instant. Works on topics that can't be decoded. Each
+One streaming pass over message headers (no decoding), cached when the
+system tracks file changes. Works on topics that can't be decoded. Each
 topic is judged against its own typical interval; one with no steady rate
-gets an info issue instead of gaps, and one with no messages scores null.
+gets a note instead of gaps, or a warning if it may have lost most of its
+messages, and one with no messages scores null.
 Issues come most severe first, with start_sec/end_sec from the bag's
-first message; pass ``topics`` to keep only those topics.
+first message; pass ``topics`` to keep only those topics and what holds
+for the whole bag.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -103,12 +107,14 @@ Bools get how many were true and false, strings how many distinct
 values and the most common ones; both say how often the value changed
 (read_series lists each change, find_events the times a value held).
 Streams the topic in chunks, so memory stays flat on any bag size. A gap
-is an interval longer than twice the topic's typical (median) one; the
+is an interval longer than twice the topic's typical (median) one, or
+than twice the usual pause where messages come a few at once; the
 five largest are listed. ``start``/``end`` are seconds from the bag's
 first message; one at ``start`` is in the window, one at ``end`` isn't
 (unless the bag ends there). ``fields`` defaults to every field, up to 100 that fit;
 ``other_fields`` names the rest. ``rate_hz`` is the average between the
-first and last message, null under 2 messages.
+first and last message, null under 2 messages. A field can start late.
+Missing entries count as nulls. Use dotted indices such as ``velocity.0``.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -139,7 +145,11 @@ one at ``end`` isn't (unless the bag ends there).
 Times: ``t0_ns`` once in the header, ``t_sec`` per row from the bag's
 first message; ``t_ns = t0_ns + round(t_sec * 1e9)`` is the message's
 exact time. ``not_finite`` counts NaN and infinite samples, which show
-as null. Strings are cut to 200 characters.
+as null. Strings are cut to 200 characters. Missing numeric samples
+are null even when a field such as ``velocity.0`` first appears late.
+A payload ``t_sec`` gets its own sample column named in ``field_aliases``.
+The payload's ``timestamp_ns`` is ``msg.timestamp_ns``, or ``@timestamp_ns``
+if the message already has a ``msg`` field.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -196,7 +206,7 @@ without decoding, and lists health issues whose time range overlaps it.
 An active topic has ``starts_sec`` or ``ends_sec`` when its first or last
 message in the bag is inside the window, and ``silent_from_sec`` with
 ``silent_for_sec`` when it stopped for a second or more.
-Uses the cached health report (one full pass per bag, then instant);
+Uses the cached health report on systems that track file changes;
 on a bag with a damaged part elsewhere, ``health_note`` replaces it.
 Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
 has its full count in ``*_total`` and says how to get the rest. Pass
@@ -246,7 +256,7 @@ Time-align two or more topics into one table and write it as Parquet.
 one with the most messages in the window); the result names the one
 used. A message at ``start`` is in the window, one at ``end`` isn't
 (unless the bag ends there). ``tolerance_ms`` is the largest time
-difference that still counts as a match: 50 for ``nearest`` when you leave it out,
+difference that still counts as a match, or ``"no limit"``: 50 for ``nearest`` when you leave it out,
 no limit for the other two; set it and held samples older than it, and
 interpolation across longer gaps, come out as NaN. Writes the table in
 chunks.
@@ -265,7 +275,7 @@ too late in a large topic for the table to hold.
 | `bag` | `str` | required |
 | `topics` | `list[str]` | required |
 | `method` | `str` | `"nearest"` |
-| `tolerance_ms` | `float \| None` | `null` |
+| `tolerance_ms` | `float \| str \| None` | `null` |
 | `anchor` | `str \| None` | `null` |
 | `start` | `float \| None` | `null` |
 | `end` | `float \| None` | `null` |
@@ -283,13 +293,18 @@ when the export finishes, so a folder under its final name is always
 complete. ``topics`` defaults to every topic. ``preset`` sets the format,
 sync, rate and topics together: lerobot, rlds, training-tabular (synced
 Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
-``format`` defaults to the preset's, else parquet. Topics that can't be
-decoded stop the export unless ``skip_undecodable`` is true. Returns the
+``format`` defaults to the preset's, else parquet. ``sync`` aligns the
+topics into one table, with sync_topics' ``method``, ``tolerance_ms`` and
+``anchor``, each optional: ``{"method": "interpolate", "tolerance_ms": 20}``,
+or ``{}`` for the defaults. With a preset it changes the preset's sync.
+The result's ``sync`` has the three that were used.
+Topics that can't be decoded stop the export unless ``skip_undecodable`` is true. Returns the
 folder, the files written with their sizes and the ``topic`` each holds
 (none when it holds several), and what they leave out:
-``skipped_topics`` have no messages, ``fields_left_out`` are the pixels,
-points, covariances and long arrays no table holds, and
-``decode_failures`` count messages that couldn't be read.
+``skipped_topics`` had nothing to write, with the reason,
+``fields_left_out`` are the pixels, points, covariances and long arrays
+no table holds, and ``decode_failures`` count messages that couldn't be
+read.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -298,6 +313,7 @@ points, covariances and long arrays no table holds, and
 | `format` | `str \| None` | `null` |
 | `preset` | `str \| None` | `null` |
 | `skip_undecodable` | `bool` | `false` |
+| `sync` | `dict[str, Any] \| None` | `null` |
 
 Writes files under the output folder or remembers state; long-running (reports progress, stops within one chunk when cancelled).
 
@@ -307,9 +323,11 @@ Shell: `resurrector tool export --bag <bag>`
 
 Compare two bags: topics added or removed, and count, rate and duration changes.
 
-Use it for "what changed between the good run and the bad run". Reads
-summaries only, so it is fast on any size. Each list holds up to 100
-entries; ``offset`` skips that many in every list to reach the rest.
+Use it for "what changed between the good run and the bad run".
+``topic_changes`` has rate changes of 10% or more; ``shared_topics`` has
+both rates of every topic. Reads both bags to their end; one with a
+damaged part or a missing file is an error that names it. Each list holds
+up to 100 entries; ``offset`` skips that many in every list to reach the rest.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -317,7 +335,7 @@ entries; ``offset`` skips that many in every list to reach the rest.
 | `b` | `str` | required |
 | `offset` | `int` | `0` |
 
-Read-only.
+Read-only; long-running (reports progress, stops within one chunk when cancelled).
 
 Shell: `resurrector tool compare_bags --a <a> --b <b>`
 
@@ -332,7 +350,7 @@ are listed and don't fail. ``contract`` is a contract file
 (``resurrector contract init`` writes one from a good bag); every bag
 is checked against it for missing topics and rates out of range.
 Lists up to 50 bags, failing ones first; ``offset`` skips that many to
-reach the rest. Health results are cached, so a repeat is quick.
+reach the rest. Health results are cached on systems that track file changes.
 
 | Argument | Type | Default |
 |---|---|---|

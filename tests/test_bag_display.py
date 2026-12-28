@@ -204,3 +204,28 @@ def test_ipc_cache_of_a_topic_with_a_long_name(tmp_path):
     bf = BagFrame(bag_with_topics(tmp_path / "long.mcap", [name]))
     with bf[name].materialize_ipc_cache() as cache:
         assert cache.scan().collect().height == 1
+
+
+def test_a_result_shows_its_size_not_everything_in_it(bag, tmp_path):
+    """Would have caught: a cell ending in ``run_qc(...)``, ``bf.metadata`` or a message of a camera topic
+    printing 50,000 to 400,000 characters."""
+    from resurrector import check_contract, diff_bags, explain_time_range, generate_incident_report, infer_contract
+    from resurrector.core.anomaly import detect_fleet_anomalies
+    from resurrector.core.publish import PublishResult
+    from resurrector.core.qc import run_qc
+
+    many = bag_with_topics(tmp_path / "many.mcap", [f"/robot/joint_{i:04d}/state" for i in range(400)])
+    bf = BagFrame(many)
+    message = next(BagFrame(bag)["/camera/rgb"].iter_messages())
+    qc = run_qc([many, bag, bag, bag])
+    results = [
+        bf.metadata, bf.metadata.topics[0], message, qc, qc.bags[0], infer_contract([many]),
+        check_contract(bag, infer_contract([many])), diff_bags(bag, many), detect_fleet_anomalies([(str(many), bf.metadata)]),
+        explain_time_range(many, 0, 1e-6), generate_incident_report(many, 0, 1e-6),
+        PublishResult("me/x", "https://example.org", "README.md", 900, True, files=[f"a/{i}.parquet" for i in range(900)]),
+    ]
+    for result in results:
+        shown = repr(result)
+        assert shown.startswith(type(result).__name__ + "(") and len(shown) < 5000, shown[:3000]
+    assert "topics=<400 items>" in repr(bf.metadata) and str(many) in repr(bf.metadata)
+    assert "'height': 48" in repr(message) and "'frame_id'" in repr(message)

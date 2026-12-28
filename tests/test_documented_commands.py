@@ -38,6 +38,41 @@ def _join(lines: list[str]) -> list[str]:
     return out
 
 
+PASTED = [*DOCS, REPO / "AGENTS.md", REPO / "bench" / "agent_eval" / "README.md",
+          REPO / "resurrector" / "dashboard" / "app" / "e2e" / "walkthrough" / "README.md"]
+
+
+@pytest.mark.parametrize("path", PASTED, ids=lambda p: str(p.relative_to(REPO)))
+def test_shell_blocks_can_be_pasted_into_zsh(path):
+    """zsh, macOS's shell, takes no comments at a prompt. One after a command
+    is more arguments (`pip install X  # for Y`: "Invalid requirement: '#'"),
+    and a quote or bracket in one holds up every line below it."""
+    bad = []
+    for block in re.findall(r"^[ ]*```(?:bash|sh|shell)\n(.*?)^[ ]*```", path.read_text(encoding="utf-8"), re.M | re.S):
+        for line in block.splitlines():
+            line = line.strip()
+            if line.startswith("#") and not re.fullmatch(r"# [\w .,:+/-]+", line):
+                bad.append(line)
+            elif not line.startswith("#") and re.search(r"\s#", line):
+                bad.append(line)
+    assert not bad, "\n".join(bad)
+
+
+def test_help_examples_have_no_comments_and_no_command_is_without_one():
+    def walk(command=CLI, name="resurrector"):
+        children = getattr(command, "commands", {})
+        for sub, child in children.items():
+            yield from walk(child, f"{name} {sub}")
+        if not children and not command.hidden:
+            yield name, command
+    texts = {name: "\n".join([c.help or "", c.epilog or "", *(getattr(p, "help", None) or "" for p in c.params)])
+             for name, c in walk()}
+    assert len(texts) > 30
+    assert not [line for t in texts.values() for line in t.splitlines() if re.search(r"resurrector .*\s#", line)]
+    # "Every command has --help with its options and examples" (README).
+    assert not [name for name, t in texts.items() if not re.search(rf"{name}\b(?! --help)|e\.g\. ", t)]
+
+
 def _doc_commands():
     for path in DOCS:
         for block in re.findall(r"^[ ]*```(?:bash|sh|shell)\n(.*?)^[ ]*```", path.read_text(encoding="utf-8"), re.M | re.S):
@@ -125,3 +160,40 @@ def test_the_help_pages_python_runs_as_pasted(tmp_path, monkeypatch):
         exec(compile(snippet, "Help.tsx", "exec"), names)  # noqa: S102
     assert names["df"].height
     assert (tmp_path / "out").is_dir()
+
+
+def test_the_cells_have_one_name_everywhere():
+    """The buttons that add a cell, the README's table and the Help page's."""
+    src = REPO / "resurrector" / "dashboard" / "app" / "src" / "notebook"
+    workspace = (src / "NotebookWorkspace.tsx").read_text(encoding="utf-8")
+    block = workspace[workspace.index("const SUGGESTIONS"):]
+    buttons = re.findall(r"label: '([^']+)'", block[:block.index("\n]")])
+    help_page = (src / "pages" / "HelpPage.tsx").read_text(encoding="utf-8")
+    tour = help_page[help_page.index('id="tour"'):]
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    table = readme[readme.index("| Cell | What it shows |"):]
+    assert len(buttons) == 10
+    assert buttons == re.findall(r"^\s+\['([^']+)', '", tour[:tour.index("].map(")], re.M)
+    assert buttons == re.findall(r"^\| \*\*([^*]+)\*\* \|", table[:table.index("\n\n")], re.M)
+
+
+def test_everything_the_package_exports_says_what_it_does():
+    """help(bf) and an editor's hover text: 16 members had nothing."""
+    import inspect
+
+    import resurrector
+
+    silent = []
+    for name in resurrector.__all__:
+        thing = getattr(resurrector, name)
+        if inspect.isroutine(thing) or inspect.isclass(thing):
+            silent += [name] * (not inspect.getdoc(thing))
+        for member in dir(thing) if inspect.isclass(thing) else ():
+            if member.startswith("_") or not any(
+                    member in vars(c) and c.__module__.startswith("resurrector") for c in thing.__mro__):
+                continue
+            raw = inspect.getattr_static(thing, member)
+            if (isinstance(raw, property) or callable(getattr(thing, member))) and not (
+                    raw.__doc__ or getattr(getattr(thing, member), "__doc__", "") or "").strip():
+                silent.append(f"{name}.{member}")
+    assert not silent

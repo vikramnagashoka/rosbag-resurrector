@@ -32,7 +32,7 @@ import struct
 from typing import Callable
 
 from resurrector.ingest.ros2msg import (
-    _BUILTIN_TYPES, _PRIMITIVES, CDRDecodeError, MAX_ARRAY_LEN, UnsupportedSchema, _Field,
+    _PRIMITIVES, CDRDecodeError, MAX_ARRAY_LEN, UnsupportedSchema, _Field,
     normalize_type_name, parse_definitions,
 )
 
@@ -65,12 +65,12 @@ def to_ros2(type_name: str, definition: bytes) -> tuple[str, bytes, Transcoder]:
         try:
             hit = _translate(type_name, definition.decode("utf-8", "replace"))
         except UnsupportedSchema as exc:
-            hit = exc
+            hit = exc.fresh()
         except RecursionError:
             hit = UnsupportedSchema(f"{type_name} contains itself")
         _cache[key] = hit
     if isinstance(hit, UnsupportedSchema):
-        raise hit
+        raise hit.fresh()
     return hit
 
 

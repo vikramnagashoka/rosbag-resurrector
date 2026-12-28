@@ -218,6 +218,13 @@ def test_a_window_inside_the_bag_doesnt_warn(bf, caplog):
     assert caplog.text == ""
 
 
+def test_a_start_that_counts_from_the_end_warns(bf, caplog):
+    # Would catch: time_slice(-1), meant as the last second, giving the whole bag without a word.
+    with caplog.at_level(logging.WARNING, "resurrector"):
+        assert bf.time_slice(-1).message_count == bf.message_count
+    assert "is the whole bag: times count from its start. This bag runs from 0 to 4.995 s" in caplog.text
+
+
 def test_an_empty_slice_exports_nothing_and_says_so(bf, tmp_path):
     with pytest.raises(EmptyExportError):
         bf.time_slice(100, 200).export(["/imu/data"], output=str(tmp_path / "out"))

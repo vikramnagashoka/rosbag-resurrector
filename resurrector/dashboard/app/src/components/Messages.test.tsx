@@ -45,3 +45,14 @@ it('a topic with numbers and text offers the text under its plot', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Show the messages (msg: text)' }))
   expect(await screen.findByText('line 0')).toBeTruthy()
 })
+
+it('shows the integers a JS number would round as the bag has them', async () => {
+  // Would catch: 9.007e+15 on every row of a counter beside a text field.
+  vi.spyOn(api, 'getTopicData').mockResolvedValue({
+    topic: '/count', total: 2, downsampled: false, columns: ['timestamp_ns', 'name', 'data'],
+    data: [{ timestamp_ns: 1, name: 'a', data: 9007199254740992 }, { timestamp_ns: 2, name: 'b', data: 9007199254740992 }],
+    exact: { data: ['9007199254740992', '9007199254740993'] }, t_sec: [0, 0.1],
+  })
+  render(<Messages bagId={1} topic="/count" />)
+  expect((await screen.findByText('b')).closest('tr')?.textContent).toBe('0.100sb9007199254740993')
+})

@@ -306,9 +306,14 @@ jobs:
           python-version: "3.12"
 
       - name: Compile-check all Python files
-        # Lightweight syntax-error catcher. Ruff/mypy are too noisy on
-        # the existing codebase — adding them is a v0.5+ task.
         run: python -m compileall resurrector tests
+
+      - name: Undefined names, unused imports and variables
+        # The rules are in pyproject.toml. Pinned, so a new release of ruff
+        # doesn't fail a PR that changed nothing.
+        run: |
+          pip install ruff==0.17.8
+          ruff check
 
   e2e:
     # Playwright-driven browser tests against a hermetic dashboard.

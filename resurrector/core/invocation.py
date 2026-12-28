@@ -30,6 +30,7 @@ the way this copy was installed (:func:`install_kind`).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
@@ -72,6 +73,25 @@ def self_script() -> Path | None:
 def _package_root() -> Path:
     """The folder holding the ``resurrector`` package (site-packages, or a source checkout)."""
     return Path(__file__).resolve().parents[2]
+
+
+@lru_cache(maxsize=None)
+def code_version() -> str:
+    """What a stored result says it was made by: a kept health score or bag
+    summary of another version is worked out again.
+
+    The version number, and in a source checkout a hash of the code that makes
+    them too: there it changes under one number."""
+    from resurrector import __version__
+
+    root = _package_root()
+    if not (root / "pyproject.toml").is_file():
+        return __version__
+    code = hashlib.sha256()
+    for name in ("agent/tools.py", "core/bag_frame.py", "ingest/fast_mcap.py", "ingest/health_check.py",
+                 "ingest/parser.py"):
+        code.update((root / "resurrector" / name).read_bytes())
+    return f"{__version__}+{code.hexdigest()[:8]}"
 
 
 def _frozen_executable() -> Path:
@@ -173,6 +193,12 @@ def _ps_quote(s: str) -> str:
     return "'" + s + "'"
 
 
+def env_setting(name: str, value: str) -> str:
+    """One environment variable as this machine's shell sets it: ``VAR=value``
+    in front of a command, or ``$env:VAR='value'`` on a line before it."""
+    return f"$env:{name}={_ps_quote(value)}" if WINDOWS else f"{name}={shlex.quote(value)}"
+
+
 def shell_line(argv: list[str], env: dict[str, str] | None = None) -> str:
     """``argv`` (and ``env``) as one line to paste into a terminal.
 
@@ -184,12 +210,12 @@ def shell_line(argv: list[str], env: dict[str, str] | None = None) -> str:
     """
     env = env or {}
     if WINDOWS:
-        sets = "".join(f"$env:{k}={_ps_quote(v)}; " for k, v in env.items())
+        sets = "".join(env_setting(k, v) + "; " for k, v in env.items())
         head = "& " + _ps_quote(argv[0])
         if len(argv) == 1:
             return sets + head
         return sets + head + " --% " + subprocess.list2cmdline(argv[1:])
-    return " ".join([f"{k}={shlex.quote(v)}" for k, v in env.items()] + [shlex.quote(a) for a in argv])
+    return " ".join([env_setting(k, v) for k, v in env.items()] + [shlex.quote(a) for a in argv])
 
 
 def command_line(*args: str | Path) -> str:

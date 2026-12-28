@@ -255,11 +255,12 @@ def test_the_index_is_open_only_to_write_a_bag(tmp_dir):
     found = {s.path.name: s for s in scan_dir(tmp_dir)}
     with pytest.raises(Exception):
         index_bag(open_index, found["damaged.mcap"])
-    assert not opened
+    assert len(opened) == 1  # after reading it: an earlier score of it goes
     bag_id, report = index_bag(open_index, found["good.mcap"])
-    assert len(opened) == 1
-    with pytest.raises(Exception, match="(?i)closed"):
-        opened[0].conn.execute("SELECT 1")
+    assert len(opened) == 2
+    for index in opened:
+        with pytest.raises(Exception, match="(?i)closed"):
+            index.conn.execute("SELECT 1")
     again = BagIndex(tmp_dir / "idx.db")
     assert again.get_bag(bag_id)["health_score"] == report.score
     again.close()

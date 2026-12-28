@@ -16,7 +16,6 @@ the exact value the eager engine would have selected.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -207,9 +206,8 @@ def out_of_order_within_topic(out_dir: Path) -> SyncFixture:
 def bursty_fast(out_dir: Path) -> SyncFixture:
     """IMU produces 10K samples in a 100 ms burst centered on anchor.
 
-    Anchor at t=250ms, burst from 200-300ms. With tolerance >= 100ms,
-    every burst sample falls in the lookahead window [150, 350ms],
-    which is the scenario the bounded buffer is designed to detect.
+    Anchor at t=250ms, burst from 200-300ms: with tolerance >= 100ms every
+    burst sample could match the one row.
     """
     joint = [BASE_TIME_NS + int(250 * 1e6)]  # one anchor at 250 ms
     burst_start_ns = BASE_TIME_NS + int(200 * 1e6)

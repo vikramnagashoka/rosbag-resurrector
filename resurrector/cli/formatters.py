@@ -6,13 +6,12 @@ from typing import Any
 
 from rich.markup import escape
 from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
-from resurrector.cli.console import Console
-from resurrector.core.bag_diff import BagDiff
-from resurrector.core.bag_text import short_names
+from resurrector.cli.console import Console, Table
+from resurrector.core.bag_diff import RATE_CHANGE, BagDiff
+from resurrector.core.bag_text import length_text, rate_text, rates_apart, short_names
 from resurrector.ingest.health_check import BagHealthReport, HealthIssue, Severity, TopicHealth
 from resurrector.ingest.parser import BagMetadata
 
@@ -28,8 +27,10 @@ def format_size(size_bytes: int) -> str:
     return f"{size_bytes:.1f} PB"
 
 
-def health_badge(score: int) -> Text:
+def health_badge(score: int | None) -> Text:
     """Create a colored health score badge."""
+    if score is None:
+        return Text(" ? ", style="bold white on red")
     if score >= 90:
         return Text(f" {score}/100 ", style="bold white on green")
     elif score >= 70:
@@ -70,7 +71,7 @@ def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: in
     console.print(panel(
         f"[bold]{escape(name or metadata.path.name)}[/bold]\n"
         f"Health: {_score_text(health.score)} | "
-        f"Duration: [cyan]{metadata.duration_sec:.1f}s[/cyan] | "
+        f"Duration: [cyan]{length_text(metadata.duration_sec)}[/cyan] | "
         f"Size: [cyan]{format_size(file_size)}[/cyan] | "
         f"Topics: [cyan]{len(metadata.topics)}[/cyan] | "
         f"Messages: [cyan]{metadata.message_count:,}[/cyan]",
@@ -80,19 +81,19 @@ def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: in
     # Topics table
     table = Table(title="Topics", show_header=True, header_style="bold")
     # A narrow terminal wraps the names; the numbers and the score never shrink.
-    table.add_column("Topic", style="cyan", overflow="fold")
-    table.add_column("Type", style="dim", overflow="fold")
+    table.add_column("Topic", style="cyan")
+    table.add_column("Type", style="dim")
     table.add_column("Count", justify="right", no_wrap=True)
     table.add_column("Freq (Hz)", justify="right", no_wrap=True)
     table.add_column("Health", justify="center", no_wrap=True)
 
     for topic in metadata.topics:
-        freq = f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
+        freq = rate_text(topic.frequency_hz) if topic.frequency_hz else "?"
         th = health.topic_scores.get(topic.name)
         health_str = topic_health_icon(th)
         table.add_row(
             escape(topic.name),
-            escape(topic.message_type),
+            escape(topic.types),
             f"{topic.message_count:,}",
             freq,
             health_str,
@@ -138,7 +139,7 @@ def print_health_report(health: BagHealthReport, bag_name: str):
     # Per-topic breakdown
     console.print()
     topic_table = Table(title="Per-Topic Scores", show_header=True, header_style="bold")
-    topic_table.add_column("Topic", style="cyan", overflow="fold")
+    topic_table.add_column("Topic", style="cyan")
     topic_table.add_column("Score", justify="center", no_wrap=True)
     topic_table.add_column("Issues", justify="right", no_wrap=True)
 
@@ -156,8 +157,8 @@ def _print_issues(issues: list[HealthIssue]):
     """One row per topic and check. Times are from the bag's start."""
     table = Table(title="Issues", show_header=True, header_style="bold")
     table.add_column("Severity", justify="center", no_wrap=True)
-    table.add_column("Topic", style="cyan", overflow="fold", ratio=2)
-    table.add_column("What was found", overflow="fold", ratio=3)
+    table.add_column("Topic", style="cyan", ratio=2)
+    table.add_column("What was found", ratio=3)
 
     for issue in issues:
         table.add_row(
@@ -175,7 +176,7 @@ def print_bag_list(bags: list[dict[str, Any]]):
     A terminal gets the shortest name that tells each bag apart from the
     others; a pipe gets full paths. A bag whose file is gone (``missing``) or
     isn't the one that was scanned (``changed``) shows that instead of the
-    score it had.
+    score it had, and part of a recording (``missing_part``) shows it beside.
     """
     if not bags:
         console.print("[dim]No bags found.[/dim]")
@@ -183,22 +184,24 @@ def print_bag_list(bags: list[dict[str, Any]]):
 
     table = Table(title="Indexed Bags", show_header=True, header_style="bold")
     table.add_column("ID", justify="right", style="dim", no_wrap=True)
-    table.add_column("Path", style="cyan", overflow="fold")
+    table.add_column("Path", style="cyan")
     table.add_column("Duration", justify="right", no_wrap=True)
     table.add_column("Size", justify="right", no_wrap=True)
     table.add_column("Topics", justify="right", no_wrap=True)
     table.add_column("Health", justify="center", no_wrap=True)
-    table.add_column("Tags", style="dim", overflow="fold")
+    table.add_column("Tags", style="dim")
 
     names = short_names(b["path"] for b in bags) if console.to_terminal else {}
     for bag in bags:
         score = bag.get("health_score")
         health = _score_text(score) if score is not None and score >= 0 else (
             "[red]damaged[/red]" if bag.get("damage") else "[dim]?[/dim]")
+        if bag.get("missing_part"):
+            health += " [red]incomplete[/red]"
         table.add_row(
             str(bag["id"]),
             escape(names.get(bag["path"], bag["path"])),
-            f"{bag['duration_sec']:.1f}s" if bag.get("duration_sec") else "?",
+            length_text(bag['duration_sec']) if bag.get("duration_sec") else "?",
             format_size(bag.get("size_bytes") or 0),
             str(len(bag.get("topics", []))),
             "[red]missing[/red]" if bag.get("missing") else "[yellow]changed[/yellow]" if bag.get("changed") else health,
@@ -214,26 +217,27 @@ def print_diff(meta1: BagMetadata, meta2: BagMetadata, diff: BagDiff):
     name1, name2 = (escape(names[str(m.path)]) for m in (meta1, meta2))
     table = Table(title="Bag Comparison", show_header=True, header_style="bold")
     table.add_column("Property", style="bold", no_wrap=True)
-    table.add_column(name1, style="cyan", overflow="fold")
-    table.add_column(name2, style="green", overflow="fold")
+    table.add_column(name1, style="cyan")
+    table.add_column(name2, style="green")
 
-    table.add_row("Duration", f"{meta1.duration_sec:.1f}s", f"{meta2.duration_sec:.1f}s")
+    table.add_row("Duration", length_text(meta1.duration_sec), length_text(meta2.duration_sec))
     table.add_row("Messages", f"{meta1.message_count:,}", f"{meta2.message_count:,}")
     table.add_row("Topics", str(len(meta1.topics)), str(len(meta2.topics)))
 
     console.print(table)
 
-    counts1 = {t.name: t.message_count for t in meta1.topics}
-    counts2 = {t.name: t.message_count for t in meta2.topics}
-    shared = sorted(set(counts1) & set(counts2))
-    if shared:
+    if shared := diff.shared_topics:
         console.print(f"\n[bold]Shared topics ({len(shared)}):[/bold]")
         topic_table = Table(show_header=True, header_style="bold")
-        topic_table.add_column("Topic", style="cyan", overflow="fold")
-        topic_table.add_column(f"Count ({name1})", justify="right", overflow="fold")
-        topic_table.add_column(f"Count ({name2})", justify="right", overflow="fold")
-        for name in shared:
-            topic_table.add_row(escape(name), f"{counts1[name]:,}", f"{counts2[name]:,}")
+        topic_table.add_column("Topic", style="cyan")
+        topic_table.add_column(f"Count ({name1})", justify="right")
+        topic_table.add_column(f"Count ({name2})", justify="right")
+        topic_table.add_column(f"Hz ({name1})", justify="right")
+        topic_table.add_column(f"Hz ({name2})", justify="right")
+        for t in shared:
+            a, b = t.rate_a_hz, t.rate_b_hz
+            rates = rates_apart(a, b) if a and b and a != b else ("-" if r is None else rate_text(r) for r in (a, b))
+            topic_table.add_row(escape(t.topic), f"{t.count_a:,}", f"{t.count_b:,}", *rates)
         console.print(topic_table)
 
     for name, only in ((name1, diff.topics_removed), (name2, diff.topics_added)):
@@ -244,7 +248,8 @@ def print_diff(meta1: BagMetadata, meta2: BagMetadata, diff: BagDiff):
         for c in diff.topic_changes:
             console.print(f"  [cyan]{escape(c.topic)}[/cyan]  {escape(c.detail)}", highlight=False)
     if not diff.has_changes:
-        console.print("\n[green]No changes: the same topics, types, rates and message counts.[/green]")
+        console.print("\n[green]No changes: the same topics, types and message counts, "
+                      f"and rates less than {RATE_CHANGE:.0%} apart.[/green]")
 
 
 def _score_text(score: int | None) -> str:

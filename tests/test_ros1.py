@@ -14,7 +14,6 @@ import struct
 import subprocess
 
 import numpy as np
-import polars as pl
 import pytest
 from mcap.writer import Writer
 

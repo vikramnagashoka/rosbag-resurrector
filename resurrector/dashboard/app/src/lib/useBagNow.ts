@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react'
 import { api, Bag, bagState } from '../api'
+import { useOnReturn } from './useOnReturn'
 
 const REST_MS = 300
 const PAUSE_MS = 5000
@@ -36,15 +37,8 @@ export function useBagNow(bags: Bag[], onOther: () => void, at?: number | null):
   }, [])
   const ask = useCallback(() => look(PAUSE_MS), [look])
 
-  useEffect(() => {
-    window.addEventListener('focus', ask)
-    document.addEventListener('visibilitychange', ask)
-    return () => {
-      window.removeEventListener('focus', ask)
-      document.removeEventListener('visibilitychange', ask)
-      window.clearTimeout(next.current)
-    }
-  }, [ask])
+  useOnReturn(ask)
+  useEffect(() => () => window.clearTimeout(next.current), [])
 
   useEffect(() => {
     if (at == null) return

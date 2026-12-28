@@ -17,7 +17,10 @@ const GIZMO = {
   topic: '/gizmo',
   message_type: 'acme_msgs/msg/Gizmo',
   reason: 'the bag has only a ros2idl definition of it',
+  loadable: true,
+  damaged: false,
 }
+const LOST = { ...GIZMO, message_type: 'unknown', reason: 'its definition was in a damaged part of the bag', loadable: false, damaged: true }
 
 function renderNotice(over: Partial<React.ComponentProps<typeof DecoderNotice>> = {}) {
   const props = {
@@ -47,6 +50,24 @@ describe('DecoderNotice', () => {
     expect(screen.getByText('/gizmo')).toBeTruthy()
     expect(screen.getByText('acme_msgs/msg/Gizmo')).toBeTruthy()
     expect(screen.getByText(GIZMO.reason)).toBeTruthy()
+  })
+
+  it('asks for a copy of the bag, not for definitions, where a damaged part had them', () => {
+    // Would catch: "Point it at a folder of .msg files" for a type nobody can name.
+    renderNotice({ topics: [LOST] })
+    expect(screen.getByText(LOST.reason)).toBeTruthy()
+    expect(screen.getByText(/^Copy the bag again/).textContent).toMatch(/no definitions can help with that/)
+    expect(screen.queryByLabelText('Folder of .msg files')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Hide' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Why?' }))
+    expect(screen.getByText(LOST.reason)).toBeTruthy()
+    cleanup()
+    renderNotice({ topics: [{ ...LOST, damaged: false }] })
+    expect(screen.queryByText(/Copy the bag again/)).toBeNull()
+    cleanup()
+    renderNotice({ topics: [GIZMO, LOST] })
+    expect(screen.getByText(/^Copy the bag again/)).toBeTruthy()
+    expect(screen.getByLabelText('Folder of .msg files')).toBeTruthy()
   })
 
   it('folds to one line after Health only, for this bag, until it is reopened', () => {
@@ -166,8 +187,8 @@ it("a cell's topic list shows the cell's topic, though the bag can't offer it", 
   vi.spyOn(api, 'getTopicSeries').mockRejectedValue(new Error('no decoder for /gizmo'))
   render(
     <CellFeed
-      cells={[{ id: 'a', type: 'plot', topic: '/gizmo' }]} bagId={1} allBags={[]} plottableTopics={['/widget']}
-      imageTopics={[]} pointcloudTopics={[]} messageCountFor={() => 0} sceneTimeNs={0} runtime={{}} cursorFor={() => null}
+      cells={[{ id: 'a', type: 'plot', topic: '/gizmo' }]} bagId={1} allBags={[]} syncableTopics={[]} plottableTopics={['/widget']}
+      imageTopics={[]} pointcloudTopics={[]} messageCountFor={() => 0} sceneAtSec={0} runtime={{}} cursorFor={() => null}
       onDelete={() => {}} onRuntime={() => {}} onPatchCell={() => {}} onCursor={() => {}} onToggleLink={() => {}}
       onOpenFrame={() => {}} onPlot={() => {}} onOtherFile={() => {}}
     />,

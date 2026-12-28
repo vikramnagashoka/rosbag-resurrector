@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import VirtualizedBagList from '../components/VirtualizedBagList'
 import { InstallBanner, useCapabilities } from '../components/InstallBanner'
 import ScanErrors from '../components/ScanErrors'
 import ScanProgress from '../components/ScanProgress'
-import { api, Bag } from '../api'
+import { api } from '../api'
+import { useLibrary } from '../lib/useBags'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
 import { useTitle } from '../lib/useTitle'
@@ -17,47 +18,18 @@ const CLASSIC_SCAN_ERRORS_STYLE: React.CSSProperties = {
 
 export default function Library() {
   useTitle('Library')
-  const [bags, setBags] = useState<Bag[]>([])
-  const [search, setSearch] = useState('')
-  const [searched, setSearched] = useState('')  // what the list below is filtered by
-  const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const { bags, searched, asked, loading, problem, search, setSearch, find, showAll, refresh } = useLibrary()
   const [scanPath, setScanPath] = useState('')
   const [makingDemo, setMakingDemo] = useState(false)
   // Header scan form is collapsed by default once any bags exist —
   // it'd be loud to show a permanent input above the list. The
   // empty state already exposes the same form prominently.
   const [showHeaderScan, setShowHeaderScan] = useState(false)
-  const { scan, stop, job, stopping, scanning: scanRuns, line: scanMsg, errors: scanErrors, damaged } = useScan(() => {
-    setSearch('')  // the list shows every bag again, the new ones too
-    return fetchBags()
-  }, () => api.listBags(searched ? { search: searched } : undefined).then(setBags, () => {}))
-  const removeBag = useRemoveBag(() => fetchBags(searched || undefined))
+  const { scan, stop, job, stopping, scanning: scanRuns, line: scanMsg, errors: scanErrors, damaged } = useScan(showAll, refresh)
+  const removeBag = useRemoveBag(refresh)
   const scanning = scanRuns || makingDemo
   const caps = useCapabilities()
   const toast = useErrorToast()
-
-  useEffect(() => {
-    fetchBags()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  async function fetchBags(query?: string) {
-    setLoading(true)
-    try {
-      setBags(await api.listBags(query ? { search: query } : undefined))
-      setSearched(query ?? '')
-      setLoadError(null)
-    } catch (e) {
-      setLoadError(e instanceof Error ? e.message : String(e))
-    }
-    setLoading(false)
-  }
-
-  function handleSearch(e: React.FormEvent) {
-    e.preventDefault()
-    fetchBags(search.trim() || undefined)
-  }
 
   async function handleScan(e: React.FormEvent) {
     e.preventDefault()
@@ -79,7 +51,7 @@ export default function Library() {
     )
     if (r) {
       toast.push('info', `Generated demo bag at ${r.path}`)
-      await fetchBags()
+      showAll()
     }
     setMakingDemo(false)
   }
@@ -113,7 +85,7 @@ export default function Library() {
           >
             {showHeaderScan ? '✕ Close scan' : '+ Scan folder'}
           </button>
-          <form onSubmit={handleSearch} style={{ display: 'flex', gap: '8px', minWidth: 0 }}>
+          <form onSubmit={e => { e.preventDefault(); find() }} style={{ display: 'flex', gap: '8px', minWidth: 0 }}>
             <input
               type="text"
               value={search}
@@ -254,24 +226,28 @@ export default function Library() {
       )}
 
       {/* A filter the server can't read, with the last list still there. */}
-      {loadError && bags.length > 0 && <p role="alert" style={{ color: '#ffa198', marginBottom: 12 }}>{loadError}</p>}
+      {problem && <p role="alert" style={{ color: '#ffa198', marginBottom: 12, overflowWrap: 'anywhere' }}>{problem}</p>}
 
-      {loading ? (
+      {bags.length > 0 ? (
+        // v0.6.0 (C.7): VirtualizedBagList renders all bags inline below
+        // its threshold (~100), virtualizes above. Library scrolls
+        // smoothly past thousands of indexed bags without re-rendering
+        // every row.
+        <VirtualizedBagList bags={bags} onRemove={removeBag} />
+      ) : loading ? (
         <p style={{ color: '#8b949e' }}>Loading...</p>
-      ) : loadError && bags.length === 0 ? (
-        <p role="alert" style={{ color: '#ffa198' }}>Couldn't read the library. {loadError}</p>
-      ) : bags.length === 0 && searched ? (
+      ) : asked ? (
         <p style={{ color: '#8b949e' }}>
-          No bags match “{searched}”.{' '}
+          {!problem && `No bags match “${searched}”. `}
           <button
             type="button"
-            onClick={() => { setSearch(''); fetchBags() }}
+            onClick={showAll}
             style={{ background: 'none', border: 'none', padding: 0, color: '#58a6ff', cursor: 'pointer', font: 'inherit' }}
           >
             Show all bags
           </button>
         </p>
-      ) : bags.length === 0 ? (
+      ) : !problem && (
         <div
           style={{
             background: '#161b22',
@@ -350,12 +326,6 @@ export default function Library() {
             </button>
           </div>
         </div>
-      ) : (
-        // v0.6.0 (C.7): VirtualizedBagList renders all bags inline below
-        // its threshold (~100), virtualizes above. Library scrolls
-        // smoothly past thousands of indexed bags without re-rendering
-        // every row.
-        <VirtualizedBagList bags={bags} onRemove={removeBag} />
       )}
     </div>
   )

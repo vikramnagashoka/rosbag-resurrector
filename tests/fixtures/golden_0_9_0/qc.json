@@ -31,13 +31,6 @@
           "message": "Gap of 633.3ms detected (~18 missing messages)"
         },
         {
-          "severity": "warning",
-          "code": "time_gaps",
-          "bag": "<BAGS>/b.mcap",
-          "topic": "/lidar/scan",
-          "message": "Gap of 400.0ms detected (~3 missing messages)"
-        },
-        {
           "severity": "error",
           "code": "time_gaps",
           "bag": "<BAGS>/b.mcap",
@@ -50,6 +43,13 @@
           "bag": "<BAGS>/b.mcap",
           "topic": "/lidar/scan",
           "message": "About 8 of 20 messages missing (40.0%), in 1 short drop and 2 gaps. Typical interval: 100.0ms"
+        },
+        {
+          "severity": "warning",
+          "code": "time_gaps",
+          "bag": "<BAGS>/b.mcap",
+          "topic": "/lidar/scan",
+          "message": "Gap of 400.0ms detected (~3 missing messages)"
         },
         {
           "severity": "info",

@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformPreviewResponse } from '../../api'
 import { useBagFile } from '../../lib/bagFile'
-import { count, fmtSec, fmtValue, noMessages } from '../../lib/format'
+import { cellText, count, fmtTimes, noMessages, scalarText } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
 import Messages from '../../components/Messages'
+import Notes from '../../components/Notes'
 import { isMac } from '../CopyCommand'
 import LineChart from './LineChart'
 
@@ -120,6 +121,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
   const lines = useMemo(() => (resp ? [{ ...resultLine(resp), color: QUERY_COLOR }] : []), [resp])
   const hasValues = lines.some(l => l.v.some(v => v !== null))
   const head = resp?.head ?? []
+  const headTimes = fmtTimes(head.map(row => row.t_sec), 4)
 
   if (bagId == null || !topic) return <div className="nb-cell-loading">No topic selected.</div>
 
@@ -164,7 +166,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
       {resp && !error && resp.scalar !== undefined && (
         <div className="nb-query-out">
           <div className="nb-query-scalar">
-            {typeof resp.scalar === 'number' ? fmtValue(resp.scalar) : String(resp.scalar ?? 'no value')}
+            {scalarText(resp)}
             <span className="nb-plot-meta">one value for {resp.total === 1 ? 'the one message' : `all ${count(resp.total, 'message')}`}</span>
           </div>
         </div>
@@ -186,8 +188,8 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
                 <tbody>
                   {head.map((row, i) => (
                     <tr key={i}>
-                      <td>{fmtSec(row.t_sec, 0.01)}</td>
-                      <td>{typeof row[resp.label] === 'number' ? String(row[resp.label]) : '—'}</td>
+                      <td>{headTimes[i]}</td>
+                      <td>{cellText(row[resp.label], resp.exact?.[resp.label]?.[i])}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -197,6 +199,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
           )}
         </div>
       )}
+      {!error && <Notes notes={resp?.notes} />}
     </div>
   )
 }

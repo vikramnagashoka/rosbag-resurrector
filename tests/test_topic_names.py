@@ -167,3 +167,44 @@ def test_agent_sync_topics_says_which_prefix_is_whose(clash_bag, tmp_path, monke
     r = tools.call("sync_topics", {"bag": str(clash_bag), "topics": ["/a_b", "/a/b"], "tolerance_ms": 1}, ctx)
     assert r["column_prefixes"] == {"/a_b": "a_b_2__", "/a/b": "a_b__"}, json.dumps(r)
     assert r["match_rate"] == {"a_b": 1.0, "a_b_2": 0.6} and r["rows"] == 100
+
+
+@pytest.mark.parametrize("command", [
+    ("export", "{bag}", "-o", "{out}", "--topics"), ("bridge", "playback", "{bag}", "--no-browser", "--topic"),
+    ("tool", "export", "--bag", "{bag}", "--topics"), ("tool", "health_check", "--bag", "{bag}", "--topics"),
+    ("tool", "sync_topics", "--bag", "{bag}", "--topics"), ("tool", "read_series", "--bag", "{bag}", "--fields", "x", "--topic")],
+    ids=lambda c: " ".join(w for w in c if "{" not in w and w[0] != "-"))
+def test_topics_joined_with_commas(tmp_path, monkeypatch, command):
+    """Would catch: "Pass at least two different topics" for `--topics /imu/data,/joint_states`, and a name that isn't
+    in the bag with no word about the comma."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+    from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    bag = generate_bag(tmp_path / "a.mcap", BagConfig(duration_sec=0.5))
+    note = "Give each topic on its own, not joined with commas."
+    for topics, said in (("/imu/data,/joint_states", True), ("/imu/data, /joint_states", True), ("/imu/data,/nope", False)):
+        words = [w.format(bag=bag, out=tmp_path / "out") for w in command]
+        r = CliRunner().invoke(app, [*words, topics], env={"COLUMNS": "2000"})
+        assert r.exit_code == 1 and topics in r.output, r.output
+        assert (note in r.output) is said
+
+
+def test_topics_joined_with_commas_in_python(tmp_path):
+    from resurrector import BagFrame
+    from resurrector.core.cross_bag import align_bags_by_offset
+    from resurrector.core.vision import no_image_topic
+    from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+    bag = BagFrame(generate_bag(tmp_path / "a.mcap", BagConfig(duration_sec=0.5)))
+    note = "Give each topic on its own, not joined with commas."
+    for topics, said in (("/imu/data,/joint_states", True), ("/imu/data,/nope", False)):
+        for read in (lambda: bag[topics], lambda: bag.sync([topics]), lambda: bag.export([topics], output=tmp_path / "o"),
+                     lambda: align_bags_by_offset([bag.path], topics)):
+            with pytest.raises((KeyError, ValueError)) as e:
+                read()
+            assert (note in str(e.value)) is said
+        assert (note in no_image_topic(bag, topics, [])) is said

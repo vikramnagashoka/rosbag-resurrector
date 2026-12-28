@@ -31,6 +31,7 @@ beforeEach(() => {
   ])
   compare.mockReset().mockImplementation(async body => ({
     topic: body.topic, bag_ids: body.bag_ids, labels: ['run_a/run', 'run_b/run'],
+    totals: [4, 2], downsampled: [false, false],
     series: [
       { data: { t: [0, 1, 2, 3], v: [1, null, 1, 1] }, 'stamp.sec': { t: [0, 1], v: [5, 6] } },
       { data: { t: [0, 1], v: [5, 6] } },
@@ -49,8 +50,8 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-const open = (Page: () => JSX.Element | null) => render(
-  <MemoryRouter><ErrorToastProvider><Page /></ErrorToastProvider></MemoryRouter>)
+const open = (Page: () => JSX.Element | null, address = '/') => render(
+  <MemoryRouter initialEntries={[address]}><ErrorToastProvider><Page /></ErrorToastProvider></MemoryRouter>)
 
 async function overlay() {
   open(CompareRuns)
@@ -59,6 +60,19 @@ async function overlay() {
   fireEvent.change(screen.getByLabelText('Topic'), { target: { value: '/signal' } })
 }
 const rows = () => screen.getAllByRole('row').slice(1).map(r => within(r).getAllByRole('cell').map(c => c.textContent))
+
+it('names the lines as the bags are, and tells the times of a short run apart', async () => {
+  // Would catch: Plotly reading a<b>.mcap as bold, and t=0.000s for every
+  // message of a run of 2 ms.
+  compare.mockImplementation(async body => ({
+    topic: body.topic, bag_ids: body.bag_ids, labels: ['a<b>', 'c&amp;d'], totals: [3, 2], downsampled: [false, false],
+    series: [{ data: { t: [0, 0.0004, 0.002], v: [1, 2, 3] } }, { data: { t: [0, 0.0004], v: [5, 6] } }],
+  }))
+  await overlay()
+  await screen.findByTestId('chart')
+  expect(plotted.data.map(d => d.name)).toEqual(['a&lt;b>', 'c&amp;amp;d'])
+  expect(plotted.data.map(d => /%\{x:\.(\d)f\}/.exec(d.hovertemplate)?.[1])).toEqual(['6', '6'])
+})
 
 it('draws each bag as its own line, with a gap where a value is missing', async () => {
   // Would catch: two bags called run.mcap drawn as one line, and a missing
@@ -170,4 +184,27 @@ it('a column the new recording hasn’t is not the one shown', async () => {
   fireEvent.change(screen.getByLabelText('Offset of run_b/run in seconds'), { target: { value: '1' } })
   fireEvent.click(screen.getByRole('button', { name: 'Apply offsets' }))
   await waitFor(() => expect(plotted.data.map(d => d.y)).toEqual([[5, 6], [5, 6]]))
+})
+
+it('both pages open on what their address says', async () => {
+  // Would catch: a reload or a copied address that starts over, and an old
+  // address, with a bag that's gone from the library, breaking the page or
+  // giving its offset to the next one.
+  open(CompareRuns, '/compare-runs?bags=2,99,1,x&topic=%2Fsignal&column=data&offsets=0,3,1.5')
+  await screen.findByTestId('chart')
+  expect(compare).toHaveBeenCalledWith(expect.objectContaining({ bag_ids: [2, 1], topic: '/signal', offsets_sec: [0, 1.5] }))
+  expect(screen.getByLabelText('Topic')).toHaveProperty('value', '/signal')
+  cleanup()
+  open(Compare, '/compare?first=2&second=99')
+  await waitFor(() => expect(screen.getByLabelText('First bag')).toHaveProperty('value', '2'))
+  expect(screen.getByLabelText('Second bag')).toHaveProperty('value', '')
+})
+
+it('says when the lines are not every message', async () => {
+  // Would catch: an overlay of 300,000 messages with no word that it's their
+  // lowest and highest values.
+  const every = compare.getMockImplementation()!
+  compare.mockImplementation(async body => ({ ...(await every(body)), totals: [300_000, 100], downsampled: [true, false] }))
+  await overlay()
+  expect(await screen.findByText(/^300,100 messages, drawn as \d+ points \(lows and highs\)$/)).toBeTruthy()
 })

@@ -50,7 +50,7 @@ class TestLttb:
             lttb([1, 2, 3], [1.0, 2.0], max_points=3)
 
     def test_rejects_tiny_max_points(self):
-        with pytest.raises(ValueError, match=">= 3"):
+        with pytest.raises(ValueError, match="3 or more, got 2"):
             lttb([1, 2, 3], [1.0, 2.0, 3.0], max_points=2)
 
     def test_handles_nan_values(self):

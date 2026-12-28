@@ -3,7 +3,7 @@
 Commands that read message fields (``export``, ``dataset export``,
 ``bridge playback``) stop before reading. With a terminal, the user
 chooses: load decoders from a path on their machine, go on without those
-topics (the health checks still cover them), or stop. Without one (CI, a
+topics, or stop. Without one (CI, a
 pipe, the dashboard's bridge subprocess) the command exits with the
 flags that answer the question up front, so it never waits for input
 nobody will type.
@@ -20,12 +20,11 @@ from pathlib import Path
 from typing import Optional
 
 import typer
-from resurrector.cli.console import Console
+from resurrector.cli.console import Console, Table
 from rich.markup import escape as rich_escape
 from rich.prompt import Prompt
-from rich.table import Table
 
-from resurrector.core.exceptions import UndecodableTopic
+from resurrector.core.exceptions import COPY_AGAIN, UndecodableTopic, anchor_problem, went_without
 from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders
 
 console = Console()
@@ -59,7 +58,7 @@ def load_paths(paths: Optional[list[Path]]) -> None:
         console.print(f"[dim]Loaded {_count(len(types), 'message type')} from {rich_escape(str(p))}[/dim]")
 
 
-def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
+def ask(problems: list[UndecodableTopic], *, can_skip: bool = True, other_anchor: str = "") -> str:
     """Show what can't be decoded and ask what to do.
 
     Returns :data:`RETRY` after loading decoders from a path (the caller
@@ -67,10 +66,15 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
     :data:`SKIP` when the user chose to go on without these topics. Exits
     1 when the user stops, and when there's no terminal to ask in or
     nothing to choose. Loading is only offered when a definition could help.
+    With ``other_anchor``, how to choose another one, the problem is the
+    sync's anchor, which can't be left out.
     """
-    loadable = _loadable(problems)
+    loadable, damaged = _loadable(problems), any(t.damaged for t in problems)
+    can_skip = can_skip and not other_anchor
     if not _interactive() or not (loadable or can_skip):
-        _print_problems(problems, err_console)
+        _print_problems(problems, err_console, other_anchor)
+        if damaged:
+            err_console.print(COPY_AGAIN)
         if loadable:
             err_console.print(
                 f"Pass --decoders PATH (a folder of .msg files, or a Python file that calls "
@@ -80,12 +84,15 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
             err_console.print(f"Pass --skip-undecodable to go on without {_them(problems)}.")
         raise typer.Exit(1)
 
-    _print_problems(problems, console)
+    _print_problems(problems, console, other_anchor)
+    if damaged:
+        console.print(COPY_AGAIN)
     options = []
     if loadable:
         options.append((RETRY, "Load decoders from a path (a folder of .msg files, or a Python file)"))
     if can_skip:
-        options.append((SKIP, f"Go on without {_them(problems)}; the health checks still cover {_them(problems)}"))
+        covered = "" if damaged else f"; the health checks still cover {_them(problems)}"
+        options.append((SKIP, f"Go on without {_them(problems)}{covered}"))
     options.append(("stop", "Stop"))
     console.print("\nThe built-in decoders can't read these message types. Choose:")
     for key, (_, text) in enumerate(options, 1):
@@ -133,21 +140,17 @@ def own_note(module: str = "bag_frame", starts: str = "Left out ") -> Iterator[N
 
 
 def left_out_note(problems: list[UndecodableTopic]) -> None:
-    names = ", ".join(t.topic for t in problems)
-    console.print(
-        f"[yellow]Left out {rich_escape(names)}: the message type can't be decoded. "
-        f"The health checks still cover {_them(problems)}.[/yellow]"
-    )
+    console.print(f"[yellow]{rich_escape(went_without(problems))}[/yellow]")
 
 
-def info_note(problems: list[UndecodableTopic]) -> None:
-    """The footnote ``info`` and ``quicklook`` print under the topic table."""
+def info_note(problems: list[UndecodableTopic], judged: bool = True) -> None:
+    """The footnote ``info`` and ``quicklook`` print under the topic table. ``judged``: the bag has a health score."""
     if not problems:
         return
     console.print(
         f"[yellow]{_count(len(problems), 'topic')} can't be decoded, so exports and "
-        f"plots can't read {'its' if len(problems) == 1 else 'their'} fields "
-        f"(health still covers {_them(problems)}):[/yellow]"
+        f"plots can't read {'its' if len(problems) == 1 else 'their'} fields"
+        f"{f' (health still covers {_them(problems)})' * judged}:[/yellow]"
     )
     for t in problems:
         console.print(f"  [cyan]{rich_escape(t.topic)}[/cyan]  {rich_escape(t.message_type)}: {rich_escape(t.reason)}")
@@ -161,7 +164,11 @@ def _loadable(problems: list[UndecodableTopic]) -> bool:
     return any(t.loadable for t in problems)
 
 
-def _print_problems(problems: list[UndecodableTopic], out: Console) -> None:
+def _print_problems(problems: list[UndecodableTopic], out: Console, other_anchor: str = "") -> None:
+    if other_anchor:
+        for t in problems:
+            out.print(f"[bold yellow]{rich_escape(anchor_problem(t))}[/bold yellow] {rich_escape(other_anchor)}", soft_wrap=True)
+        return
     out.print(f"[bold yellow]{_count(len(problems), 'topic')} use{'s' if len(problems) == 1 else ''} "
               f"a message type Resurrector can't decode:[/bold yellow]")
     table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)

@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Bag, bagLabel } from '../api'
+import { Bag, bagLabel, fileNote } from '../api'
 import { matchesWords } from '../lib/format'
 
 // The bags to work with, as chips: a click puts one in, another takes it out.
@@ -60,7 +60,7 @@ export default function BagPicker({ bags, chosen, onToggle, label, classic = fal
               ...CLASSIC.chip, ...(isOn(b) && CLASSIC.on), ...(gone && { color: '#8b949e', cursor: 'not-allowed' }),
             } : undefined}
           >
-            {bagLabel(b)}{b.missing && ' (file missing)'}
+            {bagLabel(b)}{fileNote(b)}
           </button>
         )
       })}

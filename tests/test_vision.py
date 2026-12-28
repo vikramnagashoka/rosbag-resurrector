@@ -139,7 +139,6 @@ class TestFrameSearchEngine:
         from resurrector.ingest.scanner import scan_path
         from resurrector.ingest.parser import parse_bag
         from resurrector.ingest.indexer import BagIndex
-        from resurrector.core.bag_frame import BagFrame
         from resurrector.core.vision import FrameSearchEngine
 
         # Index the bag first

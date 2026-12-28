@@ -5,17 +5,24 @@ import { InstallBanner, useCapabilities } from './InstallBanner'
 import ExportExtras from './ExportExtras'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
+import SyncSettings from './SyncSettings'
+import { SYNC_DEFAULTS } from '../lib/syncSettings'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder, useTicked } from '../lib/useExport'
+import { useSteady } from '../lib/useSystemPaths'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
+  SYNC_NEEDS_TWO,
+  alignsTopics,
+  exportError,
   extraGap,
   fpsRoundingHint,
   hasGap,
   installWontFix,
   isLerobot,
+  NO_FOLDER,
   noTopicsReason,
   presetOptionLabel,
   presetTopics,
@@ -46,6 +53,7 @@ function allExportsTitle(fixable: number, stuck: number): string {
 export default function ExportDialog({ bagId, availableTopics, undecodableTopics = [], imageTopics, onClose }: Props) {
   const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
+  const [presetsProblem, setPresetsProblem] = useState<string | null>(null)
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
   const lerobotCap = caps?.lerobot ?? null
@@ -58,26 +66,29 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const { ticked: selectedTopics, tick, toggle } = useTicked(availableTopics)
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
+  const [settings, setSettings] = useState(SYNC_DEFAULTS)
   const [downsampleHz, setDownsampleHz] = useState<string>('') // string for empty-state UX
-  const folder = useExportFolder(bagId)
+  const { shown: folder, hold } = useSteady(useExportFolder(bagId))
   const [typedDir, setTypedDir] = useState<string | null>(null)
   const outputDir = typedDir ?? folder
+  const noFolder = !outputDir.trim()
   const { run, exporting, result, problem } = useExport(
     overwrite => api.exportBag(bagId, {
       topics: selectedTopics, format, output_dir: outputDir,
-      ...syncAndRateParams(format, sync, downsampleHz),
+      ...syncAndRateParams(format, sync, downsampleHz, settings, selectedTopics),
       // The preset fills in what isn't sent; the form's own values win.
       preset: selectedPreset || undefined,
       overwrite,
     }),
     {
       outputOf: r => r.output_path, errorPrefix: 'Export failed',
-      form: [selectedTopics.join(), format, outputDir, sync, downsampleHz, selectedPreset],
+      form: [bagId, JSON.stringify(selectedTopics), format, outputDir, sync, ...Object.values(settings), downsampleHz, selectedPreset],
     },
   )
   const presetId = useId()
   const formatId = useId()
   const outputDirId = useId()
+  const folderNoteId = useId()
   const stuckNoteId = useId()
   const rateId = useId()
   const rateNoteId = useId()
@@ -85,14 +96,15 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const lerobot = isLerobot(format)
   const rateErr = rateError(format, downsampleHz)
   const rateNote = rateErr ?? fpsRoundingHint(format, downsampleHz)
-  const canExport = !exporting && selectedTopics.length > 0 && rateErr === null
+  const blocked = exportError(format, downsampleHz, sync, settings, selectedTopics)
+  const canExport = !exporting && selectedTopics.length > 0 && blocked === null && !noFolder
 
   // Fetch available presets once on mount
   useEffect(() => {
     let cancelled = false
     api.listExportPresets()
       .then(ps => { if (!cancelled) setPresets(ps) })
-      .catch(() => { /* silent — presets are progressive enhancement */ })
+      .catch(e => { if (!cancelled) setPresetsProblem(String(e?.message ?? e)) })
     return () => { cancelled = true }
   }, [])
 
@@ -104,6 +116,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     if (!p) return
     setFormat(p.format)
     setSync(p.sync)
+    setSettings({ ...SYNC_DEFAULTS, method: p.sync_method })
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
     tick(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
@@ -151,7 +164,9 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
       <div {...dialog} aria-label="Export data" style={dialogStyle} onClick={e => e.stopPropagation()}>
         <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 16 }}>Export Data</h2>
 
-        {/* Preset dropdown — appears only if presets loaded successfully */}
+        {presetsProblem && (
+          <div role="alert" style={{ fontSize: 12, color: '#f85149', marginBottom: 16 }}>No presets: {presetsProblem}</div>
+        )}
         {presets.length > 0 && (
           <div style={{ marginBottom: 16 }}>
             <label htmlFor={presetId} style={labelStyle}>Preset</label>
@@ -242,9 +257,13 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
             id={outputDirId}
             type="text"
             value={outputDir}
+            {...hold}
             onChange={e => setTypedDir(e.target.value)}
-            style={fieldStyle}
+            aria-invalid={noFolder || undefined}
+            aria-describedby={noFolder ? folderNoteId : undefined}
+            style={noFolder ? { ...fieldStyle, border: '1px solid #f85149' } : fieldStyle}
           />
+          {noFolder && <div id={folderNoteId} style={{ fontSize: 12, color: '#f85149', marginTop: 6 }}>{NO_FOLDER}</div>}
         </div>
 
         <div style={{ marginBottom: 16, display: 'flex', gap: 12 }}>
@@ -310,8 +329,9 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
           )}
           {undecodableTopics.length > 0 && (
             <div style={{ fontSize: 12, color: '#8b949e', marginTop: 6 }}>
-              Not exportable (no decoder): {undecodableTopics.join(', ')}. Load their .msg
-              definitions in <a href={`/n/nb-bag-${bagId}`} style={{ color: '#58a6ff' }}>this bag&apos;s notebook</a> to include them.
+              Not exportable (no decoder): {undecodableTopics.join(', ')}.{' '}
+              <a href={`/n/nb-bag-${bagId}`} style={{ color: '#58a6ff' }}>This bag&apos;s notebook</a> says why, and
+              how to include them if they can be.
             </div>
           )}
         </div>
@@ -322,7 +342,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
             alignItems: 'center',
             gap: 8,
             fontSize: 13,
-            marginBottom: lerobot ? 6 : 16,
+            marginBottom: lerobot || sync ? 6 : 16,
             color: lerobot ? '#8b949e' : undefined,
             cursor: lerobot ? 'not-allowed' : 'pointer',
           }}
@@ -340,6 +360,18 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
           <div id={syncNoteId} style={{ fontSize: 12, color: '#8b949e', marginBottom: 16 }}>
             {LEROBOT_SYNC_NOTE}
           </div>
+        )}
+        {alignsTopics(format, sync, selectedTopics) ? (
+          <SyncSettings
+            topics={selectedTopics} value={settings} onChange={change => setSettings(now => ({ ...now, ...change }))}
+            row={{ style: { display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 16 } }}
+            field={{ style: { flex: '1 1 130px', minWidth: 0 } }}
+            anchorField={{ style: { flex: '2 1 160px', minWidth: 0 } }}
+            name={{ style: labelStyle }} input={{ style: fieldStyle }}
+            error={{ style: { flexBasis: '100%', fontSize: 12, color: '#f85149' } }}
+          />
+        ) : !lerobot && sync && (
+          <div style={{ fontSize: 12, color: '#8b949e', marginBottom: 16 }}>{SYNC_NEEDS_TWO}</div>
         )}
 
         {/* No live role: the success toast is the copy that's announced. */}

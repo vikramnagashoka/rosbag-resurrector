@@ -4,7 +4,7 @@ import { runWithToast, useErrorToast } from '../ErrorToast'
 
 // What an empty library offers besides scanning a folder: a bag of your own,
 // or a made-up one to look around with.
-export default function AddBag({ onAdded }: { onAdded: () => Promise<unknown> }) {
+export default function AddBag({ onAdded }: { onAdded: () => unknown }) {
   const [busy, setBusy] = useState(false)
   const file = useRef<HTMLInputElement>(null)
   const toast = useErrorToast()

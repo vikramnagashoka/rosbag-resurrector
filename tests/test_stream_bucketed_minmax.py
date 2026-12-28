@@ -43,6 +43,31 @@ def _synth_chunks(n_total: int, n_chunks: int, value_fn) -> list[pl.DataFrame]:
 
 
 class TestBucketedMinmax:
+    def test_late_fields_cannot_erase_extrema_across_the_final_bucket_boundary(self):
+        first = pl.DataFrame({
+            "timestamp_ns": range(500), "left": [int(t in (210, 350)) for t in range(500)],
+            "a": 0, "b": 0,
+        })
+        last = pl.DataFrame({"timestamp_ns": [600], "left": [0], "right": [1]})
+        together = pl.concat([first, last], how="diagonal")
+        for chunks in ([together], [first, last], [*_chunks(first, 37), last]):
+            rows = stream_bucketed_minmax(chunks, num_buckets=10, time_range=(0, 600))
+            assert rows.filter(pl.col("left") == 1)["timestamp_ns"].to_list() == [210, 350]
+            assert rows.height <= 20
+
+    def test_flat_trace_does_not_return_leftover_intermediate_points(self):
+        df = pl.DataFrame({"timestamp_ns": range(61), "x": [1] * 61})
+        for size in (7, 61):
+            rows = stream_bucketed_minmax(df.iter_slices(size), num_buckets=6, time_range=(0, 60))
+            assert rows["timestamp_ns"].to_list() == [0, 12, 24, 36, 48, 60]
+
+    def test_a_small_budget_gives_priority_to_measured_extremes(self):
+        samples = pl.DataFrame({"timestamp_ns": range(5), "force": [0, 8, 0, -4, 0]})
+        for budget in (2, 3):
+            rows = stream_bucketed_minmax([samples], max_points=budget)
+            assert rows.height == budget
+            assert rows["force"].min() == -4 and rows["force"].max() == 8
+
     def test_output_size_bounded_by_buckets(self):
         chunks = _synth_chunks(10_000, n_chunks=20, value_fn=lambda i: float(i))
         out = stream_bucketed_minmax(

@@ -48,6 +48,7 @@ import json
 import logging
 import os
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,7 @@ from resurrector.core.export_listing import (
     SPLIT_MANIFEST,
     Inside,
     exports_in,
-    files_beside,  # for those who import it from here
+    files_beside,  # noqa: F401  (for those who import it from here)
     files_in,
     is_card,
     only,
@@ -79,6 +80,40 @@ from resurrector.core.zarr_stores import entry_of, store_of
 logger = logging.getLogger("resurrector.core.output_folder")
 
 _WHOLE_FOLDER = {"rlds": "an RLDS dataset", "lerobot": "a LeRobot dataset"}
+_summary: ContextVar[tuple[Path, Path] | None] = ContextVar("export_summary_path", default=None)
+
+
+@contextlib.contextmanager
+def separate_summary(path: Path | None, source: Path) -> Iterator[None]:
+    """Reserve the CLI's report name while the exporter plans its files.
+
+    This is where the actual names are known, after preset resolution,
+    split selection and skipping undecodable topics.
+    """
+    token = _summary.set((path, source) if path is not None else None)
+    try:
+        yield
+    finally:
+        _summary.reset(token)
+
+
+def _check_summary(output: Path, writes: list[str], parts: list[dict]) -> None:
+    summary = _summary.get()
+    if summary is None:
+        return
+    path, source = summary
+    # Keep a summary out of the export's files and any earlier ones beside
+    # them. Resolve links and account for case-insensitive filesystems.
+    root = Path(output.resolve().as_posix().casefold())
+    dest = Path(path.resolve().as_posix().casefold())
+    reserved = [LISTING, *writes, *(f for part in parts for f in part["files"])]
+    # A second hard link can have an unrelated name outside this folder.
+    shared = path.is_file() and path.stat().st_nlink > 1
+    conflicts = dest.is_relative_to(root) and (
+        dest == root or _covered(dest.relative_to(root).as_posix(), [n.casefold() for n in reserved])
+    )
+    if shared or conflicts or dest == Path(source.resolve().as_posix().casefold()):
+        raise ValueError(f"--json {path} conflicts with the export. Choose another report name or use --json -.")
 
 
 @contextlib.contextmanager
@@ -183,7 +218,7 @@ def output_file(output: Path, overwrite: bool, *, suffix: bool = False) -> Itera
                 hidden.check()
                 refuse_to_replace_file(output, overwrite)  # another export may have finished there in between
                 if partial.is_dir() and output.is_dir():  # a store takes a store's place in two moves
-                    wrote = {f"{partial.name}/{f}": [(st := os.lstat(partial / f)).st_size, st.st_mtime_ns, ""]
+                    wrote = {f"{partial.name}/{f}": stamp_of(partial / f)
                              for f in files_in(partial)}
                     hidden.move([(output.name, hidden.old_name(output.name)), (hidden.new_name(partial.name), output.name)],
                                 wrote)
@@ -224,6 +259,7 @@ class _Plan:
     # Stores without a record (0.9.0 left none): there, what the new one doesn't have.
     unknown: set[str] = field(default_factory=set)
     other_rows: dict[str, str] = field(default_factory=dict)  # and why that may not fit the new rows
+    other_settings: list[str] = field(default_factory=list)  # that an export this one replaces was made with
 
     @functools.cached_property
     def stay(self) -> set[str]:
@@ -239,8 +275,14 @@ def _check(
     for name in {w.split("/")[0] for w in writes if "*" not in w.split("/")[0]}:
         _stays_inside(output, output / name)
     parts = [_respelled(part, output, writes) for part in exports_in(output)]
-    ours, changed = _earlier_files(output, parts, earlier)
-    plan = _Plan(ours, changed, [kept for part in parts if (kept := _beside(part, writes, about))])
+    _check_summary(output, writes, parts)
+    beside = [kept for part in parts if (kept := _beside(part, writes, about))]
+    # The second check runs under the folder lock just before the moves.
+    # Verify everything that could move, without reading unrelated tables.
+    stay = {f for part in beside for f in part["files"]}
+    ours, changed = _earlier_files(output, parts, earlier, stay, verify=stage is not None)
+    plan = _Plan(ours, changed, beside)
+    plan.other_settings = _other_settings([p for p in parts if not _beside(p, writes, about)], about)
     listed, there = ours | changed, _there(output, writes)
     made_by = {store: part for part in [about, *parts] for f in part.get("files", listed) if (store := store_of(f))}
     plan.unknown = {store_of(f) for f in there} - {store_of(f) for f in listed} - {None}
@@ -336,6 +378,14 @@ def _beside(part: dict[str, Any], writes: list[str], about: dict[str, Any]) -> d
     return only(part, left)
 
 
+def _other_settings(replaced: list[dict[str, Any]], about: dict[str, Any]) -> list[str]:
+    """Which settings of the ``replaced`` exports differ from this one's."""
+    mine = about.get("settings")
+    return [name for key, name in (("sync", "sync"), ("downsample_hz", "downsampling"), ("split", "split"))
+            if mine is not None and any((s := p.get("settings")) is not None and s.get(key) != mine.get(key)
+                                        for p in replaced)]
+
+
 def _topics_lost(parts: list[dict[str, Any]], writes: list[str], about: dict[str, Any]) -> list[tuple[str, str, str]]:
     """``(file, the topics it holds, those this export would write there)``
     where one of the topics would be gone: ``/a/b`` and ``/a_b`` alone are
@@ -412,19 +462,20 @@ def refuse_to_replace_file(output: Path, overwrite: bool) -> None:
                                  choose="another name")
 
 
-def _earlier_files(output: Path, parts: list[dict[str, Any]], earlier: Iterable[str]) -> tuple[set[str], set[str]]:
-    """The earlier exports' files: as they wrote them, and changed since. The
-    ``parts`` get the times of today, so that a copied folder's files are
-    read once."""
+def _earlier_files(output: Path, parts: list[dict[str, Any]], earlier: Iterable[str], stay: set[str],
+                   *, verify: bool) -> tuple[set[str], set[str]]:
+    """The earlier exports' files, separated into untouched and edited ones."""
     ours, changed = set(), set()
     for part in parts:
         for name, stamp in part["files"].items():
-            now = same_file(output / name, stamp)
+            if name in stay:
+                ours.add(name)  # this export leaves the file and its original stamp alone
+                continue
+            now = same_file(output / name, stamp, verify=verify)
             if now or name.endswith(".zarr/zarr.json") and zarr_stores.was_only_consolidated(output / name):
                 ours.add(name)
             else:
                 changed.add(name)
-            part["files"][name] = now or stamp
     inside = Inside(output)
     ours |= {f for f in earlier if f not in changed and inside(f) and (output / f).is_file()}
     return ours, changed
@@ -484,6 +535,9 @@ def _place(hidden: Hidden, output: Path, new: dict[str, list], plan: _Plan, abou
     for name in removed:
         remove_empty_parents(output / name, output)
 
+    if plan.other_settings:
+        logger.warning("The export that this one replaces in %s was made with other settings (%s).", output,
+                       ", ".join(plan.other_settings))
     if removed:
         logger.warning("Removed from %s, left from the export this one replaces: %s.", output,
                        some([f"the exported arrays in {name}" if name in yours else name for name in removed]))

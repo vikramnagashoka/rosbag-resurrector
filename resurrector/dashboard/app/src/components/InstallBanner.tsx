@@ -71,24 +71,27 @@ export function installFollowUp(
   return lines
 }
 
-// Tiny hook for pages that need the full capability map. Asks again when the
-// window gets the focus: an extra was perhaps installed in the terminal, and
-// the dashboard restarted.
-export function useCapabilities(): CapabilityMap | null {
+// The full capability map, and why there is none yet if asking failed. Asks
+// again when the window gets the focus: an extra was perhaps installed in the
+// terminal, and the dashboard restarted.
+export function useCapabilityCheck(): { caps: CapabilityMap | null; problem: string | null } {
   const [caps, setCaps] = useState<CapabilityMap | null>(null)
+  const [problem, setProblem] = useState<string | null>(null)
   useEffect(() => {
     let cancelled = false
     const ask = () => {
       api.getCapabilities()
-        .then(c => { if (!cancelled) setCaps(c) })
-        .catch(() => { /* failure is fine; what was known stays */ })
+        .then(c => { if (!cancelled) { setCaps(c); setProblem(null) } })
+        .catch(e => { if (!cancelled) setProblem(String(e?.message ?? e)) })   // what was known stays
     }
     ask()
     window.addEventListener('focus', ask)
     return () => { cancelled = true; window.removeEventListener('focus', ask) }
   }, [])
-  return caps
+  return { caps, problem }
 }
+
+export const useCapabilities = () => useCapabilityCheck().caps
 
 // Single-capability variant — convenient when a page only gates on one.
 export function useCapability(name: CapabilityName): Capability | null {

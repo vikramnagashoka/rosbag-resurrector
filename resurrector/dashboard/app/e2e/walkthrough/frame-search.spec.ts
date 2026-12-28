@@ -16,7 +16,7 @@ test('find a moment by describing it, then open that frame', async ({ page, requ
   await page.getByRole('button', { name: 'Search', exact: true }).click()
 
   await caption('How many frames matched and how many are shown; each says its bag, camera and time in the bag')
-  await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+  await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames for “a red box”')
   const first = page.locator('a[href*="frame="]').first()
   await expect(first).toContainText('warehouse_run.mcap')
   await expect(first).toContainText('8.00 s')
@@ -33,7 +33,7 @@ test('find a moment by describing it, then open that frame', async ({ page, requ
 
   await caption('Back: the search and its results are still there')
   await page.goBack()
-  await expect(page.getByRole('status')).toHaveText('1 matching clip')
+  await expect(page.getByRole('status')).toHaveText('1 matching clip for “a red box”')
 
   await caption('Bags with cameras not indexed yet stay listed, with the command that indexes them')
   await page.locator('summary').click()

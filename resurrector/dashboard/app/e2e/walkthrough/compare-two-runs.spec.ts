@@ -49,11 +49,15 @@ test('compare two runs with one file name, then lose one of the files', async ({
     expect(await farthestFrom(0, equal)).toBe(0)
     await caption('The difference, run_b minus run_a, is 0: these two are copies')
 
-    await caption('Start run_b half a second later: /ramp counts seconds, so now it is -0.5')
-    await page.getByLabel('Offset of run_b/run.mcap in seconds').fill('0.5')
-    const shifted = answer(0.5)
+    // Key by key: the field turned the minus sign alone into 0, and sent 0.5.
+    await caption('Start run_b half a second earlier: /ramp counts seconds, so now it is 0.5')
+    const offset = page.getByLabel('Offset of run_b/run.mcap in seconds')
+    await offset.selectText()
+    await offset.pressSequentially('-0.5', { delay: 80 })
+    await expect(offset).toHaveValue('-0.5')
+    const shifted = answer(-0.5)
     await page.getByRole('button', { name: 'Apply offsets' }).click()
-    expect(await farthestFrom(-0.5, shifted)).toBeLessThan(1e-6)
+    expect(await farthestFrom(0.5, shifted)).toBeLessThan(1e-6)
     await page.getByRole('heading', { name: 'Step 3 — overlay' }).scrollIntoViewIfNeeded()
 
     rmSync(runs[1])

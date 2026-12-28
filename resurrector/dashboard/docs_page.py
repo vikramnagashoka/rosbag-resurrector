@@ -1,27 +1,46 @@
 """``/docs`` and ``/redoc``, for the dashboard and the bridge.
 
-FastAPI's own pages load Swagger UI and ReDoc from a CDN. On a robot or a lab
-network without internet that left a blank page. These are the same pages,
-and when the scripts can't load they list the endpoints from this server's
-own ``/openapi.json`` instead.
+Swagger UI and ReDoc come from a CDN, as on FastAPI's own pages. On a robot
+or a lab network without internet those stay blank: at once when the CDN is
+refused, for over a minute when it doesn't answer. So here nothing waits for
+the CDN, and until its script is there the page lists the endpoints from this
+server's own ``/openapi.json``.
 """
 
 from __future__ import annotations
 
+import html
+
 from fastapi import FastAPI
-from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.responses import HTMLResponse
 
-_OFFLINE = """
+_PAGE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%(title)s</title>
+<style>body{margin:0}</style>
+%(style)s
+</head>
+<body>
+%(body)s
 <div id="offline" style="display:none;font:14px/1.5 system-ui,sans-serif;max-width:860px;margin:32px auto;padding:0 16px">
 <h1 style="font-size:20px">API endpoints</h1>
 <p>This page needs the internet for its interactive version, and it couldn't be reached.
 The full description is in <a href="/openapi.json">/openapi.json</a>.</p>
 <dl></dl></div>
 <script>
-addEventListener('load', async () => {
-  if (window.SwaggerUIBundle || window.Redoc) return;
-  const box = document.getElementById('offline');
+const box = document.getElementById('offline');
+let there = false, listed = false;
+function ready() {
+  there = true;
+  box.style.display = 'none';
+  %(start)s
+}
+async function list() {
+  if (there || listed) return;
+  listed = true;
   box.style.display = 'block';
   const paths = (await (await fetch('/openapi.json')).json()).paths;
   for (const [path, methods] of Object.entries(paths)) {
@@ -34,9 +53,32 @@ addEventListener('load', async () => {
       box.querySelector('dl').append(dt, dd);
     }
   }
-});
+}
+setTimeout(list, 3000);
 </script>
+<script async src="%(script)s" onload="ready()" onerror="list()"></script>
+</body>
+</html>
 """
+
+_SWAGGER = {
+    # A style sheet that is still loading holds back the scripts after it, unless it is for another medium.
+    "style": """<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css"
+ media="print" onload="this.media='all'">""",
+    "body": '<div id="swagger-ui"></div>',
+    "script": "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js",
+    "start": """SwaggerUIBundle({
+    url: '/openapi.json', dom_id: '#swagger-ui', layout: 'BaseLayout', deepLinking: true,
+    showExtensions: true, showCommonExtensions: true,
+    presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset],
+  });""",
+}
+_REDOC = {
+    "style": "",
+    "body": '<redoc spec-url="/openapi.json"></redoc>',
+    "script": "https://cdn.jsdelivr.net/npm/redoc@2/bundles/redoc.standalone.js",
+    "start": "",  # it starts itself
+}
 
 
 def add_docs(app: FastAPI) -> None:
@@ -44,13 +86,8 @@ def add_docs(app: FastAPI) -> None:
 
     @app.get("/docs", include_in_schema=False)
     async def docs() -> HTMLResponse:
-        return _page(get_swagger_ui_html(openapi_url="/openapi.json", title=app.title))
+        return HTMLResponse(_PAGE % {"title": html.escape(app.title), **_SWAGGER})
 
     @app.get("/redoc", include_in_schema=False)
     async def redoc() -> HTMLResponse:
-        return _page(get_redoc_html(openapi_url="/openapi.json", title=app.title))
-
-
-def _page(page: HTMLResponse) -> HTMLResponse:
-    html = page.body.decode()
-    return HTMLResponse(html.replace("</body>", _OFFLINE + "</body>"))
+        return HTMLResponse(_PAGE % {"title": html.escape(app.title), **_REDOC})

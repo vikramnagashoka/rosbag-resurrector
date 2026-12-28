@@ -32,9 +32,12 @@ for (const path of ['/n/datasets', '/classic/datasets']) {
       await expect(form.getByText('Pick at least one bag.')).toBeVisible()
       await form.getByRole('button', { name: 'run_a/run.mcap' }).click()
       await form.getByRole('button', { name: 'run_b/run.mcap' }).click()
-      for (const topic of await form.getByRole('group', { name: 'Topics' }).getByRole('checkbox').all()) await topic.uncheck()
+      const topics = form.getByRole('group', { name: 'Topics' }).getByRole('checkbox')
+      await expect(topics.first()).toBeVisible()
+      for (const topic of await topics.all()) await topic.uncheck()
       await expect(form.getByText('Tick at least one topic.')).toBeVisible()
       await form.getByRole('checkbox', { name: '/ramp', exact: true }).check()
+      await expect(form.getByLabel('Synchronize topics')).toBeDisabled()   // one topic has nothing to line up with
       await form.getByLabel('Format').selectOption('csv')
       await form.getByLabel('Downsample (Hz)').fill('1O')
       await expect(add).toBeDisabled()
@@ -60,6 +63,43 @@ for (const path of ['/n/datasets', '/classic/datasets']) {
     } finally {
       await request.delete(`/api/datasets/${name}`)
       await removeCopies(request, bag.root, folder)
+    }
+  })
+}
+
+for (const path of ['/n/datasets', '/classic/datasets']) {
+  test(`${path}: a point cloud is an action only when that is asked for`, async ({ page, request }) => {
+    // Would catch: a version whose action is a cloud's height and width, or
+    // a refusal without a way on for someone who wants just that.
+    const name = `action-${path.includes('classic') ? 'classic' : 'notebook'}`
+    expect((await request.post('/api/datasets', { data: { name } })).ok()).toBe(true)
+    try {
+      await page.goto(path)
+      await page.getByRole('button', { name: new RegExp(`^${name}`) }).click()
+      await page.getByRole('button', { name: 'New version' }).click()
+      const form = page.getByRole('dialog', { name: `New version of ${name}` })
+      // A prior upload may have the same basename as the seeded recording.
+      await form.getByTitle(join(bag.root, 'scene_demo.mcap'), { exact: true }).click()
+      await form.getByLabel('Format').selectOption('lerobot')
+      const actions = form.getByRole('group', { name: 'Action topics' })
+      const cloud = actions.getByRole('checkbox', { name: '/lidar/points' })
+      await cloud.check()
+      const add = form.getByRole('button', { name: 'Add version' })
+      const anyway = form.getByRole('button', { name: 'Add it anyway' })
+      await add.click()
+      const why = form.getByRole('alert')
+      await expect(why).toContainText(/isn't taken as the action: its data \(the points\) would be left out, and the action would have only height, width/)
+      await expect(why).toContainText('choose a topic that has it as single numbers')
+      await expect(anyway).toBeInViewport()
+      await cloud.uncheck()
+      await expect(why).toHaveCount(0)
+      await cloud.check()
+      await add.click()
+      await anyway.click()
+      await expect(form).toHaveCount(0)
+      await expect(page.getByRole('row', { name: /^1\.0/ })).toContainText('1 bag')
+    } finally {
+      await request.delete(`/api/datasets/${name}`)
     }
   })
 }

@@ -1,18 +1,14 @@
 import React, { useEffect, useState } from 'react'
 import { api, TopicDataResponse } from '../api'
 import { useBagFile } from '../lib/bagFile'
-import { count, fmtRecorded, fmtSec, fmtValue } from '../lib/format'
+import { cellText, count, fmtTimes } from '../lib/format'
+import Notes from './Notes'
 
 // A topic's messages as recorded, a page at a time: the only way to read
 // text, which has no line to plot. Nothing when its messages have no field
 // that fits a table (then the page says what was left out).
 
 const PAGE = 50
-
-function cellText(value: unknown): string {
-  if (typeof value !== 'number') return value == null ? '—' : String(value)
-  return Number.isInteger(value) ? fmtValue(value) : fmtRecorded(value)
-}
 
 const CLASSIC_BUTTON: React.CSSProperties = {
   background: 'none', border: 0, padding: '2px 0', color: '#58a6ff', cursor: 'pointer', fontSize: 12,
@@ -47,9 +43,11 @@ export default function Messages({ bagId, topic, range, classic = false }: {
   if (error) return <div role="alert" className={classic ? undefined : 'nb-cell-loading'}>{error}</div>
   if (!resp) return <div className={classic ? 'sync-table-foot' : 'nb-cell-loading'}>Loading messages…</div>
   const columns = resp.columns.filter(c => c !== 'timestamp_ns' && !c.startsWith('header.'))
-  if (!columns.length || !resp.data.length) return null
+  if (!resp.data.length) return null
+  if (!columns.length) return <Notes notes={resp.notes} classic={classic} />
 
   const last = offset + resp.data.length
+  const times = fmtTimes(resp.t_sec ?? [])
   const page = (to: number, label: string) => (
     <button type="button" className={classic ? undefined : 'nb-more'} style={classic ? CLASSIC_BUTTON : undefined}
             onClick={() => setOffset(to)}>
@@ -66,8 +64,8 @@ export default function Messages({ bagId, topic, range, classic = false }: {
           <tbody>
             {resp.data.map((row, i) => (
               <tr key={offset + i}>
-                <td>{resp.t_sec?.[i] === undefined ? '—' : fmtSec(resp.t_sec[i], 0.1)}</td>
-                {columns.map(c => <td key={c}>{cellText(row[c])}</td>)}
+                <td>{times[i] ?? '—'}</td>
+                {columns.map(c => <td key={c}>{cellText(row[c], resp.exact?.[c]?.[i])}</td>)}
               </tr>
             ))}
           </tbody>
@@ -80,6 +78,7 @@ export default function Messages({ bagId, topic, range, classic = false }: {
         {offset > 0 && page(offset - PAGE, `Earlier ${PAGE}`)}
         {last < resp.total && page(last, `Next ${Math.min(PAGE, resp.total - last)}`)}
       </div>
+      <Notes notes={resp.notes} classic={classic} />
     </div>
   )
 }

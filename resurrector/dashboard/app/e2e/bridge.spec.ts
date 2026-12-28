@@ -95,6 +95,20 @@ test.describe('Bridge viewer', () => {
     await expect(page.locator('.card .note', { hasText: 'Left out: ranges (360 numbers)' })).toBeVisible()
   })
 
+  test('says of each topic on a line of its own what failed to decode', async ({ page, request }) => {
+    // Would catch: the sentences of five topics run together.
+    const failed = Object.fromEntries(['/a', '/b', '/c', '/d', '/e', '/f', '/g'].map(t => [t, { messages: 2, first_error: 'cut short' }]))
+    await page.route('**/api/status', async route => {
+      const answer = await route.fetch()
+      await route.fulfill({ response: answer, json: { ...await answer.json(), failed_to_decode: failed } })
+    })
+    await openViewer(page, request, 1)
+    const lines = page.locator('#failed > div')
+    await expect(lines).toHaveCount(6)
+    await expect(lines.first()).toHaveText('/a: 2 messages so far failed to decode, so nothing is drawn there. The first error: cut short')
+    await expect(lines.last()).toHaveText('And 2 more topics.')
+  })
+
   test('seeks to the place on the slider, and Play at the end starts again', async ({ page, request }) => {
     // Would catch: a seek landing at the start of the bag, old points left
     // on the plot after it, and Play doing nothing at the end of the bag.

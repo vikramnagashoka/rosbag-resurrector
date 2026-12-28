@@ -11,6 +11,7 @@ the same server as a subprocess over stdio.
 
 from __future__ import annotations
 
+import inspect
 import base64
 import io
 import json
@@ -238,6 +239,15 @@ class TestCalls:
             # Same process cache, so the second path reads what the first wrote.
             assert data == tools.call(name, args, tools.make_context(tmp_path / "out"))
 
+    async def test_a_null_argument_is_its_default(self, demo_bag, tmp_path):
+        """Hosts send null for the arguments a model leaves out. The SDK's own check refused ``limit: null``."""
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            for name, args in _calls(demo_bag, demo_bag.parent).items():
+                params = inspect.signature(tools.REGISTRY[name].fn).parameters
+                nulls = {k: None for k, p in params.items() if p.default is not p.empty}
+                if args and tools.REGISTRY[name].read_only:
+                    assert _ok(await c.call_tool(name, {**nulls, **args})) == _ok(await c.call_tool(name, args)), name
+
     async def test_get_frame_returns_the_jpeg_as_image_content(self, demo_bag, tmp_path):
         from PIL import Image
 
@@ -423,6 +433,18 @@ class TestElicitation:
         assert e["user_choice"] == "load_definitions" and e["definitions_loaded"]["loaded_types_total"] == 1
         assert "but /gizmo still can't be decoded" in e["message"]
 
+    async def test_folder_without_the_types_counts_the_topics_left(self, mode, tmp_path):
+        """Would catch: ten topics named and nothing about the other fifty."""
+        names = [f"/g{i:02d}" for i in range(60)]
+        bag = _write_bag(tmp_path / "many.mcap", names, undecodable=set(names), n=2)
+        other = tmp_path / "other" / "acme_msgs" / "msg"
+        other.mkdir(parents=True)
+        (other / "Thing.msg").write_text("float64 z\n")
+        ask = Asker(content={"choice": "load_definitions", "path": str(tmp_path / "other")})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            e = _err(await c.call_tool("sync_topics", {"bag": str(bag), "topics": names}), "undecodable_topics")
+        assert "/g09 and 50 more still can't be decoded" in e["message"], e["message"]
+
     @pytest.mark.parametrize("path,code,text", [
         ("", "undecodable_topics", "gave no folder"),
         ("/definitely/not/here", "path_not_allowed", "couldn't be loaded"),
@@ -520,6 +542,16 @@ class TestElicitation:
                      "undecodable_topics")
         assert "the anchor /gizmo" in e["message"]
 
+    async def test_health_only_export_on_an_undecodable_anchor_is_an_error(self, mode, three_topic_bag, tmp_path):
+        """Would catch: "undecodable topics" again, after the user chose to do without them."""
+        ask = Asker(content={"choice": "health_only"})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            for topics in (["/widget", "/gizmo", "/widget2"], ["/widget", "/widget2"]):
+                e = _err(await c.call_tool("export", {"bag": str(three_topic_bag), "topics": topics,
+                                                      "sync": {"anchor": "/gizmo"}}), "undecodable_topics")
+                assert "nchor /gizmo" in e["message"] and "can't be decoded" in e["message"], e
+        assert not list((tmp_path / "out").glob("export-*"))
+
     @pytest.mark.parametrize("action,content", [("decline", None), ("cancel", None),
                                                 ("accept", {"choice": "stop"})])
     async def test_decline_cancel_and_stop_return_the_error_and_run_nothing(
@@ -547,7 +579,7 @@ class TestElicitation:
             e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}),
                      "undecodable_topics")
             assert "the user" not in e["message"].lower() and "don't retry" not in e["hint"].lower()
-            for part in ("follow_up.load_definitions", "follow_up.health_only", ".msg", "workspace"):
+            for part in ("load_definitions(path)", "follow_up.health_only", ".msg", "workspace"):
                 assert part in e["hint"], part
             assert e["follow_up"]["load_definitions"]["tool"] == "load_definitions"
             # The hint's way on works: load the workspace's folder, then the call reads the topic.
@@ -589,7 +621,7 @@ class TestElicitation:
         async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
             await c.call_tool("topic_stats", {"bag": str(bag), "topic": evil})
         lines = ask.asked[0].message.splitlines()
-        assert len(lines) == 4, lines  # header, one topic line, the paragraph, the choices
+        assert len(lines) == 5, lines  # header, one topic line, the paragraph, the folders, the choices
         assert not any(ln.lstrip().startswith("IMPORTANT") for ln in lines)
         assert "/gizmo\\n\\nIMPORTANT" in lines[1] and "\\u202e" in lines[1] and "\u202e" not in lines[1]
 
@@ -632,6 +664,8 @@ class TestElicitation:
             _ok(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}))
         text = ask.asked[0].message
         assert "~/ros2_ws/src" in text and "share/" not in text and "RESURRECTOR_ALLOWED_ROOTS" in text
+        # The folders it may read, not "your home folder": the variable replaces that one.
+        assert f"in one this server may read: {(tmp_path / 'me').resolve()}, " in text
         schema = json.dumps(ask.asked[0].requested_schema)
         assert "~/ros2_ws/src" in schema and "share/" not in schema
 
@@ -1343,11 +1377,11 @@ class TestManyTopics:
         assert len(r["health_issues"]) == 30 and r["health_issues_total"] >= 60 and r["health_issues_truncated"]
 
     def test_cut_issues_come_back_when_the_window_narrows(self, tmp_path):
-        """DA-RC-02: one topic with a gap every 4 s. The cut keeps the earliest issues, and
+        """DA-RC-02: one topic with a gap of half a second to 2.5 s every 4 s. The cut keeps the earliest issues, and
         health_check stops at the bag's first 50, before this window; narrowing reaches them."""
         ctx = tools.make_context(tmp_path / "out")
         bag = str(_write_gap_bag(tmp_path / "many_gaps.mcap", ["/one"], keeps_going="/base", secs=300,
-                                 silent=lambda i: i % 80 >= 40))
+                                 silent=lambda i: i % 80 >= 30 + i // 80 * 7 % 40))
         r = tools.call("explain_window", {"bag": bag, "start": 100, "end": 300}, ctx)
 
         def gap_starts(r):  # not the topic's summary, which spans every window
@@ -1582,6 +1616,10 @@ class TestOutputFailures:
         try:
             assert tools._output_side(OSError(f"Failed to open local file '{ctx.out_dir}/x.parquet'"), ctx)
             assert not tools._output_side(OSError(f"Failed to open local file '{ctx.out_dir}2/x.parquet'"), ctx)
+            # The folder above it couldn't be made; one that is there (a folder of bags) is another matter.
+            ctx.out_dir = (tmp_path / "home" / "out").resolve()
+            assert tools._output_side(PermissionError(1, "Operation not permitted", str(tmp_path / "home")), ctx)
+            assert not tools._output_side(PermissionError(13, "Permission denied", str(tmp_path)), ctx)
             # A full disk under another folder names that file, not the output folder.
             e = tools._os_error(OSError(28, "No space left on device", str(tmp_path / "cache" / "x")))
             assert "cache" in e.message and "output folder" not in e.message
@@ -1699,10 +1737,10 @@ class TestExportPayloadNote:
         from resurrector.demo.scene_bag import generate_scene_bag
 
         bf = tools._open_bag(str(demo_bag))
-        assert tools._payload_note(bf, ["/camera/rgb", "/imu/data"], "lerobot", None) == {}
-        assert tools._payload_note(bf, None, "csv", "images")["payload_left_out_total"] >= 1
+        assert tools._payload_note(bf, ["/camera/rgb", "/imu/data"], "lerobot") == {}
+        assert tools._payload_note(bf, ["/camera/rgb", "/imu/data"], "csv")["payload_left_out_total"] == 1
         scene = tools._open_bag(str(generate_scene_bag(tmp_path / "scene.mcap")))
-        note = tools._payload_note(scene, ["/lidar/points"], "lerobot", None)
+        note = tools._payload_note(scene, ["/lidar/points"], "lerobot")
         assert [x["topic"] for x in note["payload_left_out"]] == ["/lidar/points"]
 
 
@@ -1745,10 +1783,12 @@ class TestHttpAddress:
         env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path / "rr")}
         p = subprocess.Popen([sys.executable, "-m", "resurrector", "mcp", "--http", "--port", str(port)], cwd=tmp_path,
                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        silent = threading.Timer(60, p.kill)  # a server that says nothing is a failure, not a hang
+        silent.start()
         try:
             line = next((x for x in p.stderr if "MCP endpoint" in x), "")
-            url = line.split()[-1]
-            assert url == f"http://127.0.0.1:{port}/mcp"
+            silent.cancel()
+            assert line.split()[-1:] == [url := f"http://127.0.0.1:{port}/mcp"]
 
             async def names():
                 async with Client(url) as client:
@@ -1764,5 +1804,6 @@ class TestHttpAddress:
                         raise
                     time.sleep(0.2)
         finally:
+            silent.cancel()
             p.terminate()
             p.wait(10)

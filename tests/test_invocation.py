@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -231,3 +232,28 @@ def test_self_command_in_a_deleted_folder(tmp_path, monkeypatch):
     monkeypatch.chdir(gone)
     gone.rmdir()
     assert invocation.self_command()[-2:] == ["-m", "resurrector"]
+
+
+def test_a_checkout_doesnt_keep_what_other_code_said(tmp_path, monkeypatch):
+    """Would catch: after a pull that changed the health rules, the old reports and scores,
+    as the version number was the same. An install from a release goes by that number alone."""
+    from resurrector import __version__
+
+    def of(root):
+        monkeypatch.setattr(invocation, "_package_root", lambda: root)
+        invocation.code_version.cache_clear()
+        return invocation.code_version()
+
+    here = invocation._package_root()
+    try:
+        assert of(tmp_path) == __version__
+        for name in ("agent", "core", "ingest"):
+            shutil.copytree(here / "resurrector" / name, tmp_path / "resurrector" / name, ignore=shutil.ignore_patterns("__pycache__"))
+        (tmp_path / "pyproject.toml").touch()
+        before = of(tmp_path)
+        assert before.startswith(f"{__version__}+") and of(tmp_path) == before
+        with open(tmp_path / "resurrector" / "ingest" / "health_check.py", "a") as f:
+            f.write("# another rule\n")
+        assert of(tmp_path) != before
+    finally:
+        invocation.code_version.cache_clear()

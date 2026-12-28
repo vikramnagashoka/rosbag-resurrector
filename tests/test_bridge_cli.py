@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from resurrector.bridge import live
-from resurrector.bridge.server import port_problem
+from resurrector.bridge.server import create_bridge_app, port_problem
 from resurrector.cli import main as cli
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
@@ -85,8 +85,25 @@ class TestPlayback:
         # Would catch: the recorder truncating the bag it is reading.
         size = bag.stat().st_size
         result, _ = run("playback", bag, "--record", bag)
-        assert "would erase it" in _refusal(result)
+        assert "is the recording being read" in _refusal(result)
         assert bag.stat().st_size == size
+
+    @pytest.mark.parametrize("mode", ["playback", "live"])
+    def test_an_earlier_recording_is_kept(self, run, bag, tmp_path, mode, monkeypatch):
+        """Would catch: the same command a second time erasing the first run's recording."""
+        monkeypatch.setattr(live, "rclpy_problem", lambda: None)
+        out = tmp_path / "session.mcap"
+        out.write_bytes(b"the only copy")
+        args = [mode, *([bag] if mode == "playback" else [])]
+        result, served = run(*args, "--record", out)
+        assert "session.mcap is there already" in _refusal(result) and "--overwrite" in result.output
+        assert served is None and out.read_bytes() == b"the only copy"
+        with pytest.raises(FileExistsError, match="record_overwrite=True"):
+            create_bridge_app(mode=mode, bag_path=bag if mode == "playback" else None, record_path=out)
+        result, served = run(*args, "--record", out, "--overwrite")
+        assert served is not None, result.output
+        result, served = run(*args, "--overwrite")
+        assert "--overwrite only applies with --record" in result.output and served is not None
 
     def test_record_into_a_folder_is_refused(self, run, bag, tmp_path):
         result, _ = run("playback", bag, "--record", tmp_path)

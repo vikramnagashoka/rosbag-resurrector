@@ -4,9 +4,9 @@
 // components and the toast provider are real.
 
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { api, ApiError, type Bag, type Dataset } from './api'
+import { api, ApiError, type Bag, type Dataset, type SystemPaths } from './api'
 import { ErrorToastProvider, runWithToast, useErrorToast } from './ErrorToast'
 import TrimExportPopover from './components/TrimExportPopover'
 import ClassicDatasets from './pages/Datasets'
@@ -99,6 +99,18 @@ describe('trim popover', () => {
     expect(trim).toHaveBeenCalledTimes(3)
   })
 
+  it('suggests a folder the dashboard may write, and says which those are', async () => {
+    // Would catch: RESURRECTOR_ALLOWED_ROOTS=/data/bags, and the popover
+    // suggesting ./export/… (refused) under "allowed: $HOME, $TMP, dashboard cwd".
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/bags/run_7.mcap' } as Bag)
+    vi.spyOn(api, 'getSystemPaths').mockResolvedValue(
+      { output_base: '/data/bags', allowed_roots: ['/data/bags', '/mnt/more'] } as SystemPaths)
+    renderPopover(['/imu/data'], ['/imu/data'])
+    await waitFor(() => expect(within(popover()).getByLabelText(/^Output/))
+      .toHaveValue('/data/bags/export/run_7/trim_0.00-1.00s.mcap'))
+    expect(popover()).toHaveTextContent('allowed: /data/bags, /mnt/more')
+  })
+
   it('names a file for one topic and a folder for several', async () => {
     // Would catch: ./trimmed.csv typed, and imu_data.csv written loose in
     // the folder around it, over a full export's file of that name; a label
@@ -184,6 +196,19 @@ describe('trim popover', () => {
     expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
   })
 
+  it('a late refusal to trim cannot offer to overwrite another file', async () => {
+    let fail!: () => void
+    vi.spyOn(api, 'trimRange').mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = () => reject(inUse())
+    }))
+    renderPopover()
+    fireEvent.click(exportButton())
+    fireEvent.change(within(popover()).getByLabelText('Output file'), { target: { value: './other.mcap' } })
+    fail()
+    await screen.findByRole('alert')
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+  })
+
   it('announces a failure once when the popover was closed before it', async () => {
     // Would catch: a trim that fails after its popover was closed (an
     // overlay click closes it mid-export) never being announced, because
@@ -206,7 +231,7 @@ describe('trim popover', () => {
   })
 })
 
-const HOLDS = { bags: ['/data/run_1.mcap'], topics: null, sync: null, downsample_hz: null }
+const HOLDS = { bags: ['/data/run_1.mcap'], missing: [], changed: [], topics: null, sync: null, downsample_hz: null }
 const DATASET: Dataset = {
   id: 1, name: 'pick-place', description: '', created_at: '', updated_at: '',
   versions: [
@@ -285,6 +310,27 @@ describe.each([
     expect(left).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
   })
 
+  it('keeps on the page what the server said about a new version', async () => {
+    // Would catch: a version whose export can only fail, added without a word.
+    const NOTE = "/gizmo can't be decoded, so exporting this version fails until its definitions are loaded."
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    vi.spyOn(api, 'listBags').mockResolvedValue(
+      [{ id: 1, path: '/data/run_1.mcap', topics: [{ name: '/imu', message_type: '', message_count: 1 }] }] as unknown as Bag[])
+    vi.spyOn(api, 'getBagDecoders').mockResolvedValue({ undecodable: [], loaded_paths: [] })
+    vi.spyOn(api, 'createDatasetVersion').mockResolvedValueOnce({ name: 'pick-place', version: '3.0', notes: [NOTE] })
+      .mockResolvedValueOnce({ name: 'pick-place', version: '4.0', notes: [] })
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    for (const [version, noted] of [['3.0', true], ['4.0', false]] as const) {
+      fireEvent.click(screen.getByRole('button', { name: 'New version' }))
+      fireEvent.change(screen.getByLabelText('Version'), { target: { value: version } })
+      fireEvent.click(await within(screen.getByRole('dialog')).findByText('run_1.mcap'))
+      fireEvent.click(screen.getByRole('button', { name: 'Add version' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(screen.queryByText(NOTE) !== null).toBe(noted)
+    }
+  })
+
   it('asks before it replaces another version, and does when told to', async () => {
     // Would catch: a 409 with no way on from the page.
     vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
@@ -297,6 +343,53 @@ describe.each([
     expect(await screen.findByTestId('export-result')).toBeInTheDocument()
     expect(send.mock.calls).toEqual([
       ['pick-place', '1.0', './datasets', false], ['pick-place', '1.0', './datasets', true]])
+  })
+
+  it('a late refusal to write one folder cannot offer to overwrite another', async () => {
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    let fail!: () => void
+    vi.spyOn(api, 'exportDatasetVersion').mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = () => reject(inUse())
+    }))
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Export/ }))
+    fireEvent.change(screen.getByDisplayValue('./datasets'), { target: { value: './other' } })
+    fail()
+    await screen.findByRole('alert')
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+  })
+
+  it('releases a pending suggestion and retires the old overwrite offer together on blur', async () => {
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    const send = vi.spyOn(api, 'exportDatasetVersion').mockRejectedValueOnce(inUse())
+    let suggest!: (p: SystemPaths) => void
+    const answer = new Promise<SystemPaths>(resolve => { suggest = resolve })
+    vi.spyOn(api, 'getSystemPaths').mockReturnValue(answer)
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Export/ }))
+    const overwrite = await screen.findByRole('button', { name: 'Overwrite' })
+    const field = screen.getByDisplayValue('./datasets')
+    fireEvent.focus(field)
+    await act(async () => {
+      suggest({ output_base: '/data', allowed_roots: ['/data'] } as SystemPaths)
+      await answer
+    })
+    expect(field).toHaveValue('./datasets')
+    expect(overwrite).toBeInTheDocument()
+    fireEvent.blur(field)
+    expect(field).toHaveValue('/data/datasets')
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+    expect(send.mock.calls).toEqual([['pick-place', '1.0', './datasets', false]])
+  })
+
+  it('suggests a folder the dashboard may write', async () => {
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    vi.spyOn(api, 'getSystemPaths').mockResolvedValue({ output_base: '/data/bags', allowed_roots: ['/data/bags'] } as SystemPaths)
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    expect(await screen.findByDisplayValue('/data/bags/datasets')).toBeInTheDocument()
   })
 
   it('shows a version added in a terminal when the page is back in front', async () => {

@@ -11,6 +11,7 @@ Two new pieces of the WebSocket bridge protocol:
      ``{filters: {topic: polars_expr_str}}``. Each expression is a
      Polars predicate evaluated per-message — only matching messages
      get forwarded. AST-sandboxed (no ``__import__``, no module access).
+     Each subscribe replaces the one before, its filters included.
 
 Run:
     python examples/22_bridge_events_and_filters.py

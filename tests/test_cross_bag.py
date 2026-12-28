@@ -16,6 +16,7 @@ from resurrector.core.cross_bag import (
 )
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 from tests.fixtures.run_bags import T0, write_run
+from tests.fixtures.typed_bag import write_typed_bag
 
 
 @pytest.fixture
@@ -96,6 +97,20 @@ class TestAlignBagsByOffset:
             sub = df.filter(pl.col("bag_label") == label)
             assert sub.height <= 50
 
+    @pytest.mark.parametrize("n", [2000, 12_000])
+    def test_every_value_has_the_time_it_was_recorded_at(self, tmp_dir, n):
+        """Would have caught: a row with the lowest `s` and the lowest `c` of a stretch at one time, off by up to 0.29
+        of an amplitude of 1. Two fields a quarter turn apart never have their extremes together."""
+        bag = write_typed_bag(tmp_dir / "two.mcap", {"/wave": ("acme/msg/Two", "float64 s\nfloat64 c\n")}, [
+            (i * 10**9 // 200, "/wave", {"s": math.sin(math.pi * i / 20), "c": math.cos(math.pi * i / 20)})
+            for i in range(n)])
+        df = align_bags_by_offset([bag], topic="/wave")
+        t = df["relative_t_sec"].to_numpy()
+        assert len(t) == len(np.unique(t)) and 1000 <= len(t) <= 2000 and (n > 2000 or len(t) == n)
+        for name, wave in (("s", np.sin), ("c", np.cos)):
+            assert np.abs(df[name].to_numpy() - wave(10 * math.pi * t)).max() < 1e-6
+            assert df[name].max() == pytest.approx(1) and df[name].min() == pytest.approx(-1)
+
 
 class TestUniqueLabels:
     def test_names_are_never_shared(self):
@@ -117,6 +132,18 @@ class TestUniqueLabels:
         df = align_bags_by_offset([a, b], topic="/signal")
         means = dict(df.group_by("bag_label").agg(pl.col("data").mean()).iter_rows())
         assert means == {"run_a/run": 1.0, "run_b/run": 5.0}
+
+    @pytest.mark.parametrize("which", [0, 1])
+    def test_a_bag_without_messages_there_is_named(self, tmp_dir, caplog, which):
+        """Would catch: an overlay of two bags that draws one, without a word."""
+        from tests.fixtures.sync_fixtures import write_sync_fixture
+
+        times = [T0 + i * 10**8 for i in range(10)]
+        full = write_sync_fixture(tmp_dir / "full.mcap", times, times)
+        empty = write_sync_fixture(tmp_dir / "empty.mcap", times, [])
+        bags = [full, empty] if which else [empty, full]
+        assert align_bags_by_offset(bags, topic="/joint_states")["bag_label"].unique().to_list() == ["full"]
+        assert "empty has no messages on /joint_states, so it isn't in the overlay." in caplog.messages
 
 
 class TestDifferenceOfBags:
@@ -175,6 +202,26 @@ class TestDifferenceOfBags:
             pieces = list(_interpolated(cut(base, m), cut(other, n), np.inf))
             assert np.array_equal(np.concatenate([p[0] for p in pieces]), base[0])
             np.testing.assert_allclose(np.concatenate([p[2] for p in pieces]), expected)
+
+    @pytest.mark.parametrize("each", [2, 3, 7])
+    def test_samples_that_share_a_time(self, tmp_dir, each):
+        """Would catch: two copies of one recording on simulated time, with two messages to a time, 1.0 apart."""
+        a = write_run(tmp_dir / "a.mcap", [(i // each / 10, float(i % each)) for i in range(20 * each)])
+        _, v = difference_of_bags(a, a, "/signal", "data")
+        assert v.tolist() == [0.0] * 20 * each
+
+        t = np.repeat(np.arange(30, dtype=np.int64), each)
+        base, other = (t, np.arange(len(t)) * 1.0), (t, np.arange(len(t)) * 1.0 + 5)
+
+        def cut(series, size):
+            return ((series[0][i:i + size], series[1][i:i + size]) for i in range(0, len(series[0]), size))
+
+        for m, n in ((len(t), len(t)), (1, 1), (4, 3), (5, 2), (len(t), 1), (1, len(t))):
+            pieces = list(_interpolated(cut(base, m), cut(other, n), np.inf))
+            assert (np.concatenate([p[2] - p[1] for p in pieces]) == 5).all(), (m, n)
+        # One with a single sample at each time goes with every one of the other's there.
+        lone = (t[::each], other[1][::each])
+        assert np.concatenate([p[2] for p in _interpolated(cut(base, 4), cut(lone, 3), np.inf)]).tolist() == np.repeat(lone[1], each).tolist()
 
     def test_names_the_bag_without_the_field(self, tmp_dir):
         a = write_run(tmp_dir / "a.mcap", self._wave(10))

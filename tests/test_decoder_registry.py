@@ -13,10 +13,13 @@ placeholder, removing a built-in restores the placeholder.
 
 from __future__ import annotations
 
+import gc
 import struct
+import weakref
 
 import pytest
 
+from resurrector.ingest import ros1msg, ros2msg
 from resurrector.ingest.parser import (
     _DECODER_REGISTRY,
     _parse_cdr_message,
@@ -171,12 +174,11 @@ class TestDecoderErrors:
         assert result["_msg_type"] == "never/registered/Type"
         assert result["_raw_size"] == 7
 
-    def test_too_short_payload_returns_empty(self):
-        # < 4 bytes can't have a CDR header
-        result = _parse_cdr_message("anything", b"")
-        assert result == {}
-        result = _parse_cdr_message("anything", b"\x00")
-        assert result == {}
+    @pytest.mark.parametrize("data", [b"", b"\x00"])
+    def test_too_short_a_payload_is_a_failure(self, data):
+        """Would catch: a message under 4 bytes, which can't have a CDR header, read as one without fields."""
+        assert _parse_cdr_message("sensor_msgs/msg/Imu", data)["_parse_error"]
+        assert "_unparsed" in _parse_cdr_message("anything", data)
 
 
 # ---------------------------------------------------------------------------
@@ -269,3 +271,30 @@ class TestEndToEnd:
         assert "b" in df.columns
         assert df["a"].to_list() == [0, 1, 2]
         assert df["b"].to_list() == [0, 10, 20]
+
+
+@pytest.mark.parametrize("compiled", [ros2msg.compile_decoder, ros1msg.to_ros2])
+def test_a_definition_that_cant_be_used_keeps_no_table(compiled):
+    """Would catch: each try at a topic that doesn't decode holding what its
+    caller had, a bag or a table, for as long as the program runs."""
+    class Table:
+        pass
+
+    held, said = [], []
+
+    def caller():
+        table = Table()
+        held.append(weakref.ref(table))
+        try:
+            compiled("a/msg/B", b"nope/Missing x")
+        except ros2msg.UnsupportedSchema as e:
+            said.append((str(e), e.missing))
+
+    gc.disable()
+    try:
+        for _ in range(3):
+            caller()
+        assert [table() for table in held] == [None] * 3
+        assert len(said) == 3 and len(set(said)) == 1 and "nope/Missing" in said[0][0]
+    finally:
+        gc.enable()

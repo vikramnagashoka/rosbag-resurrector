@@ -133,17 +133,17 @@ def test_short_scans_and_plain_lists(ranges):
 def test_a_rate_of_zero_or_less_is_an_error(hz, tmp_path):
     # Would have caught: ZeroDivisionError for 0, and no rows at all for -1.
     df = pl.DataFrame({"timestamp_ns": [0, 10**9, 2 * 10**9]})
-    with pytest.raises(ValueError, match="must be above 0"):
+    with pytest.raises(ValueError, match="must be above 0|must be a number"):
         downsample_temporal(df, hz)
-    with pytest.raises(ValueError, match="must be above 0"):
+    with pytest.raises(ValueError, match="must be above 0|must be a number"):
         list(iter_downsample_temporal([df], hz))
 
     from resurrector import BagFrame
     from resurrector.demo.sample_bag import BagConfig, generate_bag
     bf = BagFrame(generate_bag(tmp_path / "b.mcap", BagConfig(duration_sec=0.2)))
     for kwargs in ({}, {"split": {"a": 0.5, "b": 0.5}}):
-        with pytest.raises(ValueError, match="downsample rate.* must be above 0"):
+        with pytest.raises(ValueError, match="downsample rate.* must be (above 0|a number)"):
             bf.export(["/imu/data"], output=str(tmp_path / "out"), downsample_hz=hz, **kwargs)
-    with pytest.raises(ValueError, match="downsample rate.* must be above 0"):
+    with pytest.raises(ValueError, match="downsample rate.* must be (above 0|a number)"):
         Exporter().export(bf, ["/imu/data"], output_dir=str(tmp_path / "out"), downsample_hz=hz, sync=True)
     assert not (tmp_path / "out").exists()

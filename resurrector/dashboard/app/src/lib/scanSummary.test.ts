@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { scanLine } from './scanSummary'
 
-const bad = (file: string) => ({ file, error: "it isn't an MCAP file", kind: 'unknown' as const })
+const bad = (file: string) => ({ file, name: file, error: "it isn't an MCAP file", kind: 'unknown' as const })
 
 describe('scanLine', () => {
   it('counts what was indexed', () => {

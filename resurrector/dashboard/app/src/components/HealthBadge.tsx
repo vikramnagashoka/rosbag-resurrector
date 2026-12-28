@@ -1,5 +1,6 @@
 import React from 'react'
 import type { Bag } from '../api'
+import { incompleteTitle } from '../notebook/types'
 
 interface Props {
   score: number | null
@@ -9,13 +10,13 @@ interface Props {
 
 // The badge of a bag as the index has it.
 export function BagBadge({ bag, size }: { bag: Bag; size?: Props['size'] }) {
-  if (bag.damage) {
+  if (bag.damage || bag.missing_part) {
     return (
       <span
-        title={`Not scored: ${bag.damage} The rest of it reads.`}
+        title={bag.damage ? `Not scored: ${bag.damage}` : incompleteTitle(bag.missing_part!, bag.health_score)}
         style={{ color: '#f85149', fontSize: size === 'small' ? '11px' : '13px', whiteSpace: 'nowrap' }}
       >
-        DAMAGED
+        {bag.damage ? 'DAMAGED' : 'INCOMPLETE'}
       </span>
     )
   }

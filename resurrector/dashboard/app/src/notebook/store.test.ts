@@ -28,7 +28,7 @@ const A = bag(1, '/data/a.mcap'), B = bag(2, '/data/b.mcap')
 const plot = (id = 'c1') => ({ id, type: 'plot' as const, topic: '/imu', window: [14, 15.2] as [number, number] })
 const blank = (id: string, fields: Partial<Notebook> = {}): Notebook => ({
   ...loadNotebooks([]).notebooks[0], id, title: 'Untitled investigation', bag: '—', health: NO_BAG_HEALTH,
-  durationLabel: '—', durationSec: 0, startNs: 0, topicCount: 0, messageCount: 0, bagTopics: [], cells: [], ...fields,
+  durationLabel: '—', durationSec: 0, topicCount: 0, messageCount: 0, bagTopics: [], cells: [], ...fields,
 })
 
 describe('a reload', () => {

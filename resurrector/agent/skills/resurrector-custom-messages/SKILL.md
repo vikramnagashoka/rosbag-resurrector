@@ -12,7 +12,9 @@ metadata:
 A Resurrector tool returns `{"error": {"code": "undecodable_topics", ...}}`,
 or `bag_summary` lists topics under `undecodable`. The error's `topics`
 names each topic, its `message_type` and the `reason`; its `choices` are
-`load_definitions`, `health_only` and `stop`.
+those of `load_definitions`, `health_only` and `stop` that can help. When the
+`reason` is a damaged part of the bag, ask the user for a new copy of it: no
+definitions can help, and no health check covers the topic.
 
 ## How to call the tools
 

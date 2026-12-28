@@ -61,12 +61,14 @@ def scan(*args):
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, duckdb.InterruptException])
 def test_ctrl_c_stops_the_scan_and_keeps_what_is_done(folder, db, monkeypatch, interrupt):
     """DuckDB takes the signal itself while it runs a query and raises its own exception."""
-    def stop_at_b(index, scanned, **kwargs):
+    write = BagIndex.upsert_bag
+
+    def stop_at_b(self, scanned, *args, **kwargs):
         if scanned.path.name == "b.mcap":
             raise interrupt("INTERRUPT Error: Interrupted!")
-        return index_bag(index, scanned, **kwargs)
+        return write(self, scanned, *args, **kwargs)
 
-    monkeypatch.setattr(indexer, "index_bag", stop_at_b)
+    monkeypatch.setattr(BagIndex, "upsert_bag", stop_at_b)
     result = scan(folder, "--db", db)
     assert result.exit_code == 130 and "Stopped. Indexed 1 of 3 bag(s)" in result.output
     assert "Error" not in result.output
@@ -80,7 +82,7 @@ def test_a_real_ctrl_c(folder, db):
     # hands down an ignored SIGINT, and Python then leaves it ignored.
     code = ("import signal; signal.signal(signal.SIGINT, signal.default_int_handler)\n"
             "import sys, time; from resurrector.ingest import indexer; real = indexer.index_bag\n"
-            "def slow(*a, **kw):\n    r = real(*a, **kw); print('one done', flush=True); time.sleep(60); return r\n"
+            "def slow(*a, **kw):\n    r = real(*a, **kw); print('one done', flush=True)\n    for _ in range(600): time.sleep(0.1)\n    return r\n"
             "indexer.index_bag = slow\nfrom resurrector.cli.main import app\nsys.argv = ['resurrector', *sys.argv[1:]]\napp()")
     p = subprocess.Popen([sys.executable, "-c", code, "scan", str(folder), "--db", str(db)],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -158,7 +160,7 @@ def test_what_another_version_said_of_a_bag_is_looked_at_again(folder, db, monke
             index.update_health_score(bag_id, None, damage, first.ctime_ns)
         assert index.up_to_date(first)
         with monkeypatch.context() as m:
-            m.setattr("resurrector.ingest.indexer.__version__", "99.0")
+            m.setattr("resurrector.ingest.indexer.code_version", lambda: "99.0")
             assert not index.up_to_date(first)
     index.close()
 

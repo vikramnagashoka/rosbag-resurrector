@@ -6,7 +6,7 @@ import NotebookPageShell from '../NotebookPageShell'
 import ExportFailure from '../../components/ExportFailure'
 import ExportLeftovers from '../../components/ExportLeftovers'
 import NewVersion from '../../components/NewVersion'
-import VersionContents from '../../components/VersionContents'
+import VersionContents, { AddedNotes } from '../../components/VersionContents'
 import { count, fmtWhen } from '../../lib/format'
 import CopyCommand from '../CopyCommand'
 
@@ -72,6 +72,7 @@ export default function DatasetsPage() {
           className="nb-export-error nb-ds-export-error" message={ds.failed.message} onOverwrite={ds.overwrite}
         />
       )}
+      <AddedNotes added={ds.added} className="nb-export-left nb-ds-export-error" />
       {exported && (
         <div className="nb-ds-export-error">
           <div className="nb-export-result" data-testid="export-result">Exported to {exported.output}</div>
@@ -111,7 +112,7 @@ export default function DatasetsPage() {
 
               <label className="nb-ds-exportrow">
                 <span>Export output dir</span>
-                <input className="nb-scan-input" value={ds.exportPath} onChange={e => ds.setExportPath(e.target.value)} />
+                <input className="nb-scan-input" value={ds.exportPath} {...ds.holdExportPath} onChange={e => ds.setExportPath(e.target.value)} />
               </label>
 
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

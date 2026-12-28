@@ -64,7 +64,7 @@ def main() -> None:
             if msg.raw_data is None:
                 continue
             for tf in parse_tf_message(msg.raw_data, is_static=is_static):
-                tree.add(tf)
+                tree.add(tf, msg.timestamp_ns)
 
     print(f"  frames: {sorted(tree.frames())}")
     print(f"  roots:  {tree.root_frames()}")

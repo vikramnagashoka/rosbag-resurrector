@@ -94,6 +94,7 @@ class Panel {
 
     add(time, fields) {
         this.times.push(time);
+        if (this.times.length % 100 === 0) this.trim(time - 60); // the longest window, so choosing it has data
         for (const [name, value] of fields) {
             const s = this.byName.get(name) || this.addSeries(name);
             s.values.length = this.times.length - 1; // a field this topic doesn't always have
@@ -335,7 +336,7 @@ class ResurrectorViewer {
             this.redraw = true;
         } else if (data.type === 'dropped') {
             $('dropped').hidden = false;
-            $('dropped').textContent = `This page can't keep up: ${data.total.toLocaleString()} messages left out so far, `
+            $('dropped').textContent = `This page can't keep up: ${data.total.toLocaleString('en-US')} messages left out so far, `
                 + 'spread evenly. Untick topics, lower the speed, or start the bridge with --max-rate.';
         } else if (data.type === 'error') {
             this.notice(data.details.map((d) => [d.topic, d.reason].filter(Boolean).join(': ')).join('; '));
@@ -398,6 +399,7 @@ class ResurrectorViewer {
         }));
         for (const [name, card] of this.cards) {
             card.note.textContent = topics.find((t) => t.name === name)?.note || '';
+            if (card.note.textContent) card.waiting.hidden = true; // it's about a message that came
         }
     }
 
@@ -431,20 +433,21 @@ class ResurrectorViewer {
     frame() {
         const now = performance.now();
         if (now < this.nextDraw || this.start === null) return;
-        const panels = this.panels();
-        if (!this.redraw && !panels.some((p) => p.changed)) return;
+        const view = $('plots-container').getBoundingClientRect();
+        const inView = (panel) => { // the others are drawn when scrolled to
+            const box = panel.el.getBoundingClientRect();
+            return box.bottom >= view.top && box.top <= view.bottom;
+        };
+        if (!this.redraw && !this.panels().some((p) => p.changed && inView(p))) return;
         const to = Math.max((this.latest ?? this.start) - this.start, this.window), from = to - this.window;
         const at = this.hover === null ? null : from + this.hover * this.window;
         const values = this.redraw || now >= this.nextValues;
         this.redraw = false;
-        const view = $('plots-container').getBoundingClientRect();
         for (const [topic, card] of this.cards) {
             const events = this.events.filter((e) => !e.topic || e.topic === topic)
                 .map((e) => ({ time: e.time - this.start, text: e.text }));
             for (const panel of card.panels.values()) {
-                panel.trim(to - 60); // the longest window, so choosing it has data
-                const box = panel.el.getBoundingClientRect();
-                if (box.bottom < view.top || box.top > view.bottom) continue; // drawn when scrolled to
+                if (!inView(panel)) { panel.changed = true; continue; }
                 panel.draw(from, to, at, events);
                 if (values) panel.showValues(at);
                 panel.changed = false;
@@ -471,7 +474,13 @@ class ResurrectorViewer {
         if (status.error) this.notice(status.error);
         $('skipped').hidden = !status.skipped_by_max_rate;
         $('skipped').textContent = `--max-rate ${status.max_rate_hz} left out `
-            + `${(status.skipped_by_max_rate || 0).toLocaleString()} messages so far, evenly spread.`;
+            + `${(status.skipped_by_max_rate || 0).toLocaleString('en-US')} messages so far, evenly spread.`;
+        const failed = Object.entries(status.failed_to_decode || {});
+        $('failed').hidden = !failed.length;
+        const lines = failed.slice(0, 5).map(([topic, { messages: n, first_error: error }]) => `${topic}: ${n.toLocaleString('en-US')} `
+            + `${n === 1 ? 'message' : 'messages'} so far failed to decode, so nothing is drawn there.${error ? ` The first error: ${error}` : ''}`);
+        if (failed.length > 5) lines.push(`And ${failed.length - 5} more topics.`);
+        $('failed').replaceChildren(...lines.map(text => Object.assign(document.createElement('div'), { textContent: text })));
         if (status.mode === 'live') {
             const waiting = status.waiting || [];
             $('state-text').textContent = waiting.length ? `Live. Nobody publishes ${waiting.join(', ')} yet.` : 'Live';
@@ -497,7 +506,8 @@ class ResurrectorViewer {
     }
 
     showPosition(sec) {
-        $('time-display').textContent = `${sec.toFixed(1)} s / ${this.duration.toFixed(1)} s`;
+        const digits = this.duration > 0 && this.duration < 1 ? 1 - Math.floor(Math.log10(this.duration)) : 1;
+        $('time-display').textContent = `${sec.toFixed(digits)} s / ${this.duration.toFixed(digits)} s`;
     }
 
     showSpeed(speed) {

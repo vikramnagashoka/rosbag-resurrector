@@ -6,7 +6,7 @@ import { useTitle } from '../lib/useTitle'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from '../components/ExportFailure'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from '../components/ExportLeftovers'
 import NewVersion from '../components/NewVersion'
-import VersionContents from '../components/VersionContents'
+import VersionContents, { AddedNotes } from '../components/VersionContents'
 import { count, fmtWhen } from '../lib/format'
 
 const fieldStyle: React.CSSProperties = {
@@ -143,6 +143,7 @@ export default function Datasets() {
           style={{ ...CLASSIC_EXPORT_FAILURE_STYLE, marginBottom: 24 }}
         />
       )}
+      <AddedNotes added={ds.added} style={{ ...CLASSIC_LEFTOVERS_STYLE, marginBottom: 24 }} />
       {exported && (
         <div style={{ marginBottom: 24 }}>
           <div data-testid="export-result" style={{ color: '#3fb950', fontSize: 13, overflowWrap: 'anywhere', marginBottom: 6 }}>
@@ -237,6 +238,7 @@ export default function Datasets() {
                 <input
                   id="dataset-export-dir"
                   value={ds.exportPath}
+                  {...ds.holdExportPath}
                   onChange={e => ds.setExportPath(e.target.value)}
                   style={{
                     background: '#0d1117',

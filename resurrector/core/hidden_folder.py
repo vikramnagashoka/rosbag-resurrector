@@ -321,7 +321,7 @@ def _read_record(hidden: Path, inside: Inside) -> _Record:
 def _as_written(path: Path, name: str, wrote: dict[str, list]) -> bool:
     """Whether the file or Zarr store ``path`` is what the export wrote as ``name``."""
     if not path.is_dir() or path.is_symlink():
-        return name in wrote and same_file(path, wrote[name]) is not None
+        return name in wrote and same_file(path, wrote[name], verify=bool(wrote[name][2])) is not None
     return all(Path(f).name in NOT_FILES or _as_written(path / f, f"{name}/{f}", wrote) for f in files_in(path))
 
 

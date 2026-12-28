@@ -133,8 +133,9 @@ class TestConfigOnABag:
         assert issues(None, "/late", late) == []
         assert issues(HealthConfig(completeness_threshold=0.01), "/late", late) == ["topic_completeness"]
         assert issues(None, "/slow", slow) == ["message_rate_stability"]
-        assert issues(HealthConfig(rate_drop_window_ms=10_000, gap_multiplier=3), "/slow", slow) == []
-        assert issues(HealthConfig(rate_drop_threshold=0.6, gap_multiplier=3), "/slow", slow) == []
+        # The messages it lacks are counted all the same; gap_multiplier only says which are listed one by one.
+        assert issues(HealthConfig(rate_drop_window_ms=10_000, gap_multiplier=3), "/slow", slow) == ["time_gaps"]
+        assert issues(HealthConfig(rate_drop_threshold=0.6, gap_multiplier=3), "/slow", slow) == ["time_gaps"]
         assert issues(None, "/size", ref, sizes) == []
         assert issues(HealthConfig(size_deviation_threshold=0.3), "/size", ref, sizes) == ["message_size_anomalies"]
         assert issues(HealthConfig(min_messages_for_rate_check=1000), "/slow", slow) == []

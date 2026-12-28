@@ -1,9 +1,12 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useId, useRef, useState } from 'react'
 import { api, Bag, bagLabel, NewDatasetVersion } from '../api'
-import { LEROBOT_DEFAULT_FPS, isLerobot, rateError, syncAndRateParams } from '../exportOptions'
+import { LEROBOT_DEFAULT_FPS, fpsRoundingHint, isLerobot, rateError, syncAndRateParams } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
-import { useLoad } from '../lib/useLoad'
+import { useBags } from '../lib/useBags'
+import type { VersionProblem } from '../lib/useDatasets'
+import { SYNC_DEFAULTS, SYNC_METHODS, readSettings, toleranceError } from '../lib/syncSettings'
 import BagPicker from './BagPicker'
+import SyncSettings from './SyncSettings'
 
 // Adds a version to a dataset, for both Datasets pages: which bags, which of
 // the topics they share, and how to export them. Writes no data; Export on
@@ -33,13 +36,14 @@ const CLASSIC: Record<string, React.CSSProperties> = {
   topics: { border: '1px solid #30363d', borderRadius: 6, padding: '8px 10px', background: '#0d1117', maxHeight: 200, overflowY: 'auto' },
   topic: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, padding: '2px 0', overflowWrap: 'anywhere' },
   note: { fontSize: 12, color: '#8b949e', marginTop: 6 },
+  wrong: { fontSize: 12, color: '#f85149', marginTop: 6 },
   error: { fontSize: 13, color: '#e1e4e8', border: '1px solid #f85149', borderRadius: 6, padding: '8px 12px', marginTop: 12, overflowWrap: 'anywhere' },
   button: { background: '#21262d', border: '1px solid #30363d', borderRadius: 6, padding: '6px 14px', color: '#e1e4e8', cursor: 'pointer' },
   primary: { background: '#238636', border: 'none', borderRadius: 6, padding: '6px 14px', color: '#fff', cursor: 'pointer' },
 }
 const NOTEBOOK: Record<string, string> = {
   backdrop: 'nb-modal-backdrop', box: 'nb-modal nb-export', title: 'nb-panel-title', field: 'nb-modal-field',
-  topics: 'nb-export-topics', topic: 'nb-export-topic', note: 'nb-export-hint', error: 'nb-export-error',
+  topics: 'nb-export-topics', topic: 'nb-export-topic', note: 'nb-export-hint', wrong: 'nb-export-hint is-error', error: 'nb-export-error',
   button: 'nb-btn', primary: 'nb-btn nb-btn-accent',
 }
 
@@ -57,12 +61,12 @@ export function sharedTopics(bags: Pick<Bag, 'topics'>[]): { shared: string[]; s
 export default function NewVersion({ dataset, taken, onAdd, onClose, classic = false }: {
   dataset: string
   taken: string[]      // the versions it has
-  onAdd: (body: NewDatasetVersion) => Promise<string | null>   // why it didn't, or null
+  onAdd: (body: NewDatasetVersion) => Promise<VersionProblem | null>   // why it didn't, or null
   onClose: () => void
   classic?: boolean
 }) {
   const dialog = useDialog(onClose)
-  const { data: bags, problem } = useLoad(() => api.listBags(), [])
+  const { data: bags, problem } = useBags()
   const [version, setVersion] = useState(taken.length ? '' : '1.0')
   const [ids, setIds] = useState<number[]>([])
   const [off, setOff] = useState<string[]>([])          // unticked topics
@@ -70,11 +74,11 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   const [actions, setActions] = useState<string[]>([])
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState('')
-  const [tolerance, setTolerance] = useState('')
+  const [settings, setSettings] = useState(SYNC_DEFAULTS)   // but the method, which is `sync`
   const [rate, setRate] = useState('')
   const [task, setTask] = useState('')
   const [adding, setAdding] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<(VersionProblem & { of: string }) | null>(null)
 
   const look = (name: string) => (classic ? { style: CLASSIC[name] } : { className: NOTEBOOK[name] })
   const chosen = ids.flatMap(id => bags?.find(b => b.id === id) ?? [])
@@ -91,32 +95,44 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   const topics = shared.filter(t => !undecodable.includes(t))
   const ticked = topics.filter(t => !off.includes(t))
   const episodes = format === 'lerobot' || format === 'rlds'
-  const wrong = rateError(format, rate)
-    ?? (sync && !isLerobot(format) && tolerance.trim() && !(Number(tolerance) >= 0) ? 'The tolerance must be a number of milliseconds.' : null)
+  const synced = ticked.length > 1 && !isLerobot(format) ? sync : ''   // one topic has nothing to line up with
+  const rateErr = rateError(format, rate)
+  const rateNote = rateErr ?? fpsRoundingHint(format, rate)
+  const rateNoteId = useId()
+  const wrong = rateErr ?? (synced ? toleranceError(settings.tolerance) : null)   // said at the field
   const exists = taken.includes(version.trim())
   const missing = !version.trim() ? 'Give the version a name.'
     : exists ? `“${dataset}” already has a version ${version.trim()}.`
       : !chosen.length ? 'Pick at least one bag.'
-        : !ticked.length ? 'Tick at least one topic.' : wrong
+        : !ticked.length ? 'Tick at least one topic.' : wrong && 'A field above isn’t right yet.'
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault()
+  const actionTopics = episodes ? actions.filter(t => ticked.includes(t)) : []
+  // What a refused action is about: with another one picked, neither the
+  // reason nor the offer to take it anyway is about this form.
+  const of = JSON.stringify([format, ids, actionTopics])
+  const shown = error?.notAnAction && error.of !== of ? null : error
+  // It is at the end of a form that is often longer than the screen.
+  const why = useRef<HTMLDivElement>(null)
+  useEffect(() => { why.current?.scrollIntoView?.({ block: 'nearest' }) }, [error])
+
+  async function add(allowAnyAction = false) {
     if (missing) return
     setAdding(true)
-    const why = await onAdd({
+    const aligned = synced ? readSettings({ ...settings, method: synced }, ticked) : null
+    const failed = await onAdd({
       version: version.trim(),
       bag_refs: chosen.map(b => ({ path: b.path })),
       topics: ticked,
-      action_topics: episodes ? actions.filter(t => ticked.includes(t)) : [],
-      sync_config: sync && !isLerobot(format)
-        ? { method: sync, tolerance_ms: tolerance.trim() ? Number(tolerance) : null } : null,
+      action_topics: actionTopics,
+      ...(allowAnyAction && { allow_any_action: true }),
+      sync_config: aligned && { method: aligned.method, tolerance_ms: aligned.toleranceMs ?? null, anchor: aligned.anchor },
       export_format: format,
       downsample_hz: syncAndRateParams(format, false, rate).downsample_hz ?? null,
       metadata: episodes && task.trim() ? { task: task.trim() } : {},
     })
     setAdding(false)
-    if (why === null) onClose()
-    else setError(why)
+    if (failed === null) onClose()
+    else setError({ ...failed, of })
   }
 
   const field = (name: string, input: React.ReactNode, flex?: number) => (
@@ -132,7 +148,7 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   return (
     <div {...look('backdrop')} onClick={onClose}>
       <div {...dialog} {...look('box')} aria-label={`New version of ${dataset}`} onClick={e => e.stopPropagation()}>
-        <form onSubmit={submit}>
+        <form onSubmit={e => { e.preventDefault(); add() }}>
           <h2 {...look('title')}>New version of {dataset}</h2>
           {field('Version', <input value={version} autoFocus placeholder={taken[0] ? `the last one is ${taken[0]}` : '1.0'}
             onChange={e => setVersion(e.target.value)} style={input} />)}
@@ -169,26 +185,32 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
               </select>
             ), 1)}
             {field(isLerobot(format) ? 'Frame rate (fps)' : 'Downsample (Hz)', (
-              <input value={rate} inputMode="decimal" style={input}
+              <input value={rate} inputMode="decimal" style={rateErr && input ? { ...input, border: '1px solid #f85149' } : input}
+                aria-invalid={rateErr ? true : undefined} aria-describedby={rateNote ? rateNoteId : undefined}
                 placeholder={isLerobot(format) ? `default ${LEROBOT_DEFAULT_FPS}` : 'every message'}
                 onChange={e => setRate(e.target.value)} />
             ), 1)}
           </div>
+          {rateNote && <div id={rateNoteId} {...look(rateErr ? 'wrong' : 'note')}>{rateNote}</div>}
           {!isLerobot(format) && (
-            <div style={{ display: 'flex', gap: 12 }}>
+            <>
               {field('Synchronize topics', (
-                <select value={sync} onChange={e => setSync(e.target.value)} style={input}>
-                  <option value="">no, a table per topic</option>
-                  <option value="nearest">nearest</option>
-                  <option value="interpolate">interpolate</option>
-                  <option value="sample_and_hold">sample and hold</option>
+                <select value={synced} disabled={ticked.length < 2} onChange={e => setSync(e.target.value)} style={input}>
+                  <option value="">{ticked.length < 2 ? 'needs two topics or more' : 'no, a table per topic'}</option>
+                  {SYNC_METHODS.map(([method, label]) => <option key={method} value={method}>{label}</option>)}
                 </select>
-              ), 1)}
-              {sync && field('Tolerance (ms)', (
-                <input value={tolerance} inputMode="decimal" style={input}
-                  placeholder={sync === 'nearest' ? 'default 50' : 'no limit'} onChange={e => setTolerance(e.target.value)} />
-              ), 1)}
-            </div>
+              ))}
+              {synced && (
+                <SyncSettings
+                  ownMethod topics={ticked} value={{ ...settings, method: synced }}
+                  onChange={change => setSettings(now => ({ ...now, ...change }))}
+                  row={{ style: { display: 'flex', flexWrap: 'wrap', columnGap: 12 } }}
+                  field={classic ? { style: { ...CLASSIC.field, flex: 1 } } : { className: 'nb-modal-field', style: { flex: 1, minWidth: 0 } }}
+                  name={classic ? { style: CLASSIC.name } : undefined} input={{ style: input }}
+                  error={classic ? { style: { ...CLASSIC.wrong, flexBasis: '100%', marginTop: 0 } } : { className: NOTEBOOK.wrong, style: { flexBasis: '100%', margin: '0 0 6px' } }}
+                />
+              )}
+            </>
           )}
           {episodes && (
             <>
@@ -212,7 +234,19 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
             </>
           )}
 
-          {error && <div {...look('error')} role="alert">{error}</div>}
+          {shown && (
+            <div ref={why} className={classic ? undefined : NOTEBOOK.error} role="alert"
+              style={{ ...(classic && CLASSIC.error), scrollMarginBottom: 80 /* and the buttons under it */ }}>
+              {shown.message}
+              {shown.notAnAction && (
+                <div style={{ marginTop: 8 }}>
+                  <button type="button" {...look('button')} disabled={adding || !!missing} onClick={() => add(true)}>
+                    Add it anyway
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {missing && <div {...look('note')}>{missing}</div>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
             <button type="button" {...look('button')} onClick={onClose}>Cancel</button>

@@ -16,26 +16,27 @@ export interface Derived {
 // topic has only its highs and lows, which up close is another signal.
 export function useDerived(
   derived: Derived[], range: { start: number; end: number } | null,
-): { lines: Line[]; problems: string[] } {
+): { lines: Line[]; problems: string[]; notes: string[] } {
   const file = useBagFile()
-  const [state, setState] = useState<{ lines: Line[]; problems: string[] }>({ lines: [], problems: [] })
+  const [state, setState] = useState<ReturnType<typeof useDerived>>({ lines: [], problems: [], notes: [] })
   useEffect(() => {
     if (derived.length === 0) {
-      setState({ lines: [], problems: [] })
+      setState({ lines: [], problems: [], notes: [] })
       return
     }
     let live = true
     Promise.all(derived.map(({ label, request }) =>
       api.previewTransform({ ...request, max_points: 2000, start_sec: range?.start, end_sec: range?.end })
         .then(
-          r => ({ line: { ...resultLine(r), label }, problem: null }),
-          e => ({ line: null, problem: `${label}: ${String(e?.message ?? e)}` }),
+          r => ({ line: { ...resultLine(r), label }, problem: null, notes: r.notes }),
+          e => ({ line: null, problem: `${label}: ${String(e?.message ?? e)}`, notes: [] }),
         ),
     )).then(all => {
       if (!live) return
       setState({
         lines: all.flatMap(r => r.line ?? []),
         problems: all.flatMap(r => r.problem ?? []),
+        notes: all.flatMap(r => r.notes ?? []),
       })
     })
     return () => { live = false }

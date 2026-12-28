@@ -214,6 +214,21 @@ class TestRender:
             f"pip extras bracket eaten by Rich markup parser; output was:\n{out}"
         )
 
+    def test_every_extra_has_a_row(self, monkeypatch):
+        # Would catch: an extra `doctor` says nothing of ([copilot] and
+        # [publish]), though the README sends you there for which are active.
+        import re
+        extras = set(re.findall(r"rosbag-resurrector\[([a-z0-9-]+)\]'` \|", (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")))
+        assert len(extras) == 7
+        found = importlib.util.find_spec
+        absent = {"cv2", "sentence_transformers", "zarr", "lerobot", "tensorflow", "anthropic", "huggingface_hub", "rosbags"}
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name in absent else found(name, *a))
+        for name in absent:
+            monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.setattr("shutil.which", lambda *a, **k: None)
+        said = " ".join(f"{r.fix_hint} {r.detail}" for r in run_all_checks() if r.status == "warn")
+        assert {e for e in extras if f"[{e}]" in said} == extras
+
     def test_optional_extras_hints_are_shell_quoted(self):
         # zsh (default on macOS since 10.15) treats unquoted square brackets
         # as glob patterns and refuses the command. Every optional fix_hint

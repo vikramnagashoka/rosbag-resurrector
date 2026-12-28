@@ -2,12 +2,13 @@
 // frame search results.
 
 import { useEffect, useState } from 'react'
+import { secText } from './format'
 
 export const FIRST_SEARCH_NOTE = 'The first search takes a few seconds longer: it loads the CLIP model.'
 
 // Seconds from the start of the bag, as the plots and `resurrector trim` count.
 export function secondsText(sec: number, digits = 2): string {
-  return `${sec.toFixed(digits)} s`
+  return `${secText(sec, digits)} s`
 }
 
 // The recorded time, for a tooltip.

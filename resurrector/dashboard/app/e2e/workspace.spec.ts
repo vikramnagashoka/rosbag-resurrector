@@ -18,14 +18,17 @@ async function openNotebook(page: Page) {
 
 // Type a command into the bar and run it; returns the cell it adds.
 async function run(page: Page, command: string): Promise<Locator> {
-  const cells = page.locator('.nb-cell')
+  const cells = page.locator('.nb-cell'), input = page.locator('.nb-cmd-input')
+  await expect(input).toBeVisible()
   const before = await cells.count()
-  const input = page.locator('.nb-cmd-input')
   await input.fill(command)
   await input.press('Enter')
   await expect(cells).toHaveCount(before + 1)
   return cells.nth(before)
 }
+
+// Whether a field is too narrow for its text.
+const cutOff = (field: Locator) => field.evaluate((e: HTMLInputElement) => e.scrollWidth > e.clientWidth)
 
 async function dragOver(page: Page, target: Locator, from: number, to: number) {
   await target.scrollIntoViewIfNeeded()
@@ -225,6 +228,8 @@ test.describe('notebook: what was recorded', () => {
       ['time in bag', 'timestamp_ns', 'ramp__data', 'late_ramp__data'], { timeout: 10_000 })
     await expect(cell.locator('tbody tr').nth(3).locator('td')).toHaveText(
       ['0.030s', '1600000000030000000', '0.03', '—'])
+    // Would catch: rows on an anchor and under a limit the page doesn't name.
+    await expect(cell.getByText('One row per message on /ramp, matched within 50 ms.')).toBeVisible()
   })
 
   test('sync: topics, method and tolerance are set in the cell, and the table follows the cursor', async ({ page }) => {
@@ -252,9 +257,14 @@ test.describe('notebook: what was recorded', () => {
     await cell.getByLabel('Tolerance').fill('20')
     await cell.getByLabel('Tolerance').press('Enter')
     await expect(cell.locator('.nb-cell-cmd')).toContainText('tolerance_ms=20')
-    await cell.getByLabel('Tolerance').fill('soon')
+    await cell.getByLabel('Tolerance').fill('2O')
     await cell.getByLabel('Tolerance').press('Enter')
-    await expect(cell.getByLabel('Tolerance')).toHaveValue('20')
+    await expect(cell.getByLabel('Tolerance')).toHaveValue('2O')
+    await expect(cell.getByText('The tolerance must be a number of milliseconds, 0 or more, or “no limit”.')).toBeVisible()
+    await expect(cell.locator('tbody tr')).toHaveCount(0)   // those are of 20
+    await expect(cell.locator('.nb-cell-cmd')).toContainText('tolerance_ms=…')
+    await cell.getByLabel('Tolerance').fill('20')
+    await cell.getByLabel('Tolerance').press('Enter')
     await expect(cell.locator('.nb-table-foot').first()).toContainText('First 50 of 2,001 rows')
 
     // Three quarters along a plot of 0 to 20 s.
@@ -275,6 +285,60 @@ test.describe('notebook: what was recorded', () => {
     await expect(cell).toContainText('Sync needs at least two topics.')
     await cell.getByLabel('Add a topic').selectOption('/ramp')
     await expect(cell.locator('tbody tr')).toHaveCount(50, { timeout: 10_000 })
+  })
+
+  test('sync: rows are shown only under the tolerance they were matched with', async ({ page }) => {
+    // Would catch: 30 typed over 3 with the rows of 3 still under it, the text
+    // gone after a reload with the old rows back, and no way to ask for no limit.
+    await openNotebook(page)
+    const cell = await run(page, 'bf.sync(["/ramp", "/joints_grow"], tolerance_ms=3)')
+    const [tolerance, rows, header] = [cell.getByLabel('Tolerance'), cell.locator('tbody tr'), cell.locator('.nb-cell-cmd')]
+    const changed = cell.getByText('The settings changed. Press Enter to see their rows.')
+    const at20ms = async () => {   // /ramp every 10 ms, /joints_grow every 100: 20 ms from the next one
+      await expect(rows).toHaveCount(50, { timeout: 10_000 })
+      const names = await cell.getByRole('columnheader').allTextContents()
+      return rows.nth(8).locator('td').nth(names.indexOf('joints_grow__position.0'))
+    }
+    await expect(await at20ms()).toHaveText('—')
+
+    await tolerance.fill('30')
+    await expect(changed).toBeVisible()
+    await expect(rows).toHaveCount(0)
+    await expect(header).toContainText('tolerance_ms=30')
+    await page.waitForTimeout(600)   // for the notebook to be kept
+    await page.reload()
+    await expect(tolerance).toHaveValue('30')
+    await expect(changed).toBeVisible()
+    await expect(rows).toHaveCount(0)
+    await tolerance.press('Enter')
+    await expect(await at20ms()).toHaveText('0.1')
+
+    await tolerance.fill('no limit')
+    expect(await cutOff(tolerance)).toBe(false)
+    await tolerance.press('Enter')
+    await expect(header).toContainText('tolerance_ms="no limit"')
+    await expect(rows).toHaveCount(50, { timeout: 10_000 })
+    await page.waitForTimeout(600)
+    await page.reload()
+    await expect(tolerance).toHaveValue('no limit')
+    await expect(rows).toHaveCount(50, { timeout: 10_000 })
+  })
+
+  test('sync: a camera can be the anchor, for a row per frame', async ({ page }) => {
+    // Would catch: "/cam_a is a camera topic; sync aligns topics with number
+    // fields" for what the Sync tab, exports and bf.sync all take.
+    await openNotebook(page)
+    const cell = await run(page, 'bf.sync(["/ramp", "/late_ramp"])')
+    await cell.getByLabel('Add a topic').selectOption('/cam_a')
+    await cell.getByLabel('Anchor').selectOption('/cam_a')
+    await cell.getByRole('button', { name: 'Leave out /late_ramp' }).click()
+    await expect(cell.locator('.nb-cell-cmd')).toHaveText('bf.sync(["/ramp", "/cam_a"], anchor="/cam_a").head()')
+    const typed = await run(page, 'bf.sync(["/ramp", "/cam_a"], anchor="/cam_a").head()')
+    for (const table of [cell, typed]) {
+      await expect(table.locator('.nb-table-foot').first()).toContainText('First 50 of 60 rows', { timeout: 10_000 })
+      const at = (await table.getByRole('columnheader').allTextContents()).indexOf('ramp__data')
+      await expect(table.locator('tbody tr').nth(1).locator('td').nth(at)).toHaveText('0.33')   // /cam_a's second frame
+    }
   })
 
   test('a transform of a field that isn’t there says so', async ({ page }) => {
@@ -331,7 +395,7 @@ test.describe('notebook: around the cells', () => {
 
     await page.goto('/n/nb-bag-9003')
     await expect(page.locator('.nb-health-pill')).toHaveText('NOT SCORED')
-    expect(await dots('.nb-list-item')).toEqual(expected)
+    await expect.poll(() => dots('.nb-list-item')).toEqual(expected)
     await page.getByRole('button', { name: /silent/ }).click()
     await expect(page.locator('.nb-health-pill')).toHaveText('EMPTY')
     await expect(page.locator('.nb-health-pill')).toHaveAttribute('title', titles[3])
@@ -339,7 +403,7 @@ test.describe('notebook: around the cells', () => {
     await page.locator('.nb-new-btn').click()
     await page.getByRole('menuitem', { name: /New notebook/ }).click()
     await expect(page.locator('.nb-bagpick-item')).toHaveCount(4)
-    expect(await dots('.nb-bagpick-item')).toEqual(expected)
+    await expect.poll(() => dots('.nb-bagpick-item')).toEqual(expected)
 
     await page.goto('/n/library')
     await expect(page.locator('.nb-lib-badge')).toHaveText(['98', '40', 'NOT SCORED', 'EMPTY'])
@@ -485,6 +549,25 @@ test.describe('notebook: the command bar', () => {
     await expect(page.locator('.nb-cell-cmd')).toHaveText(picked)
   })
 
+  test('an argument is used or refused, never left out', async ({ page }) => {
+    // Would catch: .derivative(column="orientation.y") drawing the first
+    // field, and .plot(column="data") every field.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/spiky"].low_pass(alpha=0.25, column="data")')
+    await expect(cell.locator('.nb-cell-cmd')).toHaveText('bf["/spiky"].low_pass("data", alpha=0.25)')
+    const input = page.locator('.nb-cmd-input')
+    for (const [command, says] of [
+      ['bf["/spiky"].plot(column="data")', 'plot() takes no arguments here.'],
+      ['bf["/spiky"].low_pass("data", window=5)', 'This notebook supports column and alpha for low_pass.'],
+      ['bf["/spiky"].derivative("data", column="data")', 'Give each derivative argument only once.'],
+    ]) {
+      await input.fill(command)
+      await expect(page.locator('.nb-palette')).toContainText(says)
+      await input.press('Enter')
+      await expect(page.locator('.nb-cell')).toHaveCount(1)
+    }
+  })
+
   test('query: an aggregate is one value, a mistake is a sentence', async ({ page }) => {
     // Would catch: pl.col("data").mean() answered with a 500, and Polars
     // internals on screen.
@@ -603,7 +686,7 @@ test.describe('classic Explorer', () => {
     await expect.poll(async () => Math.abs((await drawn())[0] - a)).toBeLessThan(0.05)
     expect(Math.abs((await drawn())[1] - b)).toBeLessThan(0.05)
 
-    const again = page.waitForResponse(r => /topics\/ramp\?/.test(r.url()) && !r.url().includes(`start_sec=${a}&`))
+    const again = page.waitForResponse(r => /topics\/\/ramp\?/.test(r.url()) && !r.url().includes(`start_sec=${a}&`))
     await dragOver(page, plotArea(page), 0.25, 0.75)
     const { series } = await (await again).json()
     // /ramp's value is its time: 10.5 to 11.5.
@@ -679,6 +762,50 @@ test.describe('classic Explorer', () => {
     expect(from).toBeLessThan(t)
     expect(to).toBeGreaterThan(t)
     await page.getByRole('button', { name: 'Delete bookmark halfway', exact: true }).click()
+  })
+
+  test('a zoom in value stays when a bookmark is added, until the whole topic is back', async ({ page }) => {
+    // Would catch: a chart that jumps out again for the bookmark's line, or
+    // for more points of the stretch zoomed to; and one that stays zoomed in.
+    const values = () => page.locator('div:not([role=region]) > .js-plotly-plot')
+      .evaluate((el: any) => el._fullLayout.yaxis.range.map((v: number) => Math.round(v * 10)) as number[])
+    const drag = async (x: [number, number]) => {
+      const box = (await plotArea(page).boundingBox())!
+      await page.mouse.move(box.x + box.width * x[0], box.y + box.height * 0.4)
+      await page.mouse.down()
+      await page.mouse.move(box.x + box.width * x[1], box.y + box.height * 0.6, { steps: 8 })
+      await page.mouse.up()
+    }
+    await plot(page, '/ramp')
+    const whole = await values()
+    await drag([0.5, 0.5])   // up and down only
+    await expect.poll(values).not.toEqual(whole)
+    const near = await values()
+    expect(near[1] - near[0]).toBeLessThan((whole[1] - whole[0]) / 4)
+
+    await page.getByRole('button', { name: /Add bookmark/ }).first().click()
+    const dialog = page.getByRole('dialog', { name: 'Add bookmark' })
+    await dialog.getByLabel('Time (sec)').fill('10')
+    await dialog.getByLabel('Note').fill('kept near')
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    const remove = page.getByRole('button', { name: 'Delete bookmark kept near', exact: true })
+    await expect(remove).toBeVisible()
+    await page.waitForTimeout(300)
+    expect(await values()).toEqual(near)
+
+    const more = page.waitForResponse(/topics\/\/ramp\?.*start_sec=/)
+    await drag([0.45, 0.55])
+    await more
+    await expect(zoomed(page)).toBeVisible()
+    await page.waitForTimeout(300)
+    const nearer = await values()
+    expect(nearer[1] - nearer[0]).toBeLessThan((near[1] - near[0]) / 4)
+
+    const box = (await plotArea(page).boundingBox())!
+    await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2)
+    await expect(zoomed(page)).toHaveCount(0)
+    await expect.poll(values).toEqual(whole)
+    await remove.click()
   })
 
   test('a bookmark by key at the pointer, and by button at a typed time', async ({ page }) => {
@@ -867,7 +994,7 @@ test.describe('classic Explorer', () => {
     const reason = 'Topic \'/gizmo\' has no decoder for acme_msgs/msg/Gizmo.'
     await page.route(/\/decoders$/, r => r.fulfill({ json: {
       undecodable: [{ topic: '/gizmo', message_type: 'acme_msgs/msg/Gizmo', reason: 'no .msg' }], loaded_paths: [] } }))
-    await page.route(/\/topics\/gizmo\?/, r => r.fulfill({ status: 422, json: { detail: reason } }))
+    await page.route(/\/topics\/\/gizmo\?/, r => r.fulfill({ status: 422, json: { detail: reason } }))
     await page.goto(`/classic/bag/${id}`)
     const rows = page.getByRole('button', { name: /msgs/ })
     await expect(rows.first()).toBeVisible()
@@ -903,6 +1030,51 @@ test.describe('classic Explorer', () => {
       const left = dialog.getByTestId('export-leftovers')
       await expect(left).toContainText('/cam_a: 1 field is not in the export: data (the pixels).')
       await expect(left).toContainText('export-frames')
+    })
+  }
+
+  for (const [name, url] of [['Explorer', '/classic/bag/'], ['notebook', '/n/nb-bag-']]) {
+    test(`${name}: a synced export has the anchor, method and tolerance of the dialog`, async ({ page }) => {
+      // Would catch: a dialog that aligns to the busiest topic within 50 ms
+      // whatever you need, and a setting that never reaches the file.
+      await page.goto(`${url}${bag.id}`)
+      await page.getByRole('button', { name: 'Export', exact: true }).first().click()
+      const dialog = page.getByRole('dialog', { name: 'Export data' })
+      await dialog.locator('select:has(option[value="hdf5"])').selectOption('csv')
+      await dialog.getByRole('button', { name: 'None', exact: true }).click()
+      await dialog.getByRole('checkbox', { name: '/ramp', exact: true }).check()
+      await dialog.getByLabel('Synchronize topics before export').check()
+      await expect(dialog).toContainText('Sync needs at least two topics.')
+      await expect(dialog.getByLabel('Anchor')).toHaveCount(0)
+      await dialog.getByRole('checkbox', { name: '/joints_grow', exact: true }).check()
+
+      const rows = async (folder: string) => {
+        const out = join(bag.root, `synced-${name}-${folder}`)
+        await dialog.getByLabel('Output directory').fill(out)
+        await dialog.getByRole('button', { name: 'Export', exact: true }).click()
+        await expect(dialog.getByTestId('export-result')).toContainText(folder)
+        const [head, ...lines] = readFileSync(join(out, 'synced.csv'), 'utf8').trim().split('\n').map(line => line.split(','))
+        const value = lines.map(line => line[head.indexOf('joints_grow__position.0')])
+        return { rows: lines.length, matched: value.filter(v => v && v !== 'NaN').length, at50ms: Number(value[5]) }
+      }
+      // /ramp is every 10 ms, /joints_grow every 100 ms with its time as the value.
+      await dialog.getByLabel('Tolerance').fill('2O')
+      await expect(dialog.getByRole('button', { name: 'Export', exact: true })).toBeDisabled()
+      await dialog.getByLabel('Tolerance').fill('20')
+      expect(await rows('tolerance')).toMatchObject({ rows: 2001, matched: 998 })   // 0 to 20 ms after 0 s, then 5 around each
+      await dialog.getByLabel('Tolerance').fill('')
+      await dialog.getByLabel('Method').selectOption('interpolate')
+      expect((await rows('method')).at50ms).toBeCloseTo(0.05)
+      await dialog.getByLabel('Anchor').selectOption('/joints_grow')
+      expect(await rows('anchor')).toMatchObject({ rows: 200, matched: 200 })
+      // Would catch: a table without a word on the topic picked for you.
+      const said = dialog.getByTestId('export-leftovers')
+      await expect(said).toContainText('Aligned to /joints_grow (interpolate, no limit on the tolerance).')
+      await dialog.getByLabel('Anchor').selectOption('')
+      await dialog.getByLabel('Method').selectOption('nearest')
+      await dialog.getByLabel('Tolerance').fill('no limit')
+      expect(await rows('no-limit')).toMatchObject({ rows: 2001, matched: 2001 })
+      await expect(said).toContainText('Aligned to /ramp (nearest, no limit on the tolerance).')
     })
   }
 
@@ -970,5 +1142,54 @@ test.describe('classic Explorer', () => {
     await page.getByRole('button', { name: 'Synchronize' }).click()
     await expect(page.getByRole('columnheader', { name: 'joints_grow__position.2' })).toBeAttached({ timeout: 10_000 })
     await expect(page.getByText(/^First 200 of .* rows, \d+ columns/)).toBeVisible()
+  })
+
+  test('the Sync tab aligns with the anchor, method and tolerance you set', async ({ page }) => {
+    // Would catch: a tab with one row per message of the busiest topic and a
+    // 50 ms match, and no way to ask for another; settings lost on reload.
+    await page.goto(`/classic/bag/${bag.id}`)
+    await topicRow(page, '/ramp').click()
+    await page.getByRole('button', { name: 'Sync', exact: true }).click()
+    for (const topic of ['/ramp', '/joints_grow']) await page.getByLabel(topic, { exact: true }).check()
+    const align = page.getByRole('button', { name: 'Synchronize' })
+    const joint = async () => {   // joint_0, whose position is its time, at 50 ms on /ramp
+      const table = page.getByRole('region', { name: 'Synced rows' })
+      await expect(table).toBeVisible({ timeout: 10_000 })
+      const at = (await table.getByRole('columnheader').allTextContents()).indexOf('joints_grow__position.0')
+      return table.locator('tbody tr').nth(5).locator('td').nth(at)
+    }
+    await align.click()
+    await expect(page.getByText(/^First 200 of 2,001 rows/)).toBeVisible({ timeout: 10_000 })
+    await expect(await joint()).toHaveText('0.1')
+    // Would catch: rows matched within 50 ms under a field that says 20.
+    const [rows, changed] = [page.getByRole('region', { name: 'Synced rows' }), page.getByText(/^The settings changed\./)]
+    await page.getByLabel('Tolerance').fill('2O')
+    await expect(align).toBeDisabled()
+    await expect(rows).toHaveCount(0)
+    await page.getByLabel('Tolerance').fill('20')
+    await expect(changed).toBeVisible()
+    await expect(rows).toHaveCount(0)
+    await page.getByLabel('Tolerance').fill('')
+    await expect(rows).toBeVisible()
+    await expect(changed).toHaveCount(0)
+    await page.getByLabel('Tolerance').fill('no limit')
+    expect(await cutOff(page.getByLabel('Tolerance'))).toBe(false)
+    await align.click()
+    await expect(await joint()).toHaveText('0.1')
+    await expect(page.getByText('One row per message on /ramp, with no limit on the time between matches.')).toBeVisible()
+    await page.getByLabel('Tolerance').fill('20')
+    await align.click()
+    await expect(await joint()).toHaveText('—')
+    await expect(page.getByText('One row per message on /ramp, matched within 20 ms.')).toBeVisible()
+    await page.getByLabel('Anchor').selectOption('/joints_grow')
+    await page.getByLabel('Method').selectOption('sample_and_hold')
+    await align.click()
+    await expect(page.getByText(/^200 rows/)).toBeVisible()
+
+    await expect.poll(() => page.evaluate(() => JSON.stringify(history.state))).toContain('sample_and_hold')
+    await page.reload()
+    await expect(page.getByLabel('Anchor')).toHaveValue('/joints_grow')
+    await expect(page.getByLabel('Method')).toHaveValue('sample_and_hold')
+    await expect(page.getByLabel('Tolerance')).toHaveValue('20')
   })
 })

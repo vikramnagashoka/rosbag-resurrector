@@ -3,7 +3,8 @@
 One set of rules for every consumer (``iter_images``, frame and video
 export, semantic search, reports, the dashboard, the agent tools, LeRobot):
 
-- Colour is always RGB or RGBA, whatever order the camera recorded.
+- Colour is always RGB or RGBA, whatever order the camera recorded. An
+  OpenCV type name (``8UC3``) doesn't say the order: those keep the recorded one.
 - A row is ``step`` bytes long, so padded rows don't shear the image.
 - Values keep their type: depth in millimetres (``16UC1``) stays uint16, in
   metres (``32FC1``) stays float32. :func:`to_display` makes an 8-bit
@@ -129,8 +130,15 @@ def decode_compressed(data: bytes, fmt: str, topic: str | None = None) -> np.nda
     return arr
 
 
+def _shown(arr: np.ndarray) -> np.ndarray:
+    """The channels a picture shows: gray, or red, green and blue. Not alpha,
+    and not the second one of two."""
+    return arr if arr.ndim == 2 else arr[..., 0] if arr.shape[2] <= 2 else arr[..., :3]
+
+
 def value_range(arr: np.ndarray) -> tuple[float, float] | None:
-    """Smallest and largest real reading (finite, not 0: depth cameras send 0 for none), or None."""
+    """Smallest and largest real reading in the picture (finite, not 0: depth cameras send 0 for none), or None."""
+    arr = _shown(arr)
     ok = arr[np.isfinite(arr) & (arr != 0)]
     return (float(ok.min()), float(ok.max())) if ok.size else None
 
@@ -138,15 +146,20 @@ def value_range(arr: np.ndarray) -> tuple[float, float] | None:
 def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np.ndarray:
     """An 8-bit gray or RGB picture of a decoded frame.
 
-    8-bit frames keep their values (alpha is dropped). Anything else is
-    scaled from ``limits`` (default: this frame's own range) to 1-255, with
-    0 for pixels that have no reading; pass the same ``limits`` for every
-    frame of a video or it flickers.
+    8-bit frames keep their values (alpha is dropped), and 16-bit colour the
+    upper 8 of its 16 bits, or of 12 when no value needs more. Anything else
+    is scaled from ``limits`` (default: this frame's own range) to 1-255 (128
+    where they are one value), with 0 for pixels that have no reading; pass the same ``limits`` for every
+    frame of a recording, or the same scene is brighter in one than in the next.
     """
-    if arr.ndim == 3:
-        arr = arr[..., 0] if arr.shape[2] <= 2 else arr[..., :3]
+    arr = _shown(arr)
     if arr.dtype == np.bool_:
         return np.ascontiguousarray(arr.astype(np.uint8) * 255)
+    if arr.ndim == 3 and arr.dtype == np.uint16:
+        # Stretched to its range, the colours would change. 10- and 12-bit
+        # cameras leave the upper bits empty.
+        high = limits[1] if limits else arr.max(initial=0)
+        arr = (arr >> (8 if high > 4095 else 4)).astype(np.uint8)
     if arr.dtype == np.uint8:
         return np.ascontiguousarray(arr)
     limits = limits or value_range(arr)
@@ -156,12 +169,16 @@ def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np
     v = arr.astype(np.float64)
     ok = np.isfinite(v) & (v != 0)
     out = np.zeros(arr.shape, np.uint8)
-    out[ok] = np.clip(1 + (v[ok] - lo) / ((hi - lo) or 1.0) * 254, 1, 255).astype(np.uint8)
+    if hi > lo:
+        out[ok] = np.clip(1 + (v[ok] - lo) / (hi - lo) * 254, 1, 255).astype(np.uint8)
+    else:
+        out[ok] = 128
     return out
 
 
-def to_png(arr: np.ndarray) -> np.ndarray:
-    """``arr`` in the closest form a PNG holds: 16-bit gray for depth and mono16, else 8-bit.
+def to_png(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np.ndarray:
+    """``arr`` in the closest form a PNG holds: 16-bit gray for depth and mono16, else
+    8-bit, as :func:`to_display` makes it with ``limits``.
 
     Float depth in metres becomes 16-bit millimetres, the ROS convention
     for integer depth (REP 118); 0 means no reading.
@@ -173,9 +190,7 @@ def to_png(arr: np.ndarray) -> np.ndarray:
     if arr.ndim == 2 and arr.dtype.kind == "f":
         mm = np.where(np.isfinite(arr), arr * 1000.0, 0)
         return np.clip(np.rint(mm), 0, 65535).astype(np.uint16)
-    if arr.dtype == np.uint16:
-        return to_display((arr >> 8).astype(np.uint8))
-    return to_display(arr)
+    return to_display(arr, limits)
 
 
 def _demosaic(raw: np.ndarray, pattern: str) -> np.ndarray:

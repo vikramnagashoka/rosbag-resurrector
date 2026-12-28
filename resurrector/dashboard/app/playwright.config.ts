@@ -49,9 +49,9 @@ export default defineConfig({
   },
   expect: {
     toHaveScreenshot: {
-      // Slightly relaxed pixel threshold — anti-aliasing across
-      // macOS / Linux can cause sub-pixel drift on font rendering.
-      maxDiffPixelRatio: 0.02,
+      // Two runs on one machine give the same pixels. 2% of the page let an
+      // added table row, two scores and a changed sentence through.
+      maxDiffPixels: 100,
     },
   },
   projects: [

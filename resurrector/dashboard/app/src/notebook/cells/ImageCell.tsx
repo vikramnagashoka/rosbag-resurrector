@@ -30,7 +30,7 @@ export default function ImageCell({
     let cancelled = false
     // The cursor moves with the mouse; ask once it rests for a moment.
     const timer = window.setTimeout(() => {
-      api.getCameraFrameAtSec(bagId, topic, target)
+      api.getCameraFrameAt(bagId, topic, target)
         .then(r => { if (!cancelled) setAtCursor({ topic, frame: r.frame_index }) })
         .catch(() => { /* keep the frame that's there */ })
     }, 60)

@@ -186,9 +186,9 @@ class TestDashboard:
 
         mgr = DatasetManager(tmp_path / "index.db")
         mgr.create("ds")
-        mgr.create_version("ds", "1.0", [BagRef(path=str(demo_bag), topics=["/tf"])])
-        # An unknown topic is refused there now; a version from 0.9 may have one.
-        mgr.conn.execute("UPDATE dataset_versions SET config_json = replace(config_json, '\"/tf\"', ?)", [f'"{topic}"'])
+        mgr.create_version("ds", "1.0", [BagRef(path=str(demo_bag), topics=["/imu/data"])])
+        # Both are refused there now; a version from 0.9 may have one.
+        mgr.conn.execute("UPDATE dataset_versions SET config_json = replace(config_json, '\"/imu/data\"', ?)", [f'"{topic}"'])
         mgr.close()
         c, _ = client
         r = c.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(tmp_path / "o")})

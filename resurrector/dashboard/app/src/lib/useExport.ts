@@ -1,13 +1,27 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api, bagLabel, Bag, isOutputInUse, type ExportLeftovers } from '../api'
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { suggestedFolder, useSystemPaths } from './useSystemPaths'
 
 // Why an export didn't run. `inUse`: it would replace files that are there,
 // and the same request with overwrite goes ahead.
 export interface ExportProblem {
   message: string
   inUse: boolean
+}
+
+// An overwrite offer belongs to the form that sent the request. Its refusal
+// may arrive after the user changed the folder, topics or sync settings.
+export function useExportProblem<T extends ExportProblem>(form: unknown[]) {
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const target = useMemo(() => form, form)
+  const [last, setLast] = useState<{ target: unknown[]; problem: T } | null>(null)
+  const problem = last?.problem.inUse && last.target !== target ? null : last?.problem ?? null
+  const fail = (problem: T) => setLast({ target, problem })
+  const clear = (matches: (p: T) => boolean = () => true) =>
+    setLast(p => p && matches(p.problem) ? null : p)
+  return { problem, fail, clear }
 }
 
 // One export form's run: the request, the toast, and what stays on screen.
@@ -20,22 +34,17 @@ export function useExport<R extends ExportLeftovers>(
   const toast = useErrorToast()
   const [exporting, setExporting] = useState(false)
   const [result, setResult] = useState<R | null>(null)
-  const [problem, setProblem] = useState<ExportProblem | null>(null)
-
-  useEffect(() => {
-    setProblem(p => (p?.inUse ? null : p))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, form)
+  const { problem, fail, clear } = useExportProblem(form)
 
   async function run(overwrite = false): Promise<R | null> {
     setExporting(true)
     setResult(null)
-    setProblem(null)
+    clear()
     const r = await runWithToast(toast, () => send(overwrite), {
       errorPrefix,
       // Kept on screen too (ExportFailure): a failed-columns error lists each
       // column and what to do.
-      onError: (message, e) => setProblem({ message, inUse: isOutputInUse(e) }),
+      onError: (message, e) => fail({ message, inUse: isOutputInUse(e) }),
     })
     if (r) {
       setResult(r)
@@ -66,13 +75,14 @@ export function exportName(bag: Pick<Bag, 'path' | 'label'>): string {
 // A folder per bag: in one shared ./export, a second bag's joint_states file
 // took the place of the first one's.
 export function useExportFolder(bagId: number): string {
-  const [folder, setFolder] = useState('./export')
+  const paths = useSystemPaths()
+  const [folder, setFolder] = useState('export')
   useEffect(() => {
     let live = true
     api.getBag(bagId)
-      .then(bag => { if (live) setFolder(`./export/${exportName(bag)}`) })
+      .then(bag => { if (live) setFolder(`export/${exportName(bag)}`) })
       .catch(() => { /* the server still asks before it replaces another bag's files */ })
     return () => { live = false }
   }, [bagId])
-  return folder
+  return suggestedFolder(paths, folder)
 }

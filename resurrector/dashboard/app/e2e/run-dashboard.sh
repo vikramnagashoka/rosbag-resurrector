@@ -129,6 +129,11 @@ export RESURRECTOR_BRIDGE_LOG_DIR="${E2E_ROOT}/logs"
 "${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/make_scene_demo_bag.py" \
   "${E2E_ROOT}/scene_run_b.mcap" 6.0
 
+# One that starts at a time JavaScript rounds to an earlier one, for the specs
+# to upload.
+"${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/make_scene_demo_bag.py" \
+  "${E2E_ROOT}/odd_start.fixture" 2.0 1780000000123456890
+
 # A bag with a topic whose type has no decoder (IDL-only definition), plus
 # the .msg folder that decodes it — for the decoder-notice spec. The folder
 # is inside the allowed roots, as POST /api/decoders requires.

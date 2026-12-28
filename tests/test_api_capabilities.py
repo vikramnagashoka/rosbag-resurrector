@@ -145,3 +145,17 @@ def test_restart_applies_only_where_the_command_adds_to_this_copy(monkeypatch, t
     # the desktop app gets for ROS 1 bags.
     assert caps["bridge_live"]["restart_applies"] is (kind != "frozen")
     assert caps["ros1_convert"]["restart_applies"] is (restarts or kind == "frozen")
+
+
+@pytest.mark.parametrize("missing, kind", [
+    ("mcap", "ros1_convert_unavailable"), ("ros2", "ros2_convert_unavailable"),
+    ("ros2-mcap-plugin", "ros2_convert_unavailable"), (None, "unknown"),
+])
+def test_a_bag_that_needs_a_converter_gets_that_converters_banner(missing, kind):
+    """Would catch: the steps for ROS 2 under a ROS 1 bag, or install steps
+    under a bag whose converter ran and failed."""
+    from resurrector.core.exceptions import ConversionError
+    from resurrector.dashboard.api import _classify_scan_error
+
+    said = _classify_scan_error(Path("a.bag"), ConversionError("a.bag", "It can't be converted.", missing))
+    assert said == {"file": "a.bag", "error": "It can't be converted.", "kind": kind}

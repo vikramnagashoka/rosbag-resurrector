@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, ClipHit, FrameHit, FrameSearchResult, SearchIndexStatus, SearchIndexBagEntry } from '../api'
 import { InstallBanner, useCapability } from '../components/InstallBanner'
+import { NumberField } from '../components/NumberField'
 import { useCliCommand } from '../lib/cliCommand'
 import { copyText } from '../lib/copyText'
 import { count } from '../lib/format'
 import { FIRST_SEARCH_NOTE, frameLink, matchCount, recordedText, secondsText, useSlow } from '../lib/frameSearch'
+import { useOnReturn } from '../lib/useOnReturn'
 import { useTitle } from '../lib/useTitle'
 import { isMac } from '../notebook/CopyCommand'
 
@@ -41,13 +43,14 @@ export default function Search() {
   const visionCap = useCapability('vision')
   const slow = useSlow(loading)
 
-  useEffect(() => {
-    let cancelled = false
-    api.getSearchIndexStatus()
-      .then(s => { if (!cancelled) setStatus(s) })
-      .catch(e => { if (!cancelled) setStatusError(String(e?.message ?? e)) })
-    return () => { cancelled = true }
-  }, [])
+  // Again when the page is back in front: index-frames runs in a terminal.
+  const askStatus = () => {
+    api.getSearchIndexStatus().then(
+      s => { setStatus(s); setStatusError(null) },
+      e => setStatusError(String(e?.message ?? e)))
+  }
+  useEffect(askStatus, [])
+  useOnReturn(askStatus)
 
   useEffect(() => {
     const search = searchFromUrl(params)
@@ -72,7 +75,7 @@ export default function Search() {
 
   function submit(e: React.FormEvent) {
     e.preventDefault()
-    if (!form.query.trim()) return
+    if (!form.query.trim() || searching) return
     const next: Record<string, string> = { q: form.query }
     if (form.clips) {
       next.clips = '1'
@@ -86,7 +89,9 @@ export default function Search() {
 
   const set = (change: Partial<typeof form>) => setForm(f => ({ ...f, ...change }))
   const noIndexedBags = status !== null && status.indexed_bags.length === 0
-  const searchDisabled = loading || !form.query.trim() || noIndexedBags
+  // Another query can be sent before the answer to this one.
+  const searching = loading && JSON.stringify(form) === JSON.stringify(searchFromUrl(params))
+  const searchDisabled = searching || !form.query.trim() || noIndexedBags
 
   return (
     <div>
@@ -150,7 +155,7 @@ export default function Search() {
               fontWeight: 600,
             }}
           >
-            {loading ? 'Searching...' : 'Search'}
+            {searching ? 'Searching...' : 'Search'}
           </button>
         </div>
 
@@ -162,10 +167,9 @@ export default function Search() {
           {form.clips && (
             <label title="A clip ends when nothing matches for longer than this.">
               Longest pause in a clip:{' '}
-              <input
-                type="number"
+              <NumberField
                 value={form.pause}
-                onChange={e => set({ pause: Number(e.target.value) })}
+                onValue={pause => set({ pause })}
                 min={0}
                 max={30}
                 step={0.5}
@@ -176,10 +180,9 @@ export default function Search() {
           )}
           <label>
             Top K:{' '}
-            <input
-              type="number"
+            <NumberField
               value={form.topK}
-              onChange={e => set({ topK: Number(e.target.value) })}
+              onValue={topK => set({ topK })}
               min={1}
               max={100}
               style={numberStyle}
@@ -187,10 +190,9 @@ export default function Search() {
           </label>
           <label>
             Min similarity:{' '}
-            <input
-              type="number"
+            <NumberField
               value={form.minSimilarity}
-              onChange={e => set({ minSimilarity: Number(e.target.value) })}
+              onValue={minSimilarity => set({ minSimilarity })}
               min={0}
               max={1}
               step={0.01}
@@ -236,7 +238,7 @@ export default function Search() {
       {result && result.results.length > 0 && (
         <>
           <p role="status" style={{ color: '#8b949e', fontSize: 13, marginBottom: 12 }}>
-            {matchCount(result.results.length, result.total, result.mode === 'clips' ? 'clip' : 'frame')}
+            {matchCount(result.results.length, result.total, result.mode === 'clips' ? 'clip' : 'frame')} for “{searchFromUrl(params).query}”
           </p>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12, marginBottom: 24 }}>
             {result.mode === 'frames'
@@ -299,20 +301,31 @@ function ResultCard({ hit, frame, children }: { hit: FrameHit | ClipHit; frame: 
         overflow: 'hidden',
       }}
     >
-      <img
-        src={api.frameUrl(hit.bag_id, hit.topic, frame, 240)}
-        alt=""
-        style={{
-          width: '100%',
-          aspectRatio: '4/3',
-          objectFit: 'cover',
-          display: 'block',
-        }}
-      />
+      {hit.missing ? (
+        <div style={{ aspectRatio: '4/3', display: 'grid', placeItems: 'center', color: '#d29922', fontSize: 13 }}>
+          File missing
+        </div>
+      ) : (
+        <img
+          src={api.frameUrl(hit.bag_id, hit.topic, frame, 240)}
+          alt=""
+          style={{
+            width: '100%',
+            aspectRatio: '4/3',
+            objectFit: 'contain',
+            display: 'block',
+          }}
+        />
+      )}
       <div style={{ padding: 8, fontSize: 12, color: '#8b949e' }}>
         <div title={hit.bag_path} style={{ color: '#e1e4e8', fontWeight: 500, marginBottom: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {hit.bag_name}
         </div>
+        {(hit.missing || hit.changed) && (
+          <div style={{ color: '#d29922', marginBottom: 2 }}>
+            {hit.missing ? `It isn't at ${hit.bag_path} any more` : 'Changed since its frames were indexed'}
+          </div>
+        )}
         <div title={hit.topic} style={{ color: '#58a6ff', marginBottom: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {hit.topic}
         </div>

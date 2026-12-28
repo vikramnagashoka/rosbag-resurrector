@@ -214,6 +214,13 @@ class TestPolarsExpressionSandbox:
                 df, 'pl.col("x").pow(2).struct.unnest()',
             )
 
+    @pytest.mark.parametrize("expression", [
+        'pl.col("x") > 0 and pl.col("x") < 5', 'not pl.col("x") > 0', '0 < pl.col("x") < 5'])
+    def test_and_or_not_get_the_way_to_write_it(self, expression):
+        """Would catch: "the truth value of an Expr is ambiguous", which names no way out."""
+        with pytest.raises(ValueError, match=r"Write & for and, \| for or, ~ for not, with each comparison in brackets"):
+            apply_polars_expression(linear_ramp_df(), expression)
+
     def test_runtime_error_wrapped(self):
         df = pl.DataFrame({"x": [1.0]})
         with pytest.raises(ValueError, match="expression error"):

@@ -12,7 +12,6 @@ the kind of fine-tuning the dashboard's per-bag offset slider does.
 
 from __future__ import annotations
 
-from pathlib import Path
 
 import polars as pl
 
@@ -65,8 +64,8 @@ def main() -> None:
     )
 
     print(
-        "\n  ✓ This is the engine behind the dashboard's /compare-runs page.\n"
-        "    The page exposes the same offset slider per bag.\n"
+        "\n  ✓ The dashboard's Compare runs page (/classic/compare-runs) draws this,\n"
+        "    with an offset slider per bag.\n"
     )
 
 

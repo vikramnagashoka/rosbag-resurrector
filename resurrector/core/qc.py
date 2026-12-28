@@ -30,9 +30,10 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
 from resurrector.core.bag_frame import BagFrame
-from resurrector.core.bag_text import rates_apart, short_names
+from resurrector.core.bag_text import length_text, no_rate_text, rate_text, rates_apart, short_names, short_repr
 from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.exceptions import bag_problem
+from resurrector.core.export_listing import some
 from resurrector.core.paths import user_path
 from resurrector.ingest.health_check import HealthConfig, HealthIssue
 from resurrector.ingest.parser import parse_bag
@@ -72,7 +73,9 @@ class BagQCResult:
     issues: list[QCIssue] = field(default_factory=list)
     # The same with one line per topic and check, for the console: a topic
     # with 80 gaps has 80 issues.
-    lines: list[QCIssue] = field(default_factory=list)
+    lines: list[QCIssue] = field(default_factory=list, repr=False)
+
+    __repr__ = short_repr
 
     def __post_init__(self) -> None:
         self.lines = self.lines or list(self.issues)
@@ -97,6 +100,8 @@ class QCReport:
     # Populated only when run_qc(..., detect_anomalies=True). Holds the
     # ranked "most suspicious bag" list from the relative outlier pass.
     anomaly_ranking: list[dict[str, Any]] = field(default_factory=list)
+
+    __repr__ = short_repr
 
     @property
     def n_bags(self) -> int:
@@ -229,7 +234,7 @@ def qc_single_bag(
             code="very_short_bag",
             bag=str(bag_path),
             topic=None,
-            message=f"Bag duration only {meta.duration_sec:.2f}s — likely incomplete recording",
+            message=f"Bag duration only {length_text(meta.duration_sec)} — likely incomplete recording",
         ))
 
     return BagQCResult(
@@ -256,36 +261,37 @@ _RATE_DRIFT_THRESHOLD = 0.5  # 50% deviation from median is a warning
 def _check_schema_drift(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     """Detect topics whose message_type or schema_data differs across bags."""
     issues: list[QCIssue] = []
-    # topic_name -> first (path, message_type, schema_data) seen
-    seen: dict[str, tuple[str, str, str]] = {}
+    seen: dict[str, tuple[str, Any]] = {}  # topic name -> the first bag with it, and its TopicInfo
     for path, meta in bag_metas:
         for ti in meta.topics:
             if ti.name not in seen:
-                seen[ti.name] = (path, ti.message_type, ti.schema_data or "")
+                seen[ti.name] = (path, ti)
                 continue
-            first_path, first_type, first_schema = seen[ti.name]
-            if ti.message_type != first_type:
+            first_path, first = seen[ti.name]
+            if ti.types != first.types:
                 issues.append(QCIssue(
                     severity="error",
                     code="schema_drift_type",
                     bag=path, topic=ti.name,
                     message=(
                         f"message_type mismatch: this bag has "
-                        f"{ti.message_type!r} but {first_path} has "
-                        f"{first_type!r}"
+                        f"{ti.types!r} but {first_path} has "
+                        f"{first.types!r}"
                     ),
                 ))
-            elif (ti.schema_data or "") != first_schema and (ti.schema_data and first_schema):
-                # Only flag if both have a schema; "" vs "..." isn't drift,
-                # it's a missing schema in one bag (separate issue)
+            elif ti.definitions != first.definitions:
+                here, there = (all(text for _, text in t.definitions) for t in (ti, first))
                 issues.append(QCIssue(
                     severity="warning",
                     code="schema_drift_data",
                     bag=path, topic=ti.name,
                     message=(
                         f"schema_data differs from {first_path} (same type "
-                        f"{ti.message_type}, but the .msg definition strings "
+                        f"{ti.types}, but the .msg definition strings "
                         f"don't match — possible message-version drift)"
+                    ) if here == there else (
+                        f"this bag has {'the' if here else 'no'} message definition of {ti.types}, "
+                        f"and {first_path} has {'the definition' if there else 'none'}"
                     ),
                 ))
     return issues
@@ -310,8 +316,7 @@ def _check_topic_set_divergence(bag_metas: list[tuple[str, Any]]) -> list[QCIssu
                 bag=None, topic=topic,
                 message=(
                     f"Topic present in {len(present_in)}/{len(per_bag)} bags. "
-                    f"Missing from: {', '.join(missing_from[:3])}"
-                    f"{'...' if len(missing_from) > 3 else ''}"
+                    f"Missing from: {some(missing_from, 3)}"
                 ),
             ))
     return issues
@@ -325,14 +330,14 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     rates: dict[str, list[tuple[str, Any]]] = {}
     for path, meta in bag_metas:
         for ti in meta.topics:
-            if ti.frequency_hz is not None and ti.frequency_hz > 0:
+            if ti.message_count:  # one without a rate too: a camera that stopped after a frame
                 rates.setdefault(ti.name, []).append((path, ti))
 
     issues: list[QCIssue] = []
     for topic, observations in rates.items():
         if len(observations) < 2 or not most_have_a_typical_rate([ti for _, ti in observations]):
             continue
-        sorted_rates = sorted(ti.frequency_hz for _, ti in observations)
+        sorted_rates = sorted(ti.frequency_hz for _, ti in observations if ti.frequency_hz)
         n = len(sorted_rates)
         median = (
             sorted_rates[n // 2]
@@ -342,6 +347,15 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
             continue
         for path, ti in observations:
             hz = ti.frequency_hz
+            if not hz:
+                issues.append(QCIssue(
+                    severity="warning",
+                    code="rate_anomaly",
+                    bag=path, topic=topic,
+                    message=f"Its rate is {no_rate_text(ti.message_count)}; the cross-bag median is {rate_text(median)} Hz "
+                            f"(across {n} bags)",
+                ))
+                continue
             deviation = abs(hz - median) / median
             if deviation > _RATE_DRIFT_THRESHOLD:
                 rate, usual = rates_apart(hz, median)
@@ -379,7 +393,7 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                 severity="info" if gap_sec < 60 else "warning",
                 code="coverage_gap",
                 bag=None, topic=None,
-                message=f"Gap of {gap_sec:.1f}s between {names[latest[1]]} and {names[path]}",
+                message=f"Gap of {length_text(gap_sec)} between {names[latest[1]]} and {names[path]}",
             ))
         running = [(e, p) for e, p in running if e > start]
         if running and end > start:
@@ -390,7 +404,7 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                 code="coverage_overlap",
                 bag=None, topic=None,
                 message=(
-                    f"Overlap of {length / 1e9:.1f}s between {names[other]} and "
+                    f"Overlap of {length_text(length / 1e9)} between {names[other]} and "
                     f"{names[path]} — bags share a wall-clock window{more}"
                 ),
             ))

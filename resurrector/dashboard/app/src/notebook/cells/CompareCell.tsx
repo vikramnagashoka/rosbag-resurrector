@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, Bag, bagLabel, bagState, CompareSeriesResponse } from '../../api'
 import BagPicker from '../../components/BagPicker'
+import Notes from '../../components/Notes'
 import { fmtValue, noMessages } from '../../lib/format'
-import { defaultColumn, isClockName, Line, spreadOf } from '../../lib/plotSeries'
+import { defaultColumn, isClockName, Line, overlayLine, spreadOf } from '../../lib/plotSeries'
 import LineChart from './LineChart'
 import { SERIES_COLORS } from './series'
 
@@ -164,12 +165,13 @@ export default function CompareCell({
                 <span className="nb-legend-val">{fmtValue(lastValue(l.v), spread)}</span>
               </span>
             ))}
-            <span className="nb-plot-meta">{valueCol}</span>
+            <span className="nb-plot-meta">{valueCol} · {overlayLine(resp!, lines)}</span>
           </div>
           <LineChart lines={lines} />
           {topic && silent && <div className="nb-plot-note">{noMessages(topic, silent)}</div>}
         </>
       )}
+      <Notes notes={resp?.notes} />
     </div>
   )
 }

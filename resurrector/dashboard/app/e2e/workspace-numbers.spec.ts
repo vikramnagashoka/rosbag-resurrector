@@ -4,15 +4,15 @@ import { knownBag, withBag } from './knownBag'
 // How the notebook writes numbers that are easy to write wrong, against
 // tests/fixtures/odd_bags.py's hard_numbers: a drone that moves 6 m, a slope
 // whose derivative is 0.3 but for its rounding, infinite and missing values,
-// and topics without a message.
+// a topic with a message every 4 s, and topics without one.
 
 let root: string
 test.beforeAll(async ({ request }) => { root = (await knownBag(request)).root })
 
 async function run(page: Page, command: string): Promise<Locator> {
-  const cells = page.locator('.nb-cell')
+  const cells = page.locator('.nb-cell'), input = page.locator('.nb-cmd-input')
+  await expect(input).toBeVisible()
   const before = await cells.count()
-  const input = page.locator('.nb-cmd-input')
   await input.fill(command)
   await input.press('Enter')
   await expect(cells).toHaveCount(before + 1)
@@ -105,6 +105,11 @@ test('a counter with 16 digits moves in a query as it does in the bag', async ({
     const cell = await run(page, 'bf["/encoder"].query("pl.col(\\"data\\")")')
     await expect(cell.locator('.nb-chart-y')).toHaveCount(2)
     expect((await heights(cell)).size).toBeGreaterThan(50)
+    // Would catch: 9007199254740992 in the table for every second message.
+    await expect(cell.locator('.nb-query-table tbody td:last-child')).toHaveText(
+      Array.from({ length: 8 }, (_, i) => `900719925474099${2 + i}`))
+    const one = await run(page, 'bf["/encoder"].query("pl.col(\\"data\\").max()")')
+    await expect(one.locator('.nb-query-scalar')).toContainText('9007199254741092')
   })
 })
 
@@ -125,5 +130,24 @@ test('each of fourteen lines has one dot, at the cursor', async ({ page, request
     await hover(0.8)
     await expect.poll(() => cell.locator('circle').evaluateAll(dots => dots.map(d => d.getAttribute('cx'))))
       .toEqual(Array(14).fill('800'))
+  })
+})
+
+test('a slow topic has a rate', async ({ page, request }) => {
+  // Would catch: "3 · 0Hz" beside a topic with a message every 4 seconds.
+  await withBag(request, root, 'hard_numbers', 'slow', async ({ id }) => {
+    await page.goto(`/classic/bag/${id}?topic=/slow`)
+    await expect(page.getByText('3 · 0.25 Hz', { exact: true })).toBeVisible()
+    await expect(page.getByText('101 · 10.0 Hz', { exact: true })).toHaveCount(3)
+
+    const plot = page.locator('div:not([role=region]) > .js-plotly-plot .nsewdrag').first()
+    const box = (await plot.boundingBox())!
+    await page.mouse.move(box.x + 5, box.y + 40)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width - 5, box.y + 40, { steps: 8 })
+    await page.mouse.up()
+    await page.getByRole('button', { name: /^Explain/ }).click()
+    const row = page.getByRole('row', { name: /^\/slow / }).getByRole('cell')
+    await expect(row.last()).toHaveText('0.25 Hz')
   })
 })

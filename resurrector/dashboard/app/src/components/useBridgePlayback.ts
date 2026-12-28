@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, BridgePlayback } from '../api'
+import { secDigits } from '../lib/format'
 
 // What the running bridge is doing, for both Bridge pages. Asked from the
 // bridge itself: playback also changes by itself (the end of the bag) and
@@ -14,7 +15,8 @@ export function playbackText(p: BridgePlayback): string {
     return p.waiting?.length ? `Live. Nobody publishes ${p.waiting.join(', ')} yet.` : 'Live'
   }
   const position = p.position_sec ?? 0
-  const at = `${position.toFixed(1)} s of ${(p.duration_sec ?? 0).toFixed(1)} s, ${p.speed}x`
+  const digits = secDigits(p.duration_sec ?? 0, 1)
+  const at = `${position.toFixed(digits)} s of ${(p.duration_sec ?? 0).toFixed(digits)} s, ${p.speed}x`
   if (p.state === 'playing') return `Playing: ${at}`
   if (p.state === 'paused') return `Paused: ${at}`
   if (p.progress >= 1) return `At the end: ${at}. Play starts it again.`

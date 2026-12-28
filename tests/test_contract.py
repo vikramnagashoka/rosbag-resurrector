@@ -10,9 +10,15 @@ Covers:
 
 from __future__ import annotations
 
+import math
+import re
 import tempfile
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from resurrector.core.contract import (
@@ -24,6 +30,8 @@ from resurrector.core.contract import (
     most_have_a_typical_rate,
     save_contract,
 )
+from resurrector.core.exceptions import ContractError
+from resurrector.core.invocation import command_line
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 from resurrector.ingest.parser import TopicInfo
 
@@ -226,13 +234,18 @@ class TestBadContracts:
         ('{"topics": {"/imu/data": {"type": 5}}}', "type must be a message type string"),
         ('{"topics": ["/imu/data"]}', "topics: expected a mapping of topic names, got a list"),
         ('{"version": 2, "topics": {"/imu/data": {}}}', "version 2 isn't one this resurrector reads"),
+        ('{"version": true, "topics": {"/imu/data": {}}}', "version True isn't one this resurrector reads"),
+        ('{"version": 1.9, "topics": {"/imu/data": {}}}', "version 1.9 isn't one this resurrector reads"),
+        ('{"version": Infinity, "topics": {"/imu/data": {}}}', "version inf isn't one this resurrector reads"),
+        ('{"version": null, "topics": {"/imu/data": {}}}', "version None isn't one this resurrector reads"),
+        ('{"topics": {"/imu/data": {"rate_hz": {"max": -1}}}}', "topic /imu/data, rate_hz.max: -1 is under 0"),
+        ('{"topics": {"/imu/data": {"rate_hz": {"min": -5}}}}', "topic /imu/data, rate_hz.min: -5 is under 0"),
         # The reason's wording and column differ by Python version.
         ('{"topics": {"/imu/data": {}},}', "not valid JSON: "),
         ('{"version": 1, "topics": {}, "tf_frames": []}', "requires no topics and no TF frames"),
         ('', "not valid JSON"),
     ])
     def test_refused_with_one_line_naming_the_key(self, tmp_dir, text, expect):
-        from resurrector.core.exceptions import ContractError
 
         p = tmp_dir / "c.json"
         p.write_text(text)
@@ -252,6 +265,35 @@ class TestBadContracts:
         assert "unknown key 'min_rate_hz'" in r.stderr and "Traceback" not in r.stderr
         missing = _gate(bag, "-c", tmp_dir / "nope.json")
         assert missing.exit_code == 2 and "Contract not found" in missing.stderr and missing.stdout == ""
+        assert command_line("contract", "init", "GOOD.mcap", "-o", str(tmp_dir / "nope.json")) in missing.stderr
+
+    @pytest.mark.parametrize("text, expect", [
+        ("topics:\n  5: {}\n", "a topic's name is text, got 5 (put it in quotes)"),
+        ("topics:\n  true: {}\n", "a topic's name is text, got True (put it in quotes)"),
+        ("version: .inf\ntopics:\n  /imu/data: {}\n", "version inf isn't one"),
+    ])
+    def test_what_only_yaml_can_say(self, tmp_dir, text, expect):
+        """Would catch: "Something went wrong inside resurrector" for a file with a typo."""
+        bag = _imu_and_joints(tmp_dir / "ok.mcap", 50)
+        p = tmp_dir / "c.yaml"
+        p.write_text(text)
+        r = _gate(bag, "-c", p)
+        assert r.exit_code == 2 and expect in " ".join(r.stderr.split()) and "Traceback" not in r.stderr, r.output
+
+    @pytest.mark.parametrize("wrong", [None, "0.2", [], True, 1, -0.1, float("nan"), float("inf")])
+    def test_a_rate_tolerance_that_is_none(self, tmp_dir, wrong):
+        with pytest.raises(ValueError, match="rate_tolerance must be from 0 up to 1"):
+            infer_contract([tmp_dir / "x.mcap"], rate_tolerance=wrong)
+
+    def test_a_folder_is_no_contract(self, tmp_dir):
+        """Would catch: exit 1, which a CI gate reads as a bag that broke the contract."""
+        from resurrector.agent import tools
+
+        bag = _imu_and_joints(tmp_dir / "ok.mcap", 50)
+        r = _gate(bag, "-c", tmp_dir)
+        assert r.exit_code == 2 and r.stderr.strip() == f"Can't read {tmp_dir}: it's a folder" and r.stdout == ""
+        error = tools.call("run_qc", {"path": str(bag), "contract": str(tmp_dir)}, tools.make_context(tmp_dir / "o"))["error"]
+        assert error["message"].endswith("is a folder, not a contract.") and "contract init" not in error["hint"]
 
     def test_bom_and_notes_are_fine(self, tmp_dir):
         # PowerShell 5's Out-File writes a UTF-8 BOM; "_"-keys are notes.
@@ -265,7 +307,6 @@ class TestBadContracts:
 
     def test_invalid_yaml_is_one_line(self, tmp_dir):
         pytest.importorskip("yaml")
-        from resurrector.core.exceptions import ContractError
 
         p = tmp_dir / "c.yaml"
         p.write_text("topics:\n  /imu/data: {rate_hz: {min: 25\n")
@@ -365,8 +406,45 @@ class TestRatesInAContract:
             assert r.exit_code == 0, r.output
 
     def test_the_file_rounds_outwards_and_by_a_hundredth_at_most(self):
-        rate = TopicContract(min_rate_hz=33.337, max_rate_hz=33.333).to_dict()["rate_hz"]
-        assert rate == {"min": 33.33, "max": 33.34}
+        assert TopicContract(min_rate_hz=33.337).to_dict()["rate_hz"] == {"min": 33.33, "max": None}
+        assert TopicContract(max_rate_hz=33.333).to_dict()["rate_hz"] == {"min": None, "max": 33.34}
+
+    def test_an_infinite_limit_is_no_limit(self, good_bags, tmp_dir):
+        """Would catch: save_contract stopping with OverflowError."""
+        c = Contract(topics={"/imu/data": TopicContract(min_rate_hz=1.0, max_rate_hz=math.inf)})
+        assert check_contract(good_bags[0], c).passed
+        for name in ("c.json", "c.yaml"):
+            assert load_contract(save_contract(c, tmp_dir / name)).topics["/imu/data"].rate_limits() == (1.0, None)
+        assert TopicContract(min_rate_hz=-math.inf, max_rate_hz=math.inf).to_dict() == {}
+
+    @pytest.mark.parametrize("make", [int, float, np.int64, np.float32, np.float64, Fraction, Decimal], ids=lambda t: t.__name__)
+    def test_any_real_number_is_a_limit(self, good_bags, tmp_dir, make):
+        """Would catch: "np.int64(25) is not a number of Hz" for one out of an array."""
+        c = Contract(topics={"/imu/data": TopicContract(min_rate_hz=make(25), max_rate_hz=make(400))})
+        assert check_contract(good_bags[0], c).passed
+        assert not check_contract(good_bags[0], Contract(topics={"/imu/data": TopicContract(max_rate_hz=make(25))})).passed
+        for name in ("c.json", "c.yaml"):
+            assert load_contract(save_contract(c, tmp_dir / name)).topics["/imu/data"].rate_limits() == (25.0, 400.0)
+
+    @pytest.mark.parametrize("limits, says", [
+        ({"max_rate_hz": True}, "True is not a number of Hz"),
+        ({"max_rate_hz": np.True_}, "is not a number of Hz"),
+        ({"max_rate_hz": math.nan}, "nan is not a number of Hz"),
+        ({"min_rate_hz": math.inf}, "inf is not a number of Hz"),
+        ({"min_rate_hz": "25"}, "'25' is not a number of Hz"),
+        ({"min_rate_hz": 90, "max_rate_hz": 10}, "min 90.0 is above max 10.0"),
+    ])
+    def test_a_limit_that_is_none_is_refused_in_a_file_and_in_python(self, good_bags, tmp_dir, limits, says):
+        """Would catch: "200.0 Hz above contract max nan Hz", a TypeError, or a
+        contract saved that load_contract then refuses."""
+        c = Contract(topics={"/imu/data": TopicContract(**limits)})
+        written = {"rate_hz": {"min": limits.get("min_rate_hz"), "max": limits.get("max_rate_hz")}}
+        for do in (lambda: check_contract(good_bags[0], c), lambda: save_contract(c, tmp_dir / "c.json"),
+                   lambda: Contract.from_dict({"topics": {"/imu/data": written}})):
+            with pytest.raises(ContractError, match=re.escape(says)) as e:
+                do()
+            assert "topic /imu/data" in str(e.value)
+        assert not (tmp_dir / "c.json").exists()
 
     def test_a_topic_with_a_rate_in_only_one_bag_gets_no_limit(self, tmp_dir):
         # Would catch: a crash, or a limit from one bag that the other good one fails.
@@ -414,11 +492,6 @@ class TestBagsAContractCantRead:
         assert _cli("init", good_bags[0], "-o", contract, "--overwrite").exit_code == 0
         assert "topics:" in contract.read_text()
 
-    def test_init_into_a_folder_asks_for_a_file(self, tmp_dir, good_bags):
-        # Would catch: an offer to replace the folder with --overwrite.
-        r = _cli("init", good_bags[0], "-o", tmp_dir)
-        assert r.exit_code == 1 and f"is a folder. Give a file name, e.g. -o {tmp_dir / 'contract.yaml'}" in r.stderr
-
     def test_init_with_no_bag_writes_nothing(self, tmp_dir):
         (tmp_dir / "empty").mkdir()
         r = _cli("init", tmp_dir / "empty", "-o", tmp_dir / "c.yaml")
@@ -442,3 +515,81 @@ class TestBagsAContractCantRead:
         assert r.stderr.splitlines() == [
             "FAIL run.mcap: missing_topic: Required topic '/lidar' is absent",
             "FAIL run.mcap: rate_low: /imu/data: 200.0 Hz below contract min 900.0 Hz"]
+
+
+class TestFrames:
+    """The TF frames a contract requires: every one a bag has."""
+
+    @staticmethod
+    def _tf(path: Path, topic: str = "/tf", **frames: tuple[int, int]) -> Path:
+        """``topic`` at 100 Hz for 1000 messages; each frame, under ``odom``, in messages ``first <= i < stop``."""
+        from tests.fixtures.ros2_definitions import DEFINITIONS
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        def transform(name: str, i: int) -> dict:
+            return {"header": {"stamp": {"sec": 1, "nanosec": i}, "frame_id": "odom"}, "child_frame_id": name,
+                    "transform": {"translation": {"x": 1.0, "y": 0.0, "z": 0.0},
+                                  "rotation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}}
+
+        kind = ("tf2_msgs/msg/TFMessage", DEFINITIONS["tf2_msgs/msg/TFMessage"])
+        return write_typed_bag(path, {topic: kind}, [
+            (i * 10_000_000, topic, {"transforms": [transform(n, i) for n, (a, b) in frames.items() if a <= i < b]})
+            for i in range(1000)])
+
+    @pytest.mark.parametrize("window", [(0, 1), (499, 500), (500, 501), (520, 1000), (999, 1000)])
+    def test_a_frame_counts_wherever_it_starts(self, tmp_dir, window):
+        """Would catch: "Required TF frame 'map' not found" for a bag whose
+        localisation started after 500 messages, and a contract without it."""
+        good = self._tf(tmp_dir / "good.mcap", base=(0, 1000), map=(0, 1000))
+        late = self._tf(tmp_dir / "late.mcap", base=(0, 1000), map=window)
+        assert infer_contract([good, late]).tf_frames == ["base", "map", "odom"]
+        assert check_contract(late, infer_contract([good])).passed
+        assert check_contract(good, infer_contract([late])).passed
+
+    def test_every_missing_frame_is_named(self, tmp_dir):
+        """Control: reading stops early only when all of them were seen."""
+        good = self._tf(tmp_dir / "good.mcap", base=(0, 1000), map=(0, 1000), arm=(0, 1000))
+        bad = self._tf(tmp_dir / "bad.mcap", base=(0, 1000))
+        said = [v.message for v in check_contract(bad, infer_contract([good])).violations]
+        assert said == ["Required TF frame 'arm' not found", "Required TF frame 'map' not found"]
+
+    def test_transforms_in_a_namespace_are_named(self, tmp_path):
+        """Would catch: a robot's /robot1/tf left out of a contract, or a frame "not found" that is on it, without
+        a word that only /tf and /tf_static are read."""
+        both, alone = (self._tf(tmp_path / f"{topic[1:].replace('/', '_')}.mcap", topic, map=(0, 9))
+                       for topic in ("/tf", "/robot1/tf"))
+        good = infer_contract([both])
+        assert (good.tf_frames, good.notes) == (["map", "odom"], [])
+        other = infer_contract([alone])
+        assert (other.tf_frames, other.notes) == ([], [
+            "The frames on /robot1/tf aren't in the contract: only /tf and /tf_static are read for them."])
+        said = [v.message for v in check_contract(alone, good).violations if v.code == "missing_tf_frame"]
+        assert said == [f"Required TF frame {frame!r} not found on /tf or /tf_static, and /robot1/tf isn't read for frames"
+                        for frame in ("map", "odom")]
+
+    def test_a_bag_meets_the_contract_made_of_it(self, tmp_dir):
+        """Would catch: frames required that one of the good bags doesn't have,
+        when that bag has no /tf at all."""
+        bags = [self._tf(tmp_dir / "tf.mcap", base=(0, 1000)), self._tf(tmp_dir / "none.mcap")]
+        contract = infer_contract(bags)
+        assert contract.tf_frames == [] and all(check_contract(b, contract).passed for b in bags)
+
+
+@pytest.mark.parametrize("hz", [250.0, 33.3333333, 1.0, 0.0133333333, 0.0002])
+@pytest.mark.parametrize("off, passes", [(1.0, True), (1.19, True), (0.81, True), (1.3, False), (0.7, False)])
+def test_a_written_contract_keeps_the_range_of_a_slow_topic(tmp_dir, hz, off, passes):
+    """Would catch: 0.0133 Hz ±20% written as 0.01 to 0.02, which lets a topic
+    at 1.5 times its rate pass, and 0.0002 Hz as 0.0 to 0.01."""
+    def topic(rate):
+        meta = SimpleNamespace(topics=[TopicInfo("/x", "a/msg/B", 100, rate)], end_time_ns=0)
+        return SimpleNamespace(
+            get_metadata=lambda: meta, read_through=lambda: None, read_messages=lambda topics: [],
+            usual_interval_ns=lambda topic: 1e9 / rate, intervals_ns=lambda topic: np.full(99, 1e9 / rate),
+            interval_runs=lambda topic: [np.full(99, 1e9 / rate)])
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz))
+        m.setattr("resurrector.core.contract._by_health", lambda p: ({}, {}, {}))
+        path = save_contract(infer_contract(["good.mcap"]), tmp_dir / "c.json")
+        m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz * off))
+        assert check_contract("other.mcap", load_contract(path)).passed == passes

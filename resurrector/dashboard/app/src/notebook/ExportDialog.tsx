@@ -5,18 +5,25 @@ import { useCapabilities } from '../components/InstallBanner'
 import ExportExtras from '../components/ExportExtras'
 import ExportFailure from '../components/ExportFailure'
 import ExportLeftovers from '../components/ExportLeftovers'
+import SyncSettings from '../components/SyncSettings'
+import { SYNC_DEFAULTS } from '../lib/syncSettings'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder, useTicked } from '../lib/useExport'
+import { useSteady } from '../lib/useSystemPaths'
 import CopyCommand from './CopyCommand'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
+  SYNC_NEEDS_TWO,
+  alignsTopics,
+  exportError,
   extraGap,
   fpsRoundingHint,
   hasGap,
   installWontFix,
   isLerobot,
+  NO_FOLDER,
   noTopicsReason,
   presetOptionLabel,
   presetTopics,
@@ -52,6 +59,7 @@ export default function ExportDialog({
 }) {
   const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
+  const [presetsProblem, setPresetsProblem] = useState<string | null>(null)
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
   const lerobotCap = caps?.lerobot ?? null
@@ -59,37 +67,42 @@ export default function ExportDialog({
   const { ticked: selectedTopics, tick, toggle } = useTicked(availableTopics)
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
+  const [settings, setSettings] = useState(SYNC_DEFAULTS)
   const [downsampleHz, setDownsampleHz] = useState('')
-  const folder = useExportFolder(bagId)
+  const { shown: folder, hold } = useSteady(useExportFolder(bagId))
   const [typedDir, setTypedDir] = useState<string | null>(null)
   const outputDir = typedDir ?? folder
+  const noFolder = !outputDir.trim()
   const { run, exporting, result, problem } = useExport(
     overwrite => api.exportBag(bagId, {
       topics: selectedTopics, format, output_dir: outputDir,
-      ...syncAndRateParams(format, sync, downsampleHz),
+      ...syncAndRateParams(format, sync, downsampleHz, settings, selectedTopics),
       // The preset fills in what isn't sent; the form's own values win.
       preset: selectedPreset || undefined,
       overwrite,
     }),
     {
       outputOf: r => r.output_path, errorPrefix: 'Export failed',
-      form: [selectedTopics.join(), format, outputDir, sync, downsampleHz, selectedPreset],
+      form: [bagId, JSON.stringify(selectedTopics), format, outputDir, sync, ...Object.values(settings), downsampleHz, selectedPreset],
     },
   )
   const presetId = useId()
   const stuckNoteId = useId()
   const rateId = useId()
+  const folderId = useId()
+  const folderNoteId = useId()
   const rateNoteId = useId()
   const syncNoteId = useId()
   const lerobot = isLerobot(format)
   const rateErr = rateError(format, downsampleHz)
   const rateNote = rateErr ?? fpsRoundingHint(format, downsampleHz)
+  const blocked = exportError(format, downsampleHz, sync, settings, selectedTopics)
 
   useEffect(() => {
     let cancelled = false
     api.listExportPresets()
       .then(ps => { if (!cancelled) setPresets(ps) })
-      .catch(() => { /* presets are progressive enhancement */ })
+      .catch(e => { if (!cancelled) setPresetsProblem(String(e?.message ?? e)) })
     return () => { cancelled = true }
   }, [])
 
@@ -99,6 +112,7 @@ export default function ExportDialog({
     const p = presets.find(x => x.name === name)
     if (!p) return
     setFormat(p.format); setSync(p.sync)
+    setSettings({ ...SYNC_DEFAULTS, method: p.sync_method })
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
     tick(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
@@ -120,6 +134,7 @@ export default function ExportDialog({
       <div {...dialog} aria-label="Export data" className="nb-modal nb-export" onClick={e => e.stopPropagation()}>
         <h2 className="nb-panel-title">Export data</h2>
 
+        {presetsProblem && <div role="alert" className="nb-export-hint">No presets: {presetsProblem}</div>}
         {presets.length > 0 && (
           // A div, not a wrapping <label>: the notes below must not become
           // part of the select's name.
@@ -225,10 +240,18 @@ export default function ExportDialog({
           </div>
         </div>
 
-        <label className="nb-modal-field">
-          <span>Output directory</span>
-          <input value={outputDir} onChange={e => setTypedDir(e.target.value)} />
-        </label>
+        <div className="nb-modal-field">
+          <label htmlFor={folderId}>Output directory</label>
+          <input
+            id={folderId}
+            value={outputDir}
+            {...hold}
+            onChange={e => setTypedDir(e.target.value)}
+            aria-invalid={noFolder || undefined}
+            aria-describedby={noFolder ? folderNoteId : undefined}
+          />
+          {noFolder && <div id={folderNoteId} className="nb-export-hint is-error">{NO_FOLDER}</div>}
+        </div>
 
         <div className="nb-modal-field">
           <span>
@@ -248,8 +271,8 @@ export default function ExportDialog({
           )}
           {undecodableTopics.length > 0 && (
             <div className="nb-export-hint">
-              Not exportable (no decoder): {undecodableTopics.join(', ')}. Load their .msg
-              definitions from the notice above the notebook to include them.
+              Not exportable (no decoder): {undecodableTopics.join(', ')}. The notice above
+              the notebook says why, and how to include them if they can be.
             </div>
           )}
         </div>
@@ -265,6 +288,15 @@ export default function ExportDialog({
           Synchronize topics before export
         </label>
         {lerobot && <div id={syncNoteId} className="nb-export-hint">{LEROBOT_SYNC_NOTE}</div>}
+        {alignsTopics(format, sync, selectedTopics) ? (
+          <SyncSettings
+            topics={selectedTopics} value={settings} onChange={change => setSettings(now => ({ ...now, ...change }))}
+            row={{ className: 'nb-export-row', style: { flexWrap: 'wrap', rowGap: 0 } }}
+            field={{ className: 'nb-modal-field', style: { flex: '1 1 130px', minWidth: 0 } }}
+            anchorField={{ className: 'nb-modal-field', style: { flex: '2 1 160px', minWidth: 0 } }}
+            error={{ className: 'nb-export-hint is-error', style: { flexBasis: '100%', margin: '0 0 6px' } }}
+          />
+        ) : !lerobot && sync && <div className="nb-export-hint">{SYNC_NEEDS_TWO}</div>}
 
         {/* No live role: the success toast is the copy that's announced. */}
         {result && <div className="nb-export-result" data-testid="export-result">Exported to {result.output_path}</div>}
@@ -282,7 +314,7 @@ export default function ExportDialog({
           <button
             className="nb-btn nb-btn-accent"
             onClick={() => run()}
-            disabled={exporting || selectedTopics.length === 0 || rateErr !== null}
+            disabled={exporting || selectedTopics.length === 0 || blocked !== null || noFolder}
           >{exporting ? 'Exporting…' : 'Export'}</button>
         </div>
       </div>

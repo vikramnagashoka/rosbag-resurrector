@@ -28,6 +28,51 @@ def sample_bag(tmp_dir):
     return generate_bag(tmp_dir / "sample.mcap", BagConfig(duration_sec=4.0))
 
 
+def _with_attachments(path, *, indexed=True, chunked=True, damaged=False):
+    """A bag of 10 s with two attachments and two metadata records, one of them rosbag2's own."""
+    from mcap.writer import IndexType
+
+    kinds = IndexType.ALL if indexed else IndexType.CHUNK | IndexType.MESSAGE
+    with open(path, "wb") as f:
+        w = Writer(f, index_types=kinds, use_chunking=chunked)
+        w.start(profile="ros2")
+        w.add_attachment(5, 7, "calib.yaml", "text/yaml", b"fx: 500.0")
+        channel = w.register_channel("/x", "cdr", w.register_schema("std_msgs/msg/Float64", "ros2msg", b"float64 data"))
+        for i in range(10):
+            w.add_message(channel, T0 + i * 10**9, b"\0\1\0\0" + struct.pack("<d", i), T0 + i * 10**9)
+        w.add_metadata("robot", {"serial": "R-7"})
+        w.add_metadata("rosbag2", {"serialized_metadata": "message_count: 10"})
+        w.add_attachment(1, 2, "map.pgm", "image/x-portable-graymap", bytes(range(256)))
+        w.finish()
+    if damaged:
+        data = path.read_bytes()
+        path.write_bytes(data.replace(b"fx: 500.0", b"fx: 900.0"))
+    return path
+
+
+T0 = 1_700_000_000 * 10**9
+
+
+@pytest.mark.parametrize("how", [{}, {"indexed": False}, {"chunked": False}, {"indexed": False, "chunked": False}], ids=str)
+def test_attachments_and_metadata_come_along(tmp_path, how):
+    """Would catch: a clip without the calibration file and the robot's record its recording has, and no word of it."""
+    out = trim_to_mcap(_with_attachments(tmp_path / "a.mcap", **how), tmp_path / "clip.mcap", 1, 3, topics=["/x"])
+    with open(out, "rb") as f:
+        reader = make_reader(f)
+        attached = [(a.create_time, a.log_time, a.name, a.media_type, a.data) for a in reader.iter_attachments()]
+        assert attached == [(5, 7, "calib.yaml", "text/yaml", b"fx: 500.0"),
+                            (1, 2, "map.pgm", "image/x-portable-graymap", bytes(range(256)))]
+        assert [(m.name, m.metadata) for m in reader.iter_metadata()] == [("robot", {"serial": "R-7"})]
+        assert len(list(reader.iter_messages())) == 2
+
+
+def test_a_damaged_attachment_is_left_out_and_said(tmp_path, caplog):
+    out = trim_to_mcap(_with_attachments(tmp_path / "a.mcap", damaged=True), tmp_path / "clip.mcap", 1, 3)
+    with open(out, "rb") as f:
+        assert [a.name for a in make_reader(f).iter_attachments()] == ["map.pgm"]
+    assert "clip.mcap doesn't have an attachment or metadata record of the recording: damaged there." in caplog.text
+
+
 class TestTrimToMcap:
     @pytest.mark.parametrize("name,better", [("clip", "clip.mcap"), ("run_1.5s", "run_1.5s.mcap"), ("clip.bag", "clip.mcap")])
     def test_a_name_no_command_opens_is_refused(self, sample_bag, tmp_dir, name, better):

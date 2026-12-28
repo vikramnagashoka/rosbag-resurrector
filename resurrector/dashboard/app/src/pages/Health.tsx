@@ -3,6 +3,7 @@ import HealthBadge from '../components/HealthBadge'
 import PageProblem from '../components/PageProblem'
 import { api, bagLabel } from '../api'
 import { count, fmtSec, issueWindow } from '../lib/format'
+import { recordedText } from '../lib/frameSearch'
 import { useBagNow } from '../lib/useBagNow'
 import { isAnswer, useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
@@ -123,7 +124,7 @@ export default function Health() {
                   <td style={{ padding: '8px 12px', color: '#8b949e', fontSize: '13px' }}>{issue.check}</td>
                   <td style={{ padding: '8px 12px', fontSize: '13px' }}>{issue.message}</td>
                   <td style={{ padding: '8px 12px', textAlign: 'right', color: '#8b949e', fontSize: '13px' }}>
-                    <span title={issue.start_time != null ? new Date(issue.start_time * 1000).toLocaleString() : undefined}>
+                    <span title={issue.start_time != null ? recordedText(issue.start_time) : undefined}>
                       {issue.start_sec == null ? '-' : !issue.topic ? fmtSec(issue.start_sec) : (
                         <Link title={`Plot ${issue.topic} around this time`} to={plotLink(id!, issue.topic, issueWindow(issue))} style={{ color: '#58a6ff' }}>
                           {fmtSec(issue.start_sec)}

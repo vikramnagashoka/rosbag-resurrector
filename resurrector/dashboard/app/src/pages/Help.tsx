@@ -1,5 +1,6 @@
 import React from 'react'
 import { Link } from 'react-router-dom'
+import { joinPath, useHome } from '../lib/useSystemPaths'
 import { useTitle } from '../lib/useTitle'
 
 const cardStyle: React.CSSProperties = {
@@ -60,6 +61,7 @@ const inlineCodeStyle: React.CSSProperties = {
   fontFamily: 'ui-monospace, "SF Mono", Menlo, monospace',
   fontSize: 12,
   color: '#79c0ff',
+  overflowWrap: 'anywhere',
 }
 
 const linkStyle: React.CSSProperties = {
@@ -99,6 +101,7 @@ function CodeBlock({ children }: { children: string }) {
 }
 
 export default function Help() {
+  const home = useHome()
   useTitle('Help')
   return (
     <div className="help-grid">
@@ -151,8 +154,8 @@ export default function Help() {
             Don't have a bag yet?{' '}
             <Code>pip install rosbag-resurrector</Code> then{' '}
             <Code>resurrector demo --full</Code> generates a synthetic sample at{' '}
-            <Code>~/.resurrector/demo_sample.mcap</Code> — paste{' '}
-            <Code>~/.resurrector/</Code> into the scan input and you're set.
+            <Code>{joinPath(home, 'demo_sample.mcap')}</Code> — paste{' '}
+            <Code>{home}</Code> into the scan input and you're set.
           </p>
         </section>
 
@@ -160,8 +163,8 @@ export default function Help() {
         <section id="dashboard-tour" style={cardStyle}>
           <h2 style={h2Style}>Dashboard tour</h2>
           <p style={pStyle}>
-            What each top-nav page does. Most pages are read-only views over the same
-            indexed-bag data; the Library page is the only place that triggers index changes.
+            What each page does. They all show the bags in one index, which a scan, an upload or
+            Remove in the Library changes, and so does <Code>resurrector scan</Code>.
           </p>
 
           <table style={tableStyle}>
@@ -190,8 +193,8 @@ export default function Help() {
               <tr>
                 <td style={tdStyle}>Explorer (per-bag)</td>
                 <td style={tdStyle}>
-                  Plotly chart with brush-zoom + click-to-annotate, multi-stream Sync tab,
-                  Images tab for video topics, math/transform editor, brush-to-trim export.
+                  Plotly chart with brush-zoom + click-to-annotate, a Sync tab for several topics,
+                  an Images tab for cameras, a 3D Scene tab, math/transform editor, brush-to-trim export.
                 </td>
                 <td style={tdStyle}>
                   Inspect a single bag in detail. Most analysis happens here.
@@ -262,8 +265,8 @@ export default function Help() {
                 </td>
                 <td style={tdStyle}>
                   Start a PlotJuggler-compatible WebSocket bridge from any bag (playback) or
-                  live ROS 2 topics. Connect PlotJuggler → WebSocket Client →{' '}
-                  <Code>ws://host:9090/ws</Code>.
+                  live ROS 2 topics. In PlotJuggler 3.16 or newer: Streaming, PlotJuggler Bridge,
+                  Start, URL <Code>ws://127.0.0.1:9090</Code>.
                 </td>
                 <td style={tdStyle}>
                   Stream data into PlotJuggler for fast OpenGL plotting.
@@ -277,7 +280,7 @@ export default function Help() {
         <section id="cli" style={cardStyle}>
           <h2 style={h2Style}>CLI reference</h2>
           <p style={pStyle}>
-            Every command has full <Code>--help</Code> output with per-flag examples. Run{' '}
+            Every command has <Code>--help</Code> with its options and examples. Run{' '}
             <Code>resurrector --help</Code> for the full list. Most-used commands:
           </p>
 
@@ -368,8 +371,8 @@ from resurrector import search
 hits = search("topic:/imu/data health:>=80 after:2026-04-01")`}</CodeBlock>
 
           <p style={mutedStyle}>
-            Every public method has full <Code>help(method)</Code> docs in a Python REPL —
-            args, returns, raises, runnable example.
+            Every public class and method has a docstring: try <Code>help(bf.sync)</Code> in a
+            Python REPL.
           </p>
         </section>
 
@@ -395,9 +398,8 @@ hits = search("topic:/imu/data health:>=80 after:2026-04-01")`}</CodeBlock>
             </a>
           </p>
           <p style={mutedStyle}>
-            All endpoints live under <Code>/api/...</Code>. Path validation via{' '}
-            <Code>RESURRECTOR_ALLOWED_ROOTS</Code> applies to every route that touches the
-            filesystem.
+            All endpoints live under <Code>/api/...</Code>. Paths you send are checked against{' '}
+            <Code>RESURRECTOR_ALLOWED_ROOTS</Code>.
           </p>
         </section>
 
@@ -426,11 +428,12 @@ hits = search("topic:/imu/data health:>=80 after:2026-04-01")`}</CodeBlock>
 
           <h3 style={h3Style}>"403 from the dashboard scan input"</h3>
           <p style={pStyle}>
-            By default the dashboard only scans paths under{' '}
-            <Code>RESURRECTOR_ALLOWED_ROOTS</Code> (defaults to your home directory). Set
-            the env var to broaden:
+            The dashboard scans, reads and writes under your home folder, the temp folder, the
+            folder you started it from and <Code>RESURRECTOR_HOME</Code>.{' '}
+            <Code>RESURRECTOR_ALLOWED_ROOTS</Code> replaces that list, so name every folder you
+            need. The error gives the value that adds the folder it refused.
           </p>
-          <CodeBlock>{`export RESURRECTOR_ALLOWED_ROOTS=/data/bags:/mnt/recordings
+          <CodeBlock>{`export RESURRECTOR_ALLOWED_ROOTS="$HOME:/data/bags"
 resurrector dashboard`}</CodeBlock>
 
           <h3 style={h3Style}>"resurrector doctor" fails on a check</h3>

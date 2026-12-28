@@ -21,7 +21,9 @@ from typing import Any, Optional
 
 import typer
 from resurrector.cli.console import Console
-from resurrector.cli.writing import file_to_write
+from resurrector.cli.errors import os_reason
+from resurrector.cli.writing import STDOUT_NAMES, WRITERS, file_to_write
+from resurrector.core.small_file import write_whole
 from rich.markup import escape
 
 _console = Console()
@@ -34,8 +36,8 @@ _SAVED_STDOUT: list = []
 
 
 def is_stdout(dest: Optional[Path | str]) -> bool:
-    """``--json -``: the JSON goes to stdout."""
-    return dest is not None and str(dest) == "-"
+    """``--json -``, or stdout by a name of its own: the JSON goes to stdout."""
+    return str(dest) == "-" or str(dest) in STDOUT_NAMES
 
 
 class _StdoutToStderr:
@@ -75,16 +77,20 @@ def route_stdout_to_stderr(ctx: typer.Context) -> None:
 
 def _json_dest(ctx: typer.Context, param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
     """``--json`` callback: with ``-``, route the command's other output to stderr."""
-    if is_stdout(value):
+    if str(value) == "-":
         route_stdout_to_stderr(ctx)
-    return file_to_write(param, value)
+    return file_to_write(ctx, param, value)
+
+
+WRITERS.append(_json_dest)
 
 
 def json_option(help: str):
     """The ``--json`` option every command shares (see :func:`emit_json`)."""
     return typer.Option(
-        "--json", callback=_json_dest,
-        help=f"{help} Pass - to print the JSON on stdout, with everything else on stderr. "
+        "--json", callback=_json_dest, readable=False,  # os.access says no to /dev/stdout on a pipe
+        help=f"{help} An earlier file there is replaced. Pass - to print the JSON on stdout, "
+             "with everything else on stderr. "
              "e.g. --json -",
     )
 
@@ -107,15 +113,13 @@ def emit_json(payload: Any, dest: Path, saved: str) -> None:
     if limit and len(text) + 1 > limit:
         text = json.dumps(payload, default=_default)
     if is_stdout(dest):
-        out = _SAVED_STDOUT[-1] if _SAVED_STDOUT else sys.stdout
+        out = _SAVED_STDOUT[0] if _SAVED_STDOUT else sys.stdout
         out.write(text + "\n")
         out.flush()
         return
     try:
-        Path(dest).write_text(text)
+        write_whole(dest, text)
     except OSError as e:
-        reason = "it's a folder" if isinstance(e, IsADirectoryError) else (
-            e.strerror.lower() if e.strerror else str(e))
-        _err_console.print(f"[red]Can't write {escape(str(dest))}: {escape(reason)}[/red]")
+        _err_console.print(f"[red]Can't write {escape(str(dest))}: {escape(os_reason(e))}[/red]")
         raise typer.Exit(1)
     _console.print(f"[green]{saved} saved to {escape(str(dest))}[/green]", soft_wrap=True)

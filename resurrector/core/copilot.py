@@ -34,7 +34,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.exceptions import DamagedBagError, InvalidTimeWindowError, MissingExtraError, bag_problem
+from resurrector.core.bag_text import length_text, rate_text, rates_apart, short_repr, time_text, window_text
+from resurrector.core.capabilities import load_extra
+from resurrector.core.exceptions import DamagedBagError, InvalidTimeWindowError, bag_problem
+from resurrector.core.units import sec_to_ns
 
 logger = logging.getLogger("resurrector.core.copilot")
 
@@ -53,7 +56,9 @@ class ExplainResult:
     start_sec: float
     end_sec: float
     evidence: dict[str, Any] = field(default_factory=dict)
-    note: str | None = None  # why there's no AI narrative although one was due, or that it's cut short
+    note: str | None = None  # why there's no AI narrative although one was due, or what the AI one doesn't say
+
+    __repr__ = short_repr
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +86,8 @@ def gather_evidence(
     - ``health_issues``: health findings whose time range overlaps the window, errors first,
       with ``start_sec`` (seconds into the bag) for those that have a time
     - ``health_note``: only when health couldn't be checked, why
+    - ``bag_note``: only for a recording that lacks one of its files, which one: true of the
+      whole recording, so not a finding of this window
     - ``totals``: window message count, most/least active topic
 
     Memory-bounded: per-topic counting streams message timestamps
@@ -97,17 +104,22 @@ def gather_evidence(
         bf, start_sec, end_sec,
     )
     for t in topic_activity:
-        for key, digits in (("rate_in_window_hz", 2), ("overall_rate_hz", 2), ("starts_sec", 3),
-                            ("ends_sec", 3), ("silent_from_sec", 3), ("silent_for_sec", 3)):
-            if t.get(key) is not None:
-                t[key] = round(t[key], digits)
+        for key in ("starts_sec", "ends_sec", "silent_from_sec", "silent_for_sec"):
+            if key in t:
+                t[key] = round(t[key], 6)
+        for key in ("rate_in_window_hz", "overall_rate_hz"):
+            if t[key] is not None:
+                t[key] = float(f"{t[key]:.6g}")
 
     # Health issues overlapping the window.
     overlapping: list[dict[str, Any]] = []
-    health_note = None
+    health_note = bag_note = None
     try:
         report = bf.health_report()
         for issue in report.issues:
+            if issue.check_name == "missing_file":
+                bag_note = issue.message
+                continue
             s = issue.start_time_sec
             e = issue.end_time_sec
             # An issue with no time range is bag-global → include it, unless
@@ -129,7 +141,7 @@ def gather_evidence(
                     ),
                     "topic": issue.topic,
                     "message": issue.message,
-                    **({} if s is None else {"start_sec": round(s - meta.start_time_ns / 1e9, 3)}),
+                    **({} if s is None else {"start_sec": round(s - meta.start_time_ns / 1e9, 6)}),
                 })
         rank = {"critical": 0, "error": 1, "warning": 2}
         overlapping.sort(key=lambda i: rank.get(i["severity"], 3))
@@ -148,10 +160,10 @@ def gather_evidence(
     return {
         "bag_path": str(bag_path),
         "window": {
-            "start_sec": round(start_sec, 3),
-            "end_sec": round(end_sec, 3),
-            "duration_sec": round(win_dur, 3),
-            "bag_duration_sec": round(bag_dur, 3),
+            "start_sec": round(start_sec, 6),
+            "end_sec": round(end_sec, 6),
+            "duration_sec": round(win_dur, 6),
+            "bag_duration_sec": round(bag_dur, 6),
         },
         "totals": {
             "messages_in_window": total_in_window,
@@ -162,6 +174,7 @@ def gather_evidence(
         "health_issues": overlapping,
         "health_score": (report.score if report is not None else None),
         **({"health_note": health_note} if health_note else {}),
+        **({"bag_note": bag_note} if bag_note else {}),
     }
 
 
@@ -172,8 +185,8 @@ def window_ns(meta, start_sec: float, end_sec: float) -> tuple[int, int]:
     included and ``end_sec`` isn't, so windows that meet share no message,
     except that a window ending at the bag's end keeps the last message.
     """
-    start = meta.start_time_ns + round(start_sec * 1e9)
-    stop = meta.start_time_ns + round(end_sec * 1e9)
+    start = meta.start_time_ns + sec_to_ns(start_sec)
+    stop = meta.start_time_ns + sec_to_ns(end_sec)
     return start, (meta.end_time_ns + 1 if stop >= meta.end_time_ns else stop)
 
 
@@ -191,9 +204,10 @@ def window_activity(bf, start_sec: float, end_sec: float):
         and the total message count in the window. A topic has
 
         - ``count_in_window`` and ``overall_rate_hz``
-        - ``rate_in_window_hz``: over the part of the window between the
-          topic's first and last message in the bag, or one that starts
-          late would look slow. None in a window of no length.
+        - ``rate_in_window_hz``: its messages over the time they cover, from
+          the first to one interval past the last. A silence at the window's
+          start or end counts, unless the topic starts or ends there: one that
+          starts late isn't slow. None in a window of no length.
         - ``starts_sec``, ``ends_sec``: only when its first or last message
           in the bag lies inside the window, two intervals or more from its edge
         - ``silent_from_sec``, ``silent_for_sec``: its longest silence there,
@@ -209,7 +223,7 @@ def window_activity(bf, start_sec: float, end_sec: float):
     win_dur = end_sec - start_sec
 
     infos = {ti.name: ti for ti in meta.topics}
-    seen: dict[str, list[int]] = {}  # topic -> [messages, latest time, longest silence, when it began]
+    seen: dict[str, list[int]] = {}  # topic -> [messages, latest time, longest silence, when it began, first time]
     for topic, ts, _size in bf._parser.iter_sizes(
         start_time_ns=win_start_ns, end_time_ns=win_stop_ns,
     ):
@@ -219,35 +233,41 @@ def window_activity(bf, start_sec: float, end_sec: float):
         if state is None:
             began = infos[topic].first_time_ns
             # Silent since the window began, if the topic had started by then.
-            state = seen[topic] = [0, win_start_ns if began is not None and began < win_start_ns else ts, 0, 0]
+            state = seen[topic] = [0, win_start_ns if began is not None and began < win_start_ns else ts, 0, 0, ts]
         state[0] += 1
         if ts > state[1]:
             if ts - state[1] > state[2]:
-                state[2:] = ts - state[1], state[1]
+                state[2:4] = ts - state[1], state[1]
             state[1] = ts
 
     topic_activity: list[dict[str, Any]] = []
     for ti in meta.topics:
         if ti.name not in seen:
             continue
-        count, latest, silence, since = seen[ti.name]
-        interval = 1e9 / ti.frequency_hz if ti.frequency_hz else 0.0
+        count, latest, silence, since, earliest = seen[ti.name]
+        interval = bf._parser.usual_interval_ns(ti.name) or 0.0  # an outage elsewhere in the bag isn't part of it
+        # Each message counts for the time up to the next one. Without that a
+        # 1 Hz topic has two messages in the bag's last second. Half a step of
+        # jitter at the window's edges is no silence.
+        step = ((latest - earliest) / (count - 1) if count > 1 else 0.0) or interval
+        starts, ends = earliest == ti.first_time_ns, latest == ti.last_time_ns
         first, last = win_start_ns, win_stop_ns
+        if interval and (starts or earliest - first <= 1.5 * step):
+            first = earliest
+        if interval and (ends or last - latest <= 1.5 * step):
+            last = latest + step
         activity: dict[str, Any] = {
             "topic": ti.name,
-            "message_type": ti.message_type,
+            "message_type": ti.types,
             "count_in_window": count,
             "rate_in_window_hz": None,
             "overall_rate_hz": ti.frequency_hz or None,
         }
-        if interval and ti.first_time_ns is not None and ti.first_time_ns > win_start_ns:
-            first = ti.first_time_ns
-            if first > win_start_ns + 2 * interval:
-                activity["starts_sec"] = (first - meta.start_time_ns) / 1e9
-        if interval and ti.last_time_ns is not None and ti.last_time_ns + interval < win_stop_ns:
-            last = ti.last_time_ns + interval
-            if last + interval < win_stop_ns:
-                activity["ends_sec"] = (ti.last_time_ns - meta.start_time_ns) / 1e9
+        if interval and starts and earliest > win_start_ns + 2 * interval:
+            activity["starts_sec"] = (earliest - meta.start_time_ns) / 1e9
+        if interval and ends and latest + interval < win_stop_ns:
+            if latest + 2 * interval < win_stop_ns:
+                activity["ends_sec"] = (latest - meta.start_time_ns) / 1e9
         elif win_stop_ns - latest > silence:
             silence, since = win_stop_ns - latest, latest
         if win_dur > 0:
@@ -266,7 +286,7 @@ def issue_text(issue: dict[str, Any]) -> str:
     about a whole topic, and how late it starts, say so themselves."""
     timed = issue["check"] in ("time_gaps", "timestamp_ordering", "message_rate_stability", "message_size_anomalies")
     at = issue.get("start_sec")
-    return issue["message"] + (f", at {at:.2f}s" if timed and at is not None and ", from " not in issue["message"] else "")
+    return issue["message"] + (f", at {time_text(at)}" if timed and at is not None and ", from " not in issue["message"] else "")
 
 
 def _in_this_window(topics: list[dict[str, Any]], window: dict[str, float]) -> list[str]:
@@ -285,14 +305,14 @@ def _in_this_window(topics: list[dict[str, Any]], window: dict[str, float]) -> l
 
     silent = sorted((t for t in topics if "silent_for_sec" in t), key=lambda t: -t["silent_for_sec"])
     kinds = [
-        ([f"{t['topic']} starts at {t['starts_sec']:.2f}s; it has no messages before that."
+        ([f"{t['topic']} starts at {time_text(t['starts_sec'])}; it has no messages before that."
           for t in topics if "starts_sec" in t and well_inside(t, t["starts_sec"] - window["start_sec"])], "start in this window"),
-        ([f"⚠ {t['topic']} ends at {t['ends_sec']:.2f}s; it has no messages after that."
+        ([f"⚠ {t['topic']} ends at {time_text(t['ends_sec'])}; it has no messages after that."
           for t in topics if "ends_sec" in t and well_inside(t, window["end_sec"] - t["ends_sec"])], "end in this window"),
-        ([f"⚠ {t['topic']} was silent for {t['silent_for_sec']:.2f}s, from {t['silent_from_sec']:.2f}s."
+        ([f"⚠ {t['topic']} was silent for {time_text(t['silent_for_sec'])}, from {time_text(t['silent_from_sec'])}."
           for t in silent], "went silent for a second or more"),
-        ([f"⚠ {t['topic']} ran at {t['rate_in_window_hz']:.1f} Hz here vs "
-          f"{t['overall_rate_hz']:.1f} Hz overall — a slowdown in this window."
+        (["⚠ {} ran at {} Hz here vs {} Hz overall".format(
+            t['topic'], *rates_apart(t['rate_in_window_hz'], t['overall_rate_hz'])) + " — a slowdown in this window."
           for t in topics if slow(t)], "ran at under half their overall rate here"),
     ]
     lines = []
@@ -316,8 +336,8 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
     w = evidence["window"]
     totals = evidence["totals"]
     lines = [
-        f"In the window {w['start_sec']:.2f}s–{w['end_sec']:.2f}s "
-        f"({w['duration_sec']:.2f}s of a {w['bag_duration_sec']:.1f}s bag), "
+        f"In the window {window_text(w)} "
+        f"({time_text(w['duration_sec'], w['duration_sec'])} of a {length_text(w['bag_duration_sec'])} bag), "
         f"{_counted(totals['messages_in_window'], 'message')} "
         f"{'was' if totals['messages_in_window'] == 1 else 'were'} recorded across "
         f"{_counted(totals['active_topics'], 'topic')}."
@@ -329,7 +349,7 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
         rate = top["rate_in_window_hz"]
         lines.append(
             f"Most active: {top['topic']} ({_counted(top['count_in_window'], 'msg')}"
-            + ("" if rate is None else f", {rate:.1f} Hz") + ")."
+            + ("" if rate is None else f", {rate_text(rate)} Hz") + ")."
         )
         lines += _in_this_window(topics, w)
 
@@ -350,6 +370,8 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
             lines.append(f"  - and {len(issues) - 5} more")
     else:
         lines.append(evidence.get("health_note") or "No health findings overlap this window.")
+    if evidence.get("bag_note"):
+        lines.append(evidence["bag_note"])
 
     return "\n".join(lines)
 
@@ -367,10 +389,7 @@ def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> 
     errors.
     """
     if client is None:
-        try:
-            import anthropic
-        except ImportError:
-            raise MissingExtraError("copilot", "The AI summary", "the anthropic SDK")
+        anthropic = load_extra("anthropic", "copilot", "The AI summary", "the anthropic SDK")
         client = anthropic.Anthropic(timeout=_LLM_TIMEOUT_SEC, max_retries=1)
 
     import json as _json
@@ -417,7 +436,7 @@ def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> 
 
 def _llm_problem(e: Exception, model: str) -> str:
     """Why there's no AI narrative and what to do, without the API key."""
-    if isinstance(e, (MissingExtraError, _NoNarrative)):
+    if isinstance(e, (ImportError, _NoNarrative)):
         return str(e)
     try:
         import anthropic
@@ -469,6 +488,8 @@ def explain_time_range(
 
     Whenever the model was due and the narrative is rule-based all the same
     (not set up, no connection, a rejected key, a refusal), ``note`` says why.
+    Beside the model's narrative it says what the evidence lacks: health that
+    couldn't be checked, a file the recording is missing.
 
     Raises:
         InvalidTimeWindowError: the window ends at or before its start, or
@@ -494,6 +515,9 @@ def explain_time_range(
         except Exception as e:
             note = f"No AI summary: {_llm_problem(e, model)}"
             logger.warning(note)
+
+    if source == "llm":  # the rule-based summary has these in it
+        note = " ".join(filter(None, (note, evidence.get("health_note"), evidence.get("bag_note")))) or None
 
     return ExplainResult(
         narrative=summarize_rule_based(evidence) if narrative is None else narrative,
