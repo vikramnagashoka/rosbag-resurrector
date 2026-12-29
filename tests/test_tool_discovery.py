@@ -120,6 +120,9 @@ def test_text_that_reads_as_nothing_is_not_an_argument_left_out(name, arg, wheel
             assert result["bags_total"] == 0, route  # a search for "null" (the temp folder is named after this test)
         else:
             assert result["error"]["code"] in ("not_found", "invalid_arguments", "bad_expression"), (route, result)
+            if str not in (takes := tools.param_types(tools.REGISTRY[name].fn)[arg]) and list[str] not in takes:
+                assert result["error"]["message"] == f"{arg} can't be null.", route
+                assert "Give it a value" in result["error"]["hint"], route
 
 
 @pytest.mark.parametrize("name,arg", [(n, a) for n, a in ARGUMENTS if a in ("topics", "fields")])
@@ -128,6 +131,21 @@ def test_a_list_sent_as_text_is_that_list(name, arg, wheel):
     text = json.dumps(["data"] if arg == "fields" else ["/wheel", "/arm"])
     for route, result in by_every_route(name, arg, text):
         assert "error" not in result, (route, result)
+
+
+@pytest.mark.parametrize("name,arg", [("health_check", "topics"), ("explain_window", "topics"), ("export", "topics"),
+                                      ("topic_stats", "fields"), ("read_series", "fields"), ("sync_topics", "topics")])
+def test_an_empty_list_is_not_everything(name, arg, wheel):
+    for route, result in by_every_route(name, arg, "[]"):
+        assert result["error"]["code"] == "invalid_arguments", (route, result)
+
+
+def test_flags_make_one_list_and_keep_quotes(wheel):
+    call = ["sync_topics", "--bag", wheel, "--topics", "/wheel", "--topics"]
+    assert tool(*call, '["/arm"]')["topics"] == ["/wheel", "/arm"]
+    assert """'"/arm"'""" in tool(*call, '"/arm"', code=1)["error"]["message"]
+    assert tool("read_series", "--bag", wheel, "--topic", "/wheel", "--fields", "data", "--max-points",
+                code=1)["error"]["message"] == "max_points can't be true."
 
 
 @pytest.mark.parametrize("text,value", [
@@ -139,9 +157,9 @@ def test_text_is_kept_where_the_argument_takes_text(text, value):
 @pytest.mark.parametrize("accepts,text,value", [
     ((float, str, type(None)), "7.5", 7.5), ((float, str, type(None)), "no limit", "no limit"),
     ((float, str, type(None)), "true", "true"), ((int,), "5", 5), ((int,), "5.5", 5.5), ((bool,), "false", False),
-    ((bool,), "1", "1"), ((list[str],), '["/a"]', ["/a"]), ((list[str], type(None)), '{"a": 1}', '{"a": 1}'),
+    ((bool,), "1", True), ((bool,), "maybe", "maybe"), ((list[str],), '["/a"]', ["/a"]), ((list[str], type(None)), '{"a": 1}', '{"a": 1}'),
     ((dict[str, object], type(None)), '{"a": null}', {"a": None}),
-    pytest.param((dict[str, object],), "[" * 9000, "[" * 9000, id="nested too deep")])
+    pytest.param((dict[str, object],), "[" * 100_000, "[" * 100_000, id="nested too deep")])
 def test_text_is_read_as_the_type_the_argument_takes(accepts, text, value):
     read = tools.from_text(accepts, text)
     assert read == value and type(read) is type(value)
@@ -149,7 +167,7 @@ def test_text_is_read_as_the_type_the_argument_takes(accepts, text, value):
 
 def test_a_setting_repeated_inside_sync_is_refused_by_every_route(wheel):
     for route, result in by_every_route("export", "sync", '{"method":"nearest","method":"interpolate"}'):
-        assert "Repeated argument 'method'" in result["error"]["message"], (route, result)
+        assert "sync: Repeated argument 'method'" in result["error"]["message"], (route, result)
 
 
 def test_combine_distinct_flags_with_json_and_keep_a_one_item_list(wheel):

@@ -4273,7 +4273,7 @@ def _parse_tool_args(raw: list[str], fn=None) -> dict:
         try:
             parsed = from_text(accepts.get(key, ()), value)
         except ValueError as e:
-            raise typer.BadParameter(str(e)) from None
+            raise typer.BadParameter(f"{key}: {e}") from None
         if key in out:
             prev = out[key]
             out[key] = (prev if isinstance(prev, list) else [prev]) + (parsed if isinstance(parsed, list) else [parsed])

@@ -818,12 +818,16 @@ def from_text(accepts: tuple, text: str) -> Any:
     a ``topics`` of ``null`` exported every topic. A command-line flag is always text, and some MCP hosts
     send lists and objects as text.
     """
+    import pydantic
+
     kinds = {typing.get_origin(t) or t for t in accepts} & {int, float, bool, list, dict}
     if not kinds:
         return text
     try:
+        if bool in kinds:
+            return pydantic.TypeAdapter(bool).validate_python(text)  # also yes, no, 1 and 0
         value = json.loads(text, object_pairs_hook=unique_keys)
-    except (json.JSONDecodeError, RecursionError):
+    except (pydantic.ValidationError, json.JSONDecodeError, RecursionError):
         return text
     if type(value) in (int, float):
         return value if kinds & {int, float} else text
@@ -832,24 +836,36 @@ def from_text(accepts: tuple, text: str) -> Any:
 
 def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
     """``args`` as the tool takes them: text read by :func:`from_text`, and without the nulls that stand for
-    an argument's default, which many hosts send for each one they leave out. An empty text is refused:
-    ``run_qc`` with ``contract=""`` checked no contract, and passed. So is ``true`` for a number, which
-    pydantic reads as 1."""
+    an argument's default, which many hosts send for each one they leave out.
+
+    Refused, because the tool would run on something else: an empty text (``run_qc`` with ``contract=""``
+    checked no contract, and passed), an empty list where leaving it out means everything, ``true`` for a
+    number (pydantic reads 1), and the text ``null`` where no text goes.
+    """
     params = inspect.signature(spec.fn).parameters
     accepts = param_types(spec.fn)
-    try:
-        args = {k: from_text(accepts[k], v) if isinstance(v, str) and k in accepts else v for k, v in args.items()}
-    except ValueError as e:
-        raise ToolError("invalid_arguments", f"{e}.", hint=_arguments_hint()) from None
+    out: dict[str, Any] = {}
     for name, value in args.items():
-        if value == "" and name in params and params[name].default != "":
-            needed = params[name].default is inspect.Parameter.empty
-            raise ToolError("invalid_arguments", f"{name} is empty.",
-                            hint="Give it a value." if needed else "Give it a value, or leave it out.")
-        if isinstance(value, bool) and name in params and "bool" not in str(params[name].annotation):
-            raise ToolError("invalid_arguments", f"{name} can't be {str(value).lower()}.", hint=_arguments_hint())
-    return {k: v for k, v in args.items()
-            if v is not None or k not in params or params[k].default is inspect.Parameter.empty}
+        if name not in params:
+            out[name] = value  # pydantic names it
+            continue
+        if isinstance(value, str):
+            try:
+                value = from_text(accepts[name], value)
+            except ValueError as e:
+                raise ToolError("invalid_arguments", f"{name}: {e}.",
+                                hint="Give each key once, and numbers of up to 4,300 digits.") from None
+        optional = params[name].default is not inspect.Parameter.empty
+        if value is None and optional:
+            continue
+        hint = "Give it a value, or leave it out." if optional else "Give it a value."
+        if (value == "" and params[name].default != "") or (value == [] and optional):
+            raise ToolError("invalid_arguments", f"{name} is empty.", hint=hint)
+        if (isinstance(value, bool) and bool not in accepts[name]
+                or isinstance(value, str) and value in ("null", "true", "false") and str not in accepts[name]):
+            raise ToolError("invalid_arguments", f"{name} can't be {str(value).lower()}.", hint=hint)
+        out[name] = value
+    return out
 
 
 def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None = None) -> dict[str, Any]:
@@ -870,7 +886,9 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
         try:
             refresh_decoders(ctx)
             with contextlib.redirect_stdout(sys.stderr), _CoreWarnings() as warned:
-                result = pydantic.validate_call(spec.fn)(**given(spec, args))
+                args = given(spec, args)
+                _current_call.set((name, args))  # what a follow-up call and the log repeat
+                result = pydantic.validate_call(spec.fn)(**args)
             if notes := warned.notes(result):
                 rest = spec.trim_hint("notes", NOTE_CAP, result) if callable(spec.trim_hint) else spec.trim_hint
                 budget.put_list(result, "notes", notes, NOTE_CAP, rest or budget.TRIM_HINT)
@@ -3199,8 +3217,6 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     from resurrector.core.output_folder import read_listing
 
     ctx = _ctx()
-    if topics == []:
-        raise ToolError("invalid_arguments", "topics is empty.", hint="Name the topics, or leave it out for all of them.")
     bf = _open_bag(bag)
     format, chosen, settings = _export_inputs(bf, topics, format, preset, sync)
     if not skip_undecodable:

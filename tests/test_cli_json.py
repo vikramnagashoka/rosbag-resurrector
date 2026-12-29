@@ -558,7 +558,7 @@ def test_benchmark_update_baseline_still_prints_json(bags, tmp_path):
 
 
 def test_tool_args_json_keeps_mcp_types(bags):
-    # --args is the MCP payload verbatim: a string where a list goes is still an error.
+    # As over MCP, one name where a list goes is an error. Only a flag given once is a list of one.
     r = run("tool", "read_series", "--args", json.dumps({"bag": str(bags["a"]), "topic": "/imu/data",
                                                          "fields": "linear_acceleration.x"}))
     assert r.exit_code == 1

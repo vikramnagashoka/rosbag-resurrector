@@ -609,7 +609,7 @@ def _server_class():
                 try:
                     arguments = tools.given(spec, arguments)
                 except tools.ToolError as e:
-                    return _error_result(e.code, e.message, f"The {name} tool's input schema lists its arguments.")
+                    return _error_result(e.code, e.message, f"{e.hint} The {name} tool's input schema lists its arguments.")
             state = {"asked": False, "started": False}
             token = _CALL_STATE.set(state)
             started = time.monotonic()
