@@ -149,10 +149,16 @@ test.describe('Visual baselines', () => {
 
   test('Notebook workspace shell (v0.8 overhaul)', async ({ page }) => {
     // Would catch: regressions in the warm-paper notebook chrome — rail,
-    // header, empty feed, command bar. Static data in PR 0, so fully
-    // deterministic. Lives at /n, separate from the classic dark UI.
+    // header, empty feed, command bar. The status bar also reflects the
+    // optional packages on the machine running the test. Fix its inputs
+    // to the installation shown in the screenshot.
+    const caps = capabilitiesFor('tensorflow-missing')
+    await page.route(/\/api\/system\/capabilities(\?|$)/, route => route.fulfill({ json: {
+      ...caps, lerobot: { ...caps.lerobot, available: false },
+    } }))
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText('4 of 7 ready')).toBeVisible()
     // Wait for the webfont to settle so the snapshot is stable.
     await page.evaluate(() => (document as any).fonts?.ready)
     await page.waitForTimeout(300)
