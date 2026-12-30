@@ -29,7 +29,7 @@ test('a rate that passes over every value of the action is refused, and another 
     await add.click()
     const why = form.getByRole('alert')
     await expect(why).toContainText('1,440 of its 2,001 messages have a value, and no step takes one of those')
-    await expect(why).toContainText('change the rate (2 steps a second')
+    await expect(why).toContainText('raise the rate (2 steps a second, set with "Downsample (Hz)")')
     await expect(form.getByRole('button', { name: 'Add it anyway' })).toBeInViewport()
 
     await caption('Another rate: the reason goes, with the offer to add it anyway')

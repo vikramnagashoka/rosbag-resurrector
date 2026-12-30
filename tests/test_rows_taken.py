@@ -536,7 +536,8 @@ def test_each_setting_counts_in_every_way_to_export(anywhere, name):
 @pytest.mark.parametrize("name, tolerance, anchor, rate", [
     *((name, "sync_tolerance_ms", "sync_anchor", "downsample_hz") for name in ("of_a_bag", "of_a_split", "exporter", "splits")),
     *((name, "--sync-tolerance-ms", "--sync-anchor", "--downsample") for name in ("cli_export", "cli_split", "cli_dataset")),
-    *((name, "tolerance_ms", "anchor", "downsample_hz") for name in ("dataset_manager", "dashboard")),
+    ("dataset_manager", "tolerance_ms", "anchor", "downsample_hz"),
+    ("dashboard", '\\"Tolerance (ms)\\"', '\\"Anchor\\"', '\\"Downsample (Hz)\\"'),  # the form's labels, in JSON
 ])
 def test_a_setting_has_the_name_the_caller_knows(anywhere, name, tolerance, anchor, rate):
     """Would catch: "set with tolerance_ms" from a function that calls it sync_tolerance_ms."""
@@ -695,14 +696,18 @@ def test_the_settings_of_a_version_are_those_of_a_new_one(anywhere, monkeypatch,
     assert said in str(e.value), e.value
 
 
-def test_the_rate_of_a_lerobot_dataset_has_the_name_the_caller_knows(tmp_path):
-    bag = record(tmp_path / "b.mcap", lambda t: 3 if t % 500 == 250 else 0, (0, 3000))
+def test_the_rate_of_a_lerobot_dataset_has_the_name_the_caller_knows(anywhere):
+    bag = record(anywhere / "b.mcap", lambda t: 3 if t % 500 == 250 else 0, (0, 3000))
     for run, setting in (
         (lambda out: BagFrame(bag).export(["/obs"], "lerobot", output=out, action_topics=["/cmd"], downsample_hz=2), "downsample_hz"),
         (lambda out: export_lerobot([BagFrame(bag)], ["/obs"], out, fps=2, action_topics=["/cmd"]), "fps"),
     ):
         with pytest.raises(NotAnActionError, match=rf"the rate \(2 frames a second, set with {setting}\)"):
-            run(tmp_path / "out")
+            run(anywhere / "out")
+    made(anywhere / "index.db")
+    r = TestClient(app).post("/api/datasets/ds/versions", json={
+        "version": "1", "bag_refs": [{"path": str(bag)}], "topics": ["/obs"], "action_topics": ["/cmd"], "export_format": "lerobot", "downsample_hz": 2})
+    assert 'raise the rate (2 frames a second, set with "Frame rate (fps)")' in r.json()["detail"]["why"]
 
 
 def random_times(rng: random.Random, step: int) -> list[int]:

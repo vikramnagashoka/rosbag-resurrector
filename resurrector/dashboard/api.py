@@ -2746,6 +2746,7 @@ def create_dataset_version_api(
     for a version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
+    from resurrector.core.units import calling
 
     payload = fields(payload, "version", "bag_refs", "topics", "action_topics", "allow_any_action", "sync_config",
                      "export_format", "downsample_hz", "metadata")
@@ -2759,11 +2760,14 @@ def create_dataset_version_api(
     bag_refs = [_made_from(BagRef, b, "bag_refs") for b in payload["bag_refs"]]
     sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if "sync_config" in payload else None
     metadata = _made_from(DatasetMetadata, payload.get("metadata", {}), "metadata")
+    export_format = text_field(payload, "export_format", "parquet")
+    rate = '"Frame rate (fps)"' if export_format == "lerobot" else '"Downsample (Hz)"'
 
     mgr = _get_dataset_manager()
     try:
         try:
-            with _core_notes() as said:
+            # What the form calls them.
+            with _core_notes() as said, calling(tolerance_ms='"Tolerance (ms)"', anchor='"Anchor"', sync_anchor='"Anchor"', downsample_hz=rate):
                 mgr.create_version(
                     dataset_name=name,
                     version=version,
@@ -2772,7 +2776,7 @@ def create_dataset_version_api(
                     action_topics=payload.get("action_topics"),
                     allow_any_action=_flag(payload, "allow_any_action"),
                     sync_config=sync_cfg,
-                    export_format=text_field(payload, "export_format", "parquet"),
+                    export_format=export_format,
                     downsample_hz=payload.get("downsample_hz"),
                     metadata=metadata,
                 )
