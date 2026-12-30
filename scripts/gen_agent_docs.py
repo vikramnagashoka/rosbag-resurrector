@@ -92,7 +92,9 @@ def render_reference() -> str:
         "text as typed, with no quotes of its own. Repeat a flag for a list. A list flag given once is a "
         "list of one. For the default leave the flag out: `null` is read as a word.",
         "- `resurrector tool NAME --args '{\"arg\": value}'`: all arguments as one JSON object, exactly "
-        "what an MCP call sends. Give each key once. Omit `contract` to run without one.",
+        "what an MCP call sends. Give each key once. Use nonempty arrays for topics and fields. "
+        "An omitted optional argument or JSON `null` selects its default. Check required inputs first. "
+        "For example, `{\"contract\":null}` runs without a contract.",
         "- `--out DIR`: the output folder for tools that write files (default `./resurrector_out`).",
         "- Discover names with `resurrector tool --list`. For a JSON Schema and usage notes read "
         "`inputSchema` and `description` from `resurrector tool NAME --describe`.",

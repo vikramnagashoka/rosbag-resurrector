@@ -8,6 +8,10 @@ Each release has a **What's New** one-liner summary followed by feature lists gr
 
 ## [Unreleased]
 
+**What's new in 0.10.0** — Automate recording checks with 13 agent tools
+and five installable skills, then export aligned sensor data with lower
+peak memory use.
+
 ### Performance
 
 Syncing topics of over 1M messages takes about a fifth of the memory, at
@@ -88,6 +92,14 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 
 ### Changes to know before upgrading
 
+- **Agent arguments.** Leave out a flag to use its default. A flag value
+  of `null` is literal text. In JSON, `null` still requests the default
+  for optional arguments. This can select all topics or skip a contract.
+  Pass topic and field names as nonempty lists and use whole numbers for
+  offsets. A decoder retry preserves an unlimited sync tolerance.
+- **Recording contracts.** JSON and YAML files with repeated keys now
+  fail to load, including repeated topics and rate limits. Combine the
+  requirements into a single rule per topic before running CI.
 - **Bridge**: `bridge playback` and `bridge live` listen on this machine
   only. `--host 0.0.0.0` opens one to your network.
 - **Web pages**: the dashboard and the bridge answer only pages from this

@@ -9,12 +9,12 @@
     "id": "1182277421"
   },
   "websiteUrl": "https://github.com/vikramnagashoka/rosbag-resurrector#readme",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "rosbag-resurrector",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

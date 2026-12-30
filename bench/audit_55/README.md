@@ -1,6 +1,6 @@
 # Replaying the PR #55 review
 
-[comparison.csv](comparison.csv) compares [PR #55 at e1ac14c](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e1ac14c180b371659f1156597ef1c16a741fc308), [the next 54 commits through e6f17a8](https://github.com/vikramnagashoka/rosbag-resurrector/compare/e1ac14c...e6f17a8), the dashboard follow-up at `9aa7035` and PR #56 with those changes incorporated.
+Open [index.html](index.html) locally for the reasons behind the fixes. [comparison.csv](comparison.csv) compares [PR #55 at e1ac14c](https://github.com/vikramnagashoka/rosbag-resurrector/commit/e1ac14c180b371659f1156597ef1c16a741fc308), [the next 54 commits through e6f17a8](https://github.com/vikramnagashoka/rosbag-resurrector/compare/e1ac14c...e6f17a8), the dashboard follow-up at `9aa7035` and PR #56 with those changes incorporated.
 
 Of 36 targeted checks, the same 10 passed on all three revisions of #55 and 36 passed on the follow-up. Several cases cover the same finding. The optional writer repeats three scenarios on disk. These checks target specific failure modes and cannot estimate a failure rate for real deployments.
 
@@ -45,4 +45,4 @@ Run `npm run e2e:behavioural` from `resurrector/dashboard/app` after the dashboa
 
 With LeRobot installed, run `python -m pytest -q "$checks/real_lerobot.py"`. The comparison used Python 3.12 and LeRobot 0.7.1 offline. The tests inspect the metadata written to disk. Publication tests inspect prepared files and use a fake Hub. They send no dataset to a remote service.
 
-The 36 cases and three real writer checks are separate from the ordinary suite in `tests/`. Run `python -m pytest -q bench/audit_54/replay.py` to repeat the preceding audit's 25 scenarios. Run `python -m pytest -q -m slow tests/test_streaming_oom.py` for the memory checks. The repeated-timestamp probe here measures input consumed before first output.
+The 36 cases and three real writer checks are separate from the ordinary suite in `tests/`. Run `python -m pytest -q bench/audit_54/replay.py` to repeat the preceding audit's 25 scenarios. The earlier 334-claim analysis remains in [audit_54](../audit_54/). Run `python -m pytest -q -m slow tests/test_streaming_oom.py` for the memory checks. The repeated-timestamp probe here measures input consumed before first output.

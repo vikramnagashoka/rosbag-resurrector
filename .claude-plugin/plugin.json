@@ -1,7 +1,7 @@
 {
   "name": "resurrector",
   "displayName": "RosBag Resurrector",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Bag tools and skills for ROS 2 recordings (MCAP): health checks, events, time-aligned tables, camera frames and LeRobot/RLDS exports, with bounded output.",
   "author": {
     "name": "RosBag Resurrector Contributors",
@@ -17,7 +17,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "rosbag-resurrector==0.9.0",
+        "rosbag-resurrector==0.10.0",
         "resurrector",
         "mcp",
         "--out",

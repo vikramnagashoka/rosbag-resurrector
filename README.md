@@ -140,6 +140,10 @@ resurrector tool run_qc --args '{"path":"runs","contract":"gate.json"}'
 
 Use `inputSchema` for arguments and `description` for semantics. Supply a single JSON object and parse stdout. On a tool error, inspect `error.code` and `error.hint`. A successful call can return `passed: false`. Require `passed` to be true to accept a recording. For MCP, launch `resurrector mcp`, discover with `tools/list` and read `structuredContent` from `tools/call`. Use absolute paths when the server starts in a different directory. See the [end-to-end example and evaluation](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/bench/agent_workflows/README.md) for a quality gate, incident evidence and a verified Parquet export.
 
+**Choose defaults deliberately.** In JSON, omitting an optional argument or sending `null` selects its default. For example, `{"contract":null}` runs without a contract. If your workflow requires a gate, check that its path is set before calling the tool. Give each topic and rate limit just once in a JSON or YAML contract.
+
+In a shell, `--contract null` names a file called `null`. Use normal shell quoting (`--bag "run 01.mcap"`) and omit the flag for a default. Pass a nonempty array such as `{"topics":["/imu","/odom"]}` in JSON or repeat `--topics` in a shell. An empty selection is an error.
+
 ### Set up the whole integration
 
 Pick one in your project folder.
