@@ -536,8 +536,7 @@ def test_each_setting_counts_in_every_way_to_export(anywhere, name):
 @pytest.mark.parametrize("name, tolerance, anchor, rate", [
     *((name, "sync_tolerance_ms", "sync_anchor", "downsample_hz") for name in ("of_a_bag", "of_a_split", "exporter", "splits")),
     *((name, "--sync-tolerance-ms", "--sync-anchor", "--downsample") for name in ("cli_export", "cli_split", "cli_dataset")),
-    ("dataset_manager", "tolerance_ms", "anchor", "downsample_hz"),
-    ("dashboard", '\\"Tolerance (ms)\\"', '\\"Anchor\\"', '\\"Downsample (Hz)\\"'),  # the form's labels, in JSON
+    *((name, "tolerance_ms", "anchor", "downsample_hz") for name in ("dataset_manager", "dashboard")),
 ])
 def test_a_setting_has_the_name_the_caller_knows(anywhere, name, tolerance, anchor, rate):
     """Would catch: "set with tolerance_ms" from a function that calls it sync_tolerance_ms."""
@@ -675,6 +674,22 @@ def test_the_times_of_bags_that_overlap_are_not_held(tmp_path, monkeypatch):
     assert sorted(rest := list(rows)) == rest and len(rest) == 6001 - 4
 
 
+@pytest.mark.parametrize("format, rate", [("rlds", "Downsample (Hz)"), ("lerobot", "Frame rate (fps)")])
+def test_the_form_of_the_dashboard_reads_its_own_labels(anywhere, format, rate):
+    """Would catch: "set with downsample_hz", which is nowhere on the page, and a topic that is called as a setting is, renamed."""
+    made(anywhere / "index.db")
+    bag = write_typed_bag(anywhere / "b.mcap", {"/obs": OBS, "/anchor": CMD}, sorted(
+        [(t * MS, "/obs", {"x": t}) for t in range(0, 3001, 20)]
+        + [(t * MS, "/anchor", {"q": [1.0] * (3 if t % 500 == 250 else 0)}) for t in range(0, 3001, 50)], key=lambda m: m[0]))
+    r = TestClient(app).post("/api/datasets/ds/versions", json={
+        "version": "1", "bag_refs": [{"path": str(bag)}], "topics": ["/obs"], "action_topics": ["/anchor"], "export_format": format,
+        "sync_config": {} if format == "rlds" else None, "downsample_hz": 2})
+    said, why = (r.json()["detail"][k] for k in ("message", "why"))
+    assert f'set with "{rate}")' in why and "set with downsample_hz)" in said and "/anchor (my_msgs/msg/Cmd)" in why
+    if format == "rlds":
+        assert f'(/anchor as "Anchor", without "{rate}")' in why and "(/anchor as anchor, without downsample_hz)" in said
+
+
 @pytest.mark.parametrize("command", [False, True])
 def test_the_settings_of_a_version_are_those_of_a_new_one(anywhere, monkeypatch, command):
     """Made by a version of Resurrector that didn't look. Would catch: "/cmd as sync_anchor" of an export that has no such setting."""
@@ -696,18 +711,14 @@ def test_the_settings_of_a_version_are_those_of_a_new_one(anywhere, monkeypatch,
     assert said in str(e.value), e.value
 
 
-def test_the_rate_of_a_lerobot_dataset_has_the_name_the_caller_knows(anywhere):
-    bag = record(anywhere / "b.mcap", lambda t: 3 if t % 500 == 250 else 0, (0, 3000))
+def test_the_rate_of_a_lerobot_dataset_has_the_name_the_caller_knows(tmp_path):
+    bag = record(tmp_path / "b.mcap", lambda t: 3 if t % 500 == 250 else 0, (0, 3000))
     for run, setting in (
         (lambda out: BagFrame(bag).export(["/obs"], "lerobot", output=out, action_topics=["/cmd"], downsample_hz=2), "downsample_hz"),
         (lambda out: export_lerobot([BagFrame(bag)], ["/obs"], out, fps=2, action_topics=["/cmd"]), "fps"),
     ):
         with pytest.raises(NotAnActionError, match=rf"the rate \(2 frames a second, set with {setting}\)"):
-            run(anywhere / "out")
-    made(anywhere / "index.db")
-    r = TestClient(app).post("/api/datasets/ds/versions", json={
-        "version": "1", "bag_refs": [{"path": str(bag)}], "topics": ["/obs"], "action_topics": ["/cmd"], "export_format": "lerobot", "downsample_hz": 2})
-    assert 'raise the rate (2 frames a second, set with "Frame rate (fps)")' in r.json()["detail"]["why"]
+            run(tmp_path / "out")
 
 
 def random_times(rng: random.Random, step: int) -> list[int]:

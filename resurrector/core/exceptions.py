@@ -387,6 +387,7 @@ class NotAnActionError(ResurrectorError, ValueError):
         self.topics = dict(topics)
         self.option = option
         self.nothing_left = nothing_left
+        self.advice = advice
         self.why = " ".join([*self.topics.values(), advice])
         super().__init__(f"{self.why} {self.way_out(f'use {option}')}")
 

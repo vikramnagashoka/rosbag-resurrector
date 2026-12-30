@@ -2734,7 +2734,8 @@ def create_dataset_version_api(
     ``topics`` applies to every bag that gives none of its own;
     ``action_topics`` and ``metadata.task`` are for lerobot and rlds. An
     action topic with data that an action has no place for (a camera, a
-    trajectory) is a 400 of kind ``not_an_action``; ``allow_any_action`` takes it.
+    trajectory) is a 400 of kind ``not_an_action``, with a ``message`` and the
+    same as ``why`` in the words of the form; ``allow_any_action`` takes it.
     ``tolerance_ms`` can be ``"no limit"``. ``sync_config`` needs none of its
     fields: ``{}`` is a sync with the defaults.
 
@@ -2746,7 +2747,6 @@ def create_dataset_version_api(
     for a version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
-    from resurrector.core.units import calling
 
     payload = fields(payload, "version", "bag_refs", "topics", "action_topics", "allow_any_action", "sync_config",
                      "export_format", "downsample_hz", "metadata")
@@ -2761,13 +2761,11 @@ def create_dataset_version_api(
     sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if "sync_config" in payload else None
     metadata = _made_from(DatasetMetadata, payload.get("metadata", {}), "metadata")
     export_format = text_field(payload, "export_format", "parquet")
-    rate = '"Frame rate (fps)"' if export_format == "lerobot" else '"Downsample (Hz)"'
 
     mgr = _get_dataset_manager()
     try:
         try:
-            # What the form calls them.
-            with _core_notes() as said, calling(tolerance_ms='"Tolerance (ms)"', anchor='"Anchor"', sync_anchor='"Anchor"', downsample_hz=rate):
+            with _core_notes() as said:
                 mgr.create_version(
                     dataset_name=name,
                     version=version,
@@ -2789,7 +2787,10 @@ def create_dataset_version_api(
         except DatasetExistsError as e:
             raise HTTPException(409, str(e))
         except NotAnActionError as e:  # the form offers to send it again with allow_any_action
-            why = f"""{e.why} {e.way_out('choose "Add it anyway"')}"""
+            labels = {"tolerance_ms": "Tolerance (ms)", "anchor": "Anchor",
+                      "downsample_hz": "Frame rate (fps)" if export_format == "lerobot" else "Downsample (Hz)"}
+            advice = re.sub(rf"(?<![\w/])({'|'.join(labels)})(?![\w/])", lambda name: f'"{labels[name[0]]}"', e.advice)
+            why = " ".join([*e.topics.values(), advice, e.way_out('choose "Add it anyway"')])
             raise HTTPException(400, {"kind": "not_an_action", "message": str(e), "why": why})
         except (TypeError, ValueError) as e:  # a tolerance below 0, a bag that can't be read
             raise HTTPException(400, str(e))
