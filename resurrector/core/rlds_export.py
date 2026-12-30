@@ -619,6 +619,7 @@ def export_rlds(
     on_bag: Callable[[int, int, str], None] | None = None,
     on_anchor: Callable[[str, str], None] | None = None,
     unfinished: dict[str, list[tuple[RldsWriter, Callable[[], None]]]] | None = None,
+    checked: bool = False,
 ) -> list[int]:
     """Write ``bags`` as RLDS, one episode per bag. Returns the places in
     ``bags`` of those with no messages to export, which have no episode.
@@ -640,6 +641,8 @@ def export_rlds(
         unfinished: For one split of several: gets each dataset, which stays
             unfinished until :func:`~resurrector.core.splits.finish_splits` has
             all splits' of it.
+        checked: :func:`~resurrector.core.export.check_actions` looked at the
+            bags, and named the action topics that no step has a value of.
 
     Raises:
         EpisodeTooLargeError: A bag's rows don't fit in one record.
@@ -702,7 +705,7 @@ def export_rlds(
                 chunks = synced_chunks(
                     bf, chosen, sync_method, downsample_hz, sync_tolerance_ms,
                     sync_anchor if sync_anchor in chosen else None, sync_boundary,
-                    on_anchor and (lambda anchor: on_anchor(anchor, called[at])))
+                    on_anchor and (lambda anchor: on_anchor(anchor, called[at])), said=action_topics if checked else ())
                 # Sync names the topics of one bag. A clash elsewhere in the
                 # dataset can give an action a different prefix here.
                 local = safe_names(chosen, quiet=True)

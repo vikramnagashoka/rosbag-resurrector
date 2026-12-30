@@ -83,10 +83,12 @@ def by_dashboard(path):
 
 def by_watch(path):
     with pytest.MonkeyPatch.context() as m:
-        def stop(seconds):
-            raise KeyboardInterrupt
+        def stop(seconds, sleep=time.sleep):
+            if seconds == 7:  # between two checks: a converter is waited for with shorter ones
+                raise KeyboardInterrupt
+            sleep(seconds)
         m.setattr(time, "sleep", stop)
-        said = cli("watch", path if path.is_dir() else path.parent).output
+        said = cli("watch", path if path.is_dir() else path.parent, "--interval", 7).output
     return int("Error:" in said), said
 
 

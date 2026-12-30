@@ -15,8 +15,6 @@ The rules (see ExportError's docstring):
 - ``unstorable`` (no numeric or string array for it): not in the file;
   Parquet stores it.
 - ``late_column`` (CSV, Parquet): not in the file; HDF5 and Zarr add it.
-- ``untyped_first_chunk`` (Parquet): in the file as all null; HDF5 and
-  Zarr keep its later values.
 - ``type_change``: removed by HDF5/Zarr/npz; kept by Parquet (null from
   the failing chunk on). No advice: no other format takes the values
   either.
@@ -37,7 +35,6 @@ from resurrector.core.export import (
     FAILURE_OTHER,
     FAILURE_TYPE_CHANGE,
     FAILURE_UNSTORABLE,
-    FAILURE_UNTYPED,
     ExportColumnFailure,
     ExportError,
     _stream_csv,
@@ -51,11 +48,11 @@ from resurrector.core.exceptions import ResurrectorError
 PARQUET_ADVICE = "export to Parquet"
 HDF5_ADVICE = "export to HDF5 or Zarr"
 NOT_IN_FILE = "These columns are not in that file; every other column is complete."
-KEPT = "These columns are in that file but have no values where the reasons above say"
+KEPT = "These columns are in that file, but null from the row named above on"
 
 ALL_KINDS = [
-    FAILURE_UNSTORABLE, FAILURE_LATE_COLUMN, FAILURE_UNTYPED,
-    FAILURE_TYPE_CHANGE, FAILURE_NO_MISSING_VALUE, FAILURE_OTHER,
+    FAILURE_UNSTORABLE, FAILURE_LATE_COLUMN, FAILURE_TYPE_CHANGE,
+    FAILURE_NO_MISSING_VALUE, FAILURE_OTHER,
 ]
 SUFFIXES = {
     ".parquet": "parquet", ".csv": "csv", ".h5": "hdf5", ".zarr": "zarr",
@@ -84,12 +81,12 @@ def test_advice_follows_kind_and_format(suffix, kind):
     text = str(err)
     assert err.format == fmt
     wants_parquet = kind == FAILURE_UNSTORABLE and fmt != "parquet"
-    wants_hdf5 = kind in (FAILURE_LATE_COLUMN, FAILURE_UNTYPED) and fmt not in ("hdf5", "zarr")
+    wants_hdf5 = kind == FAILURE_LATE_COLUMN and fmt not in ("hdf5", "zarr")
     assert err.suggests_parquet is wants_parquet
     assert (PARQUET_ADVICE in text) is wants_parquet
     assert (HDF5_ADVICE in text) is wants_hdf5
     assert text.count("Parquet") == (1 if wants_parquet else 0)
-    kept = fmt == "parquet" and kind in (FAILURE_UNTYPED, FAILURE_TYPE_CHANGE)
+    kept = fmt == "parquet" and kind == FAILURE_TYPE_CHANGE
     assert (KEPT in text) is kept
     # An RLDS export is a folder, not a file.
     assert (NOT_IN_FILE.replace("file", "dataset" if fmt == "rlds" else "file") in text) is (not kept)
@@ -107,22 +104,14 @@ def test_mixed_failures_say_which_columns_are_in_the_file():
     ], Path("/out/t.parquet"))
     flat = _flat(str(err))
     assert (
-        "x is not in that file, and v and w are in it but without values "
-        "where the reasons above say; every other column is complete."
+        "x is not in that file, and v and w are in it, but null from the "
+        "row named above on; every other column is complete."
     ) in flat
     assert PARQUET_ADVICE not in flat
     assert flat.endswith(
         "To keep a column that first appears after the first chunk, export "
         "to HDF5 or Zarr, which fill the rows before it with missing values."
     )
-
-
-def test_untyped_column_advice_mentions_first_values():
-    err = ExportError(
-        [ExportColumnFailure("v", "TypeError", "all null", FAILURE_UNTYPED)],
-        Path("/out/t.parquet"),
-    )
-    assert "a column that first appears, or first has values, after the first chunk" in str(err)
 
 
 def test_kind_defaults_to_other_and_attributes_keep_their_shape():
@@ -159,12 +148,8 @@ def _chunks(case: str) -> list[pl.DataFrame]:
             pl.DataFrame({"timestamp_ns": [2], "y": [2.0], "v": [7]}),
         ],
         "int-then-fraction": [
-            pl.DataFrame({"timestamp_ns": [1], "y": [1.0], "v": [1]}),
+            pl.DataFrame({"timestamp_ns": [1], "y": [1.0], "v": [2**53 + 1]}),  # which Float64 can't hold
             pl.DataFrame({"timestamp_ns": [2], "y": [2.0], "v": [2.5]}),
-        ],
-        "null-then-float": [
-            pl.DataFrame({"timestamp_ns": [1], "y": [1.0], "v": [None]}),
-            pl.DataFrame({"timestamp_ns": [2], "y": [2.0], "v": [2.0]}),
         ],
         "list": [
             pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0], "v": [[1.0], [2.0, 3.0]]}),
@@ -181,11 +166,6 @@ def _chunks(case: str) -> list[pl.DataFrame]:
         "datetime-late": [
             pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
             pl.DataFrame({"timestamp_ns": [3], "y": [3.0], "v": d[:1]}),
-        ],
-        "null-then-binary": [
-            pl.DataFrame({"timestamp_ns": [1], "y": [1.0], "v": [None]}),
-            pl.DataFrame({"timestamp_ns": [2], "y": [2.0],
-                          "v": pl.Series([b"x"], dtype=pl.Binary)}),
         ],
         # The late column types bags actually produce.
         "string-late": [
@@ -217,7 +197,6 @@ REAL_CASES = {
     ("parquet", "late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
     ("parquet", "text-then-int"): (FAILURE_TYPE_CHANGE, True, None),
     ("parquet", "int-then-fraction"): (FAILURE_TYPE_CHANGE, True, None),
-    ("parquet", "null-then-float"): (FAILURE_UNTYPED, True, "hdf5"),
     ("hdf5", "list"): (FAILURE_UNSTORABLE, False, "parquet"),
     ("zarr", "list"): (FAILURE_UNSTORABLE, False, "parquet"),
     ("numpy", "list"): (FAILURE_UNSTORABLE, False, "parquet"),
@@ -228,12 +207,11 @@ REAL_CASES = {
     ("hdf5", "datetime-absent-later"): (FAILURE_UNSTORABLE, False, "parquet"),
     ("zarr", "datetime-absent-later"): (FAILURE_NO_MISSING_VALUE, False, None),
     ("numpy", "datetime-absent-later"): (FAILURE_NO_MISSING_VALUE, False, None),
-    # A late or untyped column HDF5 and Zarr can't hold either: no advice
+    # A late column HDF5 and Zarr can't hold either: no advice
     # rather than sending the user to a format that fails it too.
     ("csv", "binary-late"): (FAILURE_LATE_COLUMN, False, None),
     ("parquet", "binary-late"): (FAILURE_LATE_COLUMN, False, None),
     ("parquet", "datetime-late"): (FAILURE_LATE_COLUMN, False, None),
-    ("parquet", "null-then-binary"): (FAILURE_UNTYPED, True, None),
     ("csv", "string-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
     ("parquet", "string-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
     ("csv", "int-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
@@ -320,21 +298,3 @@ def test_polars_and_arrow_storability_agree(dtype):
     # The writers pass a chunk's dtypes (instances, as series.dtype is).
     assert _polars_array_storable(series.dtype) is want
     assert _arrow_array_storable(series.to_arrow().type) is want
-
-
-def test_mixed_parquet_wording_counts_only_columns_hdf5_or_zarr_keep(tmp_path):
-    """Would catch: "first appears, or first has values," when the only
-    untyped column is one HDF5 and Zarr can't hold anyway (binary)."""
-    chunks = [
-        pl.DataFrame({"timestamp_ns": [1], "y": [1.0], "b": [None]}),
-        pl.DataFrame({"timestamp_ns": [2], "y": [2.0], "f": [3.0],
-                      "b": pl.Series([b"x"], dtype=pl.Binary)}),
-    ]
-    with pytest.raises(ExportError) as exc:
-        _stream_parquet(iter(chunks), tmp_path, "t")
-    text = _flat(str(exc.value))
-    assert sorted((f.column, f.kind) for f in exc.value.failures) == [
-        ("b", FAILURE_UNTYPED), ("f", FAILURE_LATE_COLUMN),
-    ]
-    assert "To keep a column that first appears after the first chunk" in text
-    assert "or first has values" not in text

@@ -18,14 +18,15 @@ import threading
 import zlib
 from array import array
 from collections import Counter, OrderedDict
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, TypeVar
+from weakref import WeakSet
 
 import numpy as np
 
@@ -40,7 +41,7 @@ from resurrector.core.exceptions import (
     UnreadableBagError, bag_problem,
 )
 from resurrector.core.invocation import command_line
-from resurrector.core.part import bag_here, part_logger
+from resurrector.core.part import bag_here, naming, part_logger
 from resurrector.core.paths import user_path
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
@@ -54,6 +55,8 @@ from resurrector.ingest.ros2msg import (
 from resurrector.ingest.standard_msgs import STANDARD_TYPES
 
 logger = part_logger("resurrector.ingest.parser")
+
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -1133,6 +1136,8 @@ def register_decoder(msg_type: str, decoder: DecoderFn) -> None:
             full CDR-encoded message bytes including the 4-byte CDR
             encapsulation header. Should return a flat or nested dict;
             nested dicts get dot-flattened by ``BagFrame.iter_chunks()``.
+            An object that no table has a type for, such as a UUID, is its
+            text there.
             Raise any exception to indicate parse failure — the parser
             catches it and surfaces a ``_parse_error`` placeholder.
 
@@ -1433,12 +1438,71 @@ def peeking(failures: dict[str, list] | None = None) -> Iterator[None]:
     """Reads in the block look at messages another read reports on: what
     doesn't decode is not logged, and counted in ``failures`` alone, as
     ``DECODE_FAILURES`` has it."""
-    token, counted = _PEEKING.set(True), DECODE_FAILURES.set(failures)
+    token, counted, met = _PEEKING.set(True), DECODE_FAILURES.set(failures), _MET.set(None)
     try:
         yield
     finally:
+        _MET.reset(met)
         DECODE_FAILURES.reset(counted)
         _PEEKING.reset(token)
+
+
+class FailuresSaid:
+    """Of several reads of the same messages, each from the first one on, how
+    many that don't decode were met. :meth:`read` leaves those out of the log
+    and of ``DECODE_FAILURES``, so each is said and counted once. How many
+    there are is said by :meth:`close`, after the last read."""
+
+    def __init__(self) -> None:
+        self.most = 0
+        self.of_type: dict[str, int] = {}  # the most that a read met
+        self.bag = ""  # which the reads were named after
+        self._reads: WeakSet[Iterator] = WeakSet()
+
+    def read(self, items: Iterable[_T]) -> Iterator[_T]:
+        """``items`` of one of the reads."""
+        self._reads.add(read := self._read(items))
+        return read
+
+    def _read(self, items: Iterable[_T]) -> Iterator[_T]:
+        met = _Met(self)
+        it, done = iter(items), object()
+        try:
+            while (item := met.run(next, it, done)) is not done:
+                yield item
+        finally:
+            met.run(getattr(it, "close", lambda: None))
+
+    def close(self) -> None:
+        for read in list(self._reads):  # one that stopped early counts when it is closed
+            read.close()
+        with naming(bag=self.bag) if self.bag else nullcontext():
+            _say_how_many(self.of_type)
+        self.of_type = {}
+
+
+class _Met:
+    """How many messages that don't decode one read has met."""
+
+    def __init__(self, said: FailuresSaid):
+        self.said, self._n = said, 0
+
+    def run(self, of: Callable[..., _T], *args: Any) -> _T:
+        self.said.bag = self.said.bag or bag_here()
+        token = _MET.set(self)
+        try:
+            return of(*args)
+        finally:
+            _MET.reset(token)
+
+    def again(self) -> bool:
+        """Whether an earlier read met the next one too."""
+        self._n += 1
+        known, self.said.most = self._n <= self.said.most, max(self._n, self.said.most)
+        return known
+
+
+_MET: ContextVar[_Met | None] = ContextVar("resurrector_met", default=None)
 
 
 def _decode_failure(
@@ -1446,10 +1510,11 @@ def _decode_failure(
 ) -> dict[str, Any]:
     """Log a message that didn't decode; return its ``_parse_error`` placeholder."""
     seen = DECODE_FAILURES.get(None)
-    if seen is not None:
+    again = (met := _MET.get()) is not None and met.again()
+    if seen is not None and not again:
         where = f" in {bag}" if (bag := bag_here()) else ""
         seen.setdefault(msg_type + where, [0, str(exc) or type(exc).__name__])[0] += 1
-    if failures is None or failures.first(msg_type, exc):
+    if not again if failures is None else failures.first(msg_type, exc, again):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
     return {"_parse_error": True, "_msg_type": msg_type, "_raw_size": len(data),
             "_error": str(exc) or type(exc).__name__, **({"_cut_short": True} if isinstance(exc, _CutShort) else {})}
@@ -1468,22 +1533,27 @@ class _FailureLog:
         self.errors: dict[str, str] = {}  # each type's first
         self.total = 0
 
-    def first(self, msg_type: str, exc: Exception) -> bool:
+    def first(self, msg_type: str, exc: Exception, again: bool = False) -> bool:
+        """Whether to log it. ``again``: another read did."""
+        self.total += 1
+        self.errors.setdefault(msg_type, str(exc) or type(exc).__name__)
         n = self.counts.get(msg_type, 0)
         self.counts[msg_type] = n + 1
-        self.total += 1
-        if n == 0:
-            self.errors[msg_type] = str(exc) or type(exc).__name__
-        return n == 0 and not _PEEKING.get()
+        return n == 0 and not again and not _PEEKING.get()
 
     def close(self) -> None:
-        for msg_type, n in self.counts.items():
-            if n > 1 and not _PEEKING.get():
-                logger.warning(
-                    "%d messages of type '%s' failed to decode (the first error is above)",
-                    n, msg_type,
-                )
+        if met := _MET.get():
+            most = met.said.of_type
+            most.update({t: n for t, n in self.counts.items() if n > most.get(t, 0)})
+        else:
+            _say_how_many(self.counts)
         self.counts.clear()
+
+
+def _say_how_many(counts: dict[str, int]) -> None:
+    for msg_type, n in counts.items():
+        if n > 1 and not _PEEKING.get():
+            logger.warning("%d messages of type '%s' failed to decode (the first error is above)", n, msg_type)
 
 
 def _warn_unparsed(topic: str, msg_type: str, reason: str | None = None, loadable: bool = True) -> None:
@@ -1851,6 +1921,17 @@ class LeftOut:
         self._found: dict[str, tuple[str, str, int]] = {}  # field: (kind, what it holds, how long then)
         self._grows: set[str] = set()
 
+    @classmethod
+    def of(cls, reads: "Iterable[LeftOut]") -> "LeftOut":
+        """What several reads leave out, as one read of all their messages has it."""
+        whole = cls()
+        for left in reads:
+            whole._found |= {name: found for name, found in left._found.items() if name not in whole._found}
+            whole.longest = {name: max(n, whole.longest.get(name, 0)) for name, n in {**whole.longest, **left.longest}.items()}
+            whole.columns |= left.columns
+            whole._grows |= left._grows
+        return whole
+
     def add(self, data: dict, grows: "tuple[str, ...] | None" = None) -> None:
         """Take note of one message. ``grows`` names its fields of variable
         length (default: every list and blob in it)."""
@@ -1862,6 +1943,10 @@ class LeftOut:
         """Whether a later message could change :meth:`fields`: leave out a
         field no message did so far, or have a list of another length."""
         return any(name not in self._found or self._found[name][0] == "numbers" for name in self._grows)
+
+    def lists(self) -> list[str]:
+        """The names of the lists and blobs in the messages read."""
+        return sorted(self._grows)
 
     def fields(self) -> dict[str, tuple[str, str]]:
         """The same as :func:`left_out`, for all the messages."""

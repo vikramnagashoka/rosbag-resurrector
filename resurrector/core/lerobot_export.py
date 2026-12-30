@@ -998,7 +998,6 @@ def export_lerobot(
     )
     from resurrector.core.output_folder import output_folder
     from resurrector.core.rows_taken import Rows
-    from resurrector.core.topic_names import each_clash_once
 
     import_lerobot_dataset()
     if not bags:
@@ -1015,7 +1014,7 @@ def export_lerobot(
         check_topics(bf, wanted)
     check_actions(episodes, action_topics, Rows("lerobot", check_fps(fps)), allow_any_action)
     about = export_about("lerobot", chosen, bags)
-    with each_clash_once(), output_folder(
+    with output_folder(
         root, export_names(chosen, "lerobot", True), overwrite=overwrite, about=about, alone=True,
     ) as folder:
         result = write_lerobot(

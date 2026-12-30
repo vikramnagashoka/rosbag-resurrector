@@ -317,6 +317,58 @@ def test_synced_export_bounded(sync_export_bag, tmp_path, fmt, downsample):
     )
 
 
+_JOINED_SYNC_CHILD = """
+import json, resource, sys
+from resurrector import concatenate_bags
+from resurrector.core.sync import iter_synchronize, views_of
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+views = views_of(concatenate_bags(sys.argv[1:], mode="index"), ["/a", "/b"])
+for _ in views["/a"].iter_chunks(1000):  # load the decoder
+    break
+before, rows = peak_bytes(), 0
+for chunk in iter_synchronize(views, tolerance_ms=1, anchor="/a", engine="streaming"):
+    rows += int(chunk["b__x"].is_not_nan().sum())
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "matched": rows}))
+"""
+
+
+@pytest.fixture(scope="session")
+def bags_to_join(tmp_path_factory):
+    """Four bags of /a and /b at 1 kHz: ``{(messages of a topic, seconds from one bag's start to the next's): paths}``."""
+    from tests.fixtures import mcap_bytes
+
+    root, made = tmp_path_factory.mktemp("oom_joined"), {}
+    for n in 25_000, 100_000:
+        for apart in 1000, 2:
+            made[n, apart] = [root / f"{n}_{apart}_{i}.mcap" for i in range(4)]
+            for i, path in enumerate(made[n, apart]):
+                times = range((1000 + i * apart) * 10**9, (1000 + i * apart) * 10**9 + n * 10**6, 10**6)
+                chunks = [[(topic, t + 1000 * (topic == "/b")) for t in times[k:k + 2000] for topic in ("/a", "/b")] for k in range(0, n, 2000)]
+                mcap_bytes.write(path, chunks)
+    return made
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("apart", [1000, 2], ids=["later first", "at once"])
+def test_sync_of_joined_bags_bounded(bags_to_join, apart):
+    """Joined bags that are read again for the rows of each, or merged by
+    time. Would catch: what was read of them kept. Measured Dec 30: 35 and 38 MB
+    for 100,000 and 400,000 messages of each topic, and 44 and 46 MB at once."""
+    got = {}
+    for n in 25_000, 100_000:
+        paths = bags_to_join[n, apart][::-1]
+        done = subprocess.run([sys.executable, "-c", _JOINED_SYNC_CHILD, *map(str, paths)], capture_output=True, text=True, timeout=600)
+        assert done.returncode == 0, done.stderr[-2000:]
+        got[n] = json.loads(done.stdout.strip().splitlines()[-1])
+        assert got[n]["matched"] == 4 * n
+    assert got[100_000]["delta_mb"] < 100, got
+    assert got[100_000]["delta_mb"] - got[25_000]["delta_mb"] < 12, got
+
+
 _SYNC_SMALL_CHUNK_CHILD = """
 import json, resource, sys
 import polars as pl

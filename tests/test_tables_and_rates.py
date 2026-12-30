@@ -149,9 +149,7 @@ class TestWhatALaterMessageHolds:
     def test_is_in_the_table_or_named_once(self, bag, topic, read, tmp_path, caplog, monkeypatch):
         import polars as pl
 
-        from resurrector.core import export
 
-        monkeypatch.setattr(export, "_WARNED", set())
         case, named = self.CASES[topic]
         bf, prefix = BagFrame(bag), ""
         if read == "polars":

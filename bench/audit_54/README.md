@@ -1,10 +1,8 @@
 # Robotics review of PR #54
 
-Open [index.html](index.html) from a local checkout. The offline report covers all 334 original finding IDs, the 15 independent fixes and their checks. Filter by area or evidence level, then **Save CSV** to export the visible rows. The embedded JSON in the `data` element is the full inventory.
+A second look at the 334 findings of the audit behind [#54](https://github.com/vikramnagashoka/rosbag-resurrector/pull/54), and at 15 further fixes. Tests involving a simulated device or service establish only the behavior they simulate.
 
-The inventory uses the original ID, severity and issue title from the audit behind [#54](https://github.com/vikramnagashoka/rosbag-resurrector/pull/54). The assessments are new. Each row points to a primary test or source file. A shared defect can have several IDs. Tests involving a simulated device or service establish only the behavior described in the assessment.
-
-| Evidence | Original IDs |
+| Evidence | Findings |
 | --- | ---: |
 | Passing assertions on `ec75c56` | 276 |
 | Source or documentation inspection | 20 |

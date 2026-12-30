@@ -38,9 +38,22 @@ def client(bridge_app):
     return AsyncClient(transport=transport, base_url="http://test")
 
 
+def everything_sent(ws) -> list[dict]:
+    """What the bridge has for this client once nothing more is due, however
+    busy the machine is: until two answers in a row come with nothing before them."""
+    got, quiet = [], 0
+    while quiet < 2:
+        time.sleep(0.04)
+        ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})  # answers an error
+        before = len(got)
+        while (message := ws.receive_json()).get("kind") != "playback_control":
+            got.append(message)
+        quiet = quiet + 1 if len(got) == before else 0
+    return got
+
+
 def _play_through(client, topics):
     """The JSON messages a client subscribed to ``topics`` gets of the whole bag."""
-    messages, notes = [], []
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"type": "subscribe", "topics": topics})
         ws.send_json({"type": "playback_control", "action": "play"})
@@ -49,13 +62,9 @@ def _play_through(client, topics):
         while (status := client.get("/api/status").json())["state"] != "stopped" or status["progress"] < 1:
             assert time.monotonic() < give_up, status
             time.sleep(0.02)
-        time.sleep(0.2)
-        ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})  # answers an error
-        while True:
-            message = ws.receive_json()
-            if message.get("type") == "error":
-                return messages, notes
-            (notes if "type" in message else messages).append(message)
+        got = everything_sent(ws)
+    assert not [m for m in got if m.get("type") == "error"]
+    return [m for m in got if "type" not in m], [m for m in got if "type" in m]
 
 
 class TestWhatAClientGets:
@@ -184,18 +193,14 @@ class TestWhatAClientGets:
         # Would catch: a misspelled field accepted, then silence.
         topic, bad = "/imu/data", "pl.col('linear_acceleration.w') > 1"
         with TestClient(create_bridge_app(bag_path=test_bag, speed=20)) as client:
-            messages, notes, errors = [], [], []
             with client.websocket_connect("/ws") as ws:
                 ws.send_json({"type": "subscribe", "topics": [topic], "filters": {topic: bad}})
                 ws.send_json({"type": "playback_control", "action": "play"})
                 while client.get("/api/status").json()["progress"] < 1:
                     time.sleep(0.02)
-                time.sleep(0.2)
-                ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})
-                while (message := ws.receive_json()).get("kind") != "playback_control":
-                    (errors if message.get("type") == "error" else notes if "type" in message else messages).append(message)
-        assert messages == []
-        [error] = errors
+                got = everything_sent(ws)
+        assert not [m for m in got if "type" not in m]
+        [error] = [m for m in got if m.get("type") == "error"]
         assert error["kind"] == "filter_failed" and error["details"][0]["topic"] == topic
         assert "no column 'linear_acceleration.w' here. Did you mean linear_acceleration." in error["details"][0]["reason"]
 

@@ -20,18 +20,13 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.core.output_folder import read_listing
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from tests.fixtures.clash_bag import write_clash_bag
-from tests.test_tables_and_rates import write
+from tests.test_tables_and_rates import scalars, write
 
 
 @pytest.fixture(scope="module")
 def bag(tmp_path_factory):
     """``/tf`` is registered with no messages; ``/camera/rgb`` has pixels."""
     return generate_bag(tmp_path_factory.mktemp("bag") / "run1.mcap", BagConfig(duration_sec=2.0))
-
-
-@pytest.fixture(autouse=True)
-def _fresh_warnings(monkeypatch):
-    monkeypatch.setattr(export_mod, "_WARNED", set())
 
 
 def _cli(*args):
@@ -135,6 +130,61 @@ class TestFieldsLeftOut:
         finally:
             mgr.close()
         assert caplog.text.count("not in the export") == 1
+
+    def test_once_when_the_export_stops(self, tmp_path, caplog, monkeypatch):
+        """Would catch: the same warning again once Python closes the read that a full disk stopped."""
+        import errno
+        import gc
+
+        import pyarrow.parquet as pq
+
+        write_table, tables = pq.ParquetWriter.write_table, []
+
+        def full_at_the_second(self, *args, **kwargs):
+            tables.append(args)
+            if len(tables) == 2:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return write_table(self, *args, **kwargs)
+
+        monkeypatch.setattr(pq.ParquetWriter, "write_table", full_at_the_second)
+        bag = write(tmp_path / "s.mcap", {"/scan": ("t/msg/Scan", "float32[] ranges\nfloat64 x\n", [
+            (i / 10, {"ranges": [1.0] * 400, "x": float(i)}) for i in range(60)])})
+        with pytest.raises(OSError):
+            BagFrame(bag).export(["/scan"], "parquet", str(tmp_path / "o"), split={"a": 0.5, "b": 0.3, "c": 0.2})
+        gc.collect()
+        assert len(tables) == 2 and caplog.text.count("/scan: 1 field is not in the export") == 1, caplog.text
+
+
+@pytest.mark.parametrize("empty", [0, 5])
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("fmt", ["parquet", "csv", "hdf5", "numpy", "zarr"])
+def test_an_object_that_no_table_has_a_type_for_is_its_text(tmp_path, monkeypatch, caplog, fmt, sync, empty):
+    """Would catch: the UUIDs of a decoder of one's own as addresses in memory in Parquet, and no file in
+    any other format. ``empty``: it has none in the first messages, more than one chunk of them."""
+    from uuid import UUID
+
+    from resurrector.ingest.parser import _DECODER_REGISTRY
+    from tests.test_export_column_alignment import _need, _read
+
+    _need(fmt)
+    monkeypatch.setattr(export_mod, "CHUNK_SIZE", 4)
+    monkeypatch.setitem(_DECODER_REGISTRY, "t/msg/Id", lambda raw: {"id": None if raw[4] < empty else UUID(int=raw[4])})
+    bag = BagFrame(write(tmp_path / "b.mcap", {"/b": ("t/msg/Id", "uint8 id\n", [(i / 10, {"id": i}) for i in range(10)]),
+                                                 "/z": scalars([i / 10 for i in range(10)])}))
+    want = [None if i < empty else str(UUID(int=i)) for i in range(10)]
+    assert bag["/b"].to_polars()["id"].to_list() == want
+    with bag["/b"].materialize_ipc_cache(chunk_size=4) as cache:
+        assert cache.scan().collect()["id"].to_list() == want
+    for n in range(2):  # each export says it once
+        caplog.clear()
+        bag.export(["/b", "/z"], fmt, str(tmp_path / f"o{n}"), sync=sync)
+        name, column = ("synced", "b__id") if sync else ("b", "id")
+        ext = {"hdf5": "h5", "numpy": "npz"}.get(fmt, fmt)
+        got = _read(fmt, tmp_path / f"o{n}" / f"{name}.{ext}", name)[column]
+        assert [v or None for v in got] == want
+        assert [m for m in caplog.messages if "UUID" in m] == [
+            "/b: id holds UUID objects, which a table has no type for, so it has their text. To have "
+            "something else, return numbers or text from the decoder of t/msg/Id."]
 
 
 @pytest.fixture

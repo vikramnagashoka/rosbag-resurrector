@@ -289,6 +289,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   same fields and types.
 - A sync without a limit says how many rows show a topic's value from after
   its last message or before its first, and how old it is.
+- A sync names a topic that no row has a value of, or that has no column, and
+  says why: its first message comes 3 s after the last row, say. So do synced
+  exports, splits, dataset versions, the dashboard and the agent tools.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation. An action topic with data that an action has no
@@ -302,6 +305,15 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - LeRobot export and splits by time don't take the result of
   `concatenate_bags`, and say what to use.
 - NumPy export of `concatenate_bags` with `downsample_hz` works.
+- `concatenate_bags` can be synced, with `.sync()` as one bag can: by time
+  across the bags, in any order and at any size, with the rows in the order the
+  bags are read. Where a row of one recording has a value of another, a warning
+  counts the rows. A lower rate works in any order too, exports name the fields
+  that have no column, and a field that is a whole number in one bag and a
+  fraction in the other keeps both.
+- A decoder of your own can give objects such as a UUID or an Enum: tables and
+  every export have their text, with a warning. A field that it leaves null in
+  the first 50,000 rows keeps its later values in Parquet.
 - `export_lerobot` makes a camera that is only in `action_topics` an
   observation, as every other way to export does.
 - LeRobot lists text fields and topics without numbers as left out, and

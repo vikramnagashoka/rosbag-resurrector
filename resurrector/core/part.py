@@ -10,9 +10,10 @@ from :func:`part_logger`.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
+from functools import partial
 from typing import TypeVar
 
 _PART: ContextVar[tuple[str, str]] = ContextVar("resurrector_part", default=("", ""))
@@ -37,11 +38,16 @@ def naming(*, split: str = "", bag: str = "") -> Iterator[None]:
 
 
 def named(items: Iterable[_T], *, bag: str) -> Iterator[_T]:
-    """``items``, each read inside :func:`naming`. (A generator that yields in
-    such a block would name what its caller logs in between, too.)"""
+    """``items``, each read inside :func:`naming`."""
+    return _each_in(partial(naming, bag=bag), items)
+
+
+def _each_in(block: Callable[[], AbstractContextManager], items: Iterable[_T]) -> Iterator[_T]:
+    """``items``, each read inside ``block``. (A generator that yields in one
+    would have what its caller logs in between in it, too.)"""
     it, done = iter(items), object()
     while True:
-        with naming(bag=bag):
+        with block():
             item = next(it, done)
         if item is done:
             return
@@ -57,6 +63,11 @@ def unsaid() -> Iterator[None]:
         yield
     finally:
         _UNSAID.reset(token)
+
+
+def said_before(items: Iterable[_T]) -> Iterator[_T]:
+    """``items``, each read inside :func:`unsaid`: an earlier pass over the same said it."""
+    return _each_in(unsaid, items)
 
 
 def here() -> str:

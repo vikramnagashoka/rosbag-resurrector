@@ -596,7 +596,6 @@ class DatasetManager:
             require_export_dependencies,
         )
         from resurrector.core.output_folder import output_folder
-        from resurrector.core.topic_names import each_clash_once
         from resurrector.core.units import settings_of_a_new_version
 
         ds = self._get_dataset_by_name(dataset_name)
@@ -650,7 +649,7 @@ class DatasetManager:
         output_path = user_path(output_dir) / dataset_name / version
         about = {**export_about(export_format, topics, [bf for bf, _ in episodes]),
                  "dataset": dataset_name, "version": version}
-        with settings_of_a_new_version(), each_clash_once(), output_folder(
+        with settings_of_a_new_version(), output_folder(
             output_path, [*writes, *_RECORD_FILES], overwrite=overwrite, alone=export_format == "lerobot",
             earlier=_files_of_an_older_export(output_path, recorded), about=about,
         ) as folder:
@@ -753,7 +752,7 @@ class DatasetManager:
             skipped = export_rlds(
                 episodes, output_path, sync=synced, task=task, action_topics=action_topics,
                 metadata=metadata, on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes),
-                on_anchor=lambda anchor, bag: used.anchors.update({bag: anchor}), **settings)
+                on_anchor=lambda anchor, bag: used.anchors.update({bag: anchor}), checked=True, **settings)
             about.update(used.as_listed())
             no_data = {i: why_empty(no_rows(*episodes[i], settings["sync_anchor"] if synced else None), *episodes[i])
                        for i in skipped}

@@ -28,9 +28,7 @@ import numpy as np
 import polars as pl
 
 from resurrector.core.bag_text import sec_text
-from resurrector.core.exceptions import (
-    DecodeFailedError, SyncOutOfOrderError, SyncSchemaDriftError, UnreadableBagError,
-)
+from resurrector.core.exceptions import DecodeFailedError, SyncSchemaDriftError, UnreadableBagError
 from resurrector.core.part import unsaid
 from resurrector.core.streaming import quietly
 from resurrector.core.units import called
@@ -97,17 +95,19 @@ class EpisodeRows:
         True when no row can be made: the export says why."""
         from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD
 
-        large = any(self.bag[t].message_count > LARGE_TOPIC_THRESHOLD for t in self.topics)  # the export streams
+        views = [self.bag[t] for t in self.topics]
+        large = any(v.message_count > LARGE_TOPIC_THRESHOLD for v in views)  # the export streams
         try:
             with unsaid(), peeking():
-                if large or _in_order(self.bag[topic]) and _in_order(self.bag[self._anchor]):
+                # Streaming stops at the first value, and reads bags that overlap again for each of them.
+                if large or all(getattr(v, "_in_time_order", True) for v in views):
                     try:
                         return self._value_in(self._columns_of(topic, "streaming"))
-                    except (SyncOutOfOrderError, SyncSchemaDriftError):  # which the other engine takes
+                    except SyncSchemaDriftError:  # which the other engine takes
                         if large:
                             raise
                 return self._value_in(self._columns_of(topic, "eager"))
-        except (DecodeFailedError, UnreadableBagError, SyncOutOfOrderError, SyncSchemaDriftError):
+        except (DecodeFailedError, UnreadableBagError, SyncSchemaDriftError):
             return True, []
 
     def _value_in(self, chunks: Iterator[pl.DataFrame]) -> tuple[bool, list[str]]:
@@ -215,18 +215,21 @@ class EpisodeRows:
         of them for frames, any of them for steps."""
         if self.rows.format == "lerobot":
             return self._episode or (0, -1)
-        spans = [_span(v)[1:] for t in self.topics if t not in self.action_topics for v in _views(self.bag[t]) if v.message_count]
+        from resurrector.core.bag_frame import message_span
+
+        spans = [message_span(v)[1:] for t in self.topics if t not in self.action_topics for v in _views(self.bag[t]) if v.message_count]
         return (min(first for first, _ in spans), max(last for _, last in spans)) if spans else (0, -1)
 
     @cached_property
     def _episode(self) -> tuple[int, int] | None:
         """From when to when a LeRobot episode has frames."""
+        from resurrector.core.bag_frame import message_span
         from resurrector.core.lerobot_export import TopicSpan, cameras, episode_ends, numeric_columns
 
         pictures = set(cameras(self.bag, self.topics, self.action_topics))
         spans = []
         for topic in self.topics:
-            count, first, last = _span(self.bag[topic])
+            count, first, last = message_span(self.bag[topic])
             if count:
                 with closing(quietly(self.bag[topic].iter_chunks(_PER_CHUNK))) as chunks:
                     if topic in pictures or any(numeric_columns(c.schema) for c in chunks):
@@ -255,7 +258,7 @@ class EpisodeRows:
             return heapq.merge(*times)
         chunks = iter_downsample_temporal(_in_chunks(itertools.chain.from_iterable(times)), self.rows.hz)
         kept = (t for chunk in chunks for t in chunk["timestamp_ns"].to_list())
-        return kept if _in_order(anchor) else iter(sorted(kept))
+        return kept if anchor._in_time_order else iter(sorted(kept))  # noqa: SLF001
 
     def _columns_of(self, topic: str, engine: str) -> Iterator[pl.DataFrame]:
         """The columns of ``topic`` in the rows, from the code that makes them for the export."""
@@ -287,6 +290,8 @@ class EpisodeRows:
 
 class _Times:
     """The message times of a topic, in place of it as the anchor of a sync."""
+
+    _may_go_back = True  # as those of joined bags do
 
     def __init__(self, view):
         self._view, self.name, self.message_count = view, _ROWS, view.message_count
@@ -340,23 +345,6 @@ def _ends(times: Iterable[int]) -> tuple[int, int] | None:
 
 def _views(view) -> list:
     return getattr(view, "_views", [view])  # of concatenated bags
-
-
-def _in_order(view) -> bool:
-    """Whether a topic's messages come in the order of their times. Those of
-    bags that overlap, or were given in another order, don't."""
-    spans = [_span(v)[1:] for v in _views(view) if v.message_count]
-    return all(before[1] <= after[0] for before, after in zip(spans, spans[1:]))
-
-
-def _span(view) -> tuple[int, int | None, int | None]:
-    """How many messages a topic of one bag has, and the times of the first and the last."""
-    from resurrector.core.bag_frame import _count_window
-
-    info = view._info  # noqa: SLF001
-    if info.message_count and (info.first_time_ns is None or info.last_time_ns is None):
-        info = _count_window(parse_bag(view._bag_path), [info], view._start_time_ns, view._end_time_ns)[info.name]  # noqa: SLF001
-    return info.message_count, info.first_time_ns, info.last_time_ns
 
 
 def _times(view) -> Iterator[int]:

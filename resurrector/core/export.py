@@ -31,9 +31,9 @@ rows outside the chunks that carry it as its missing value, and fail a
 column whose dtype has none (``timestamp_ns``, datetimes). CSV and
 Parquet fix their columns from the first chunk: a column a later chunk
 lacks is written empty / null there, a column that first appears later
-is reported and left out, and a Parquet column whose later values can't
-be stored losslessly as the first chunk's type is reported and written
-as null from that chunk on. No writer turns text into numbers or numbers
+is reported and left out. A Parquet column whose later values its type
+can't hold gets one that holds all of them, or is reported and written as
+null from that chunk on. No writer turns text into numbers or numbers
 into text. RLDS keeps one feature type per column (see
 :mod:`resurrector.core.rlds_export`). Reported columns raise :class:`ExportError` once
 the file is written; HDF5, Zarr and NumPy leave them out of the file.
@@ -64,7 +64,7 @@ from resurrector.core.invocation import command_prefix, quote_arg
 from resurrector.core.part import naming, part_logger
 from resurrector.core.paths import user_path
 from resurrector.core.rows_taken import EpisodeRows, Rows, between, command_numbers
-from resurrector.core.streaming import quietly
+from resurrector.core.streaming import below_0, quietly, type_of_both
 from resurrector.ingest.images import to_display, to_png, value_range
 from resurrector.ingest.parser import described, parse_bag
 from resurrector.core.exceptions import (
@@ -81,7 +81,9 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
-from resurrector.core.topic_names import anchor_name, free_name, renamed, safe_names, topic_list
+from resurrector.core.topic_names import (
+    anchor_name, free_name, renamed, said_before, said_here, safe_names, say_once, topic_list,
+)
 from resurrector.core.transforms import check_rate
 from resurrector.core.units import called, calling, number, whole_number
 
@@ -524,7 +526,6 @@ def apply_topic_filter(
 # ExportError says about the column (see ExportError).
 FAILURE_UNSTORABLE = "unstorable"
 FAILURE_LATE_COLUMN = "late_column"
-FAILURE_UNTYPED = "untyped_first_chunk"
 FAILURE_TYPE_CHANGE = "type_change"
 FAILURE_NO_MISSING_VALUE = "no_missing_value"
 FAILURE_OTHER = "other"
@@ -542,9 +543,9 @@ class ExportColumnFailure:
     ``kind`` is one of the ``FAILURE_*`` constants (see
     :class:`ExportError` for what each means per format); ``"other"``
     when nothing more specific applies. ``array_storable`` is False for a
-    ``late_column`` or ``untyped_first_chunk`` failure whose type HDF5 and
-    Zarr can't hold either (lists, structs, binary, datetimes), so the
-    message doesn't send the user there.
+    ``late_column`` failure whose type HDF5 and Zarr can't hold either
+    (lists, structs, binary, datetimes), so the message doesn't send the
+    user there.
     """
     column: str
     error_type: str
@@ -587,9 +588,7 @@ class ExportError(ResurrectorError):
     - CSV: ``late_column``, first seen after the header was written from
       the first chunk; it is not in the file. HDF5 and Zarr add such
       columns when they can hold its type (``array_storable``).
-    - Parquet: ``late_column`` as for CSV. ``untyped_first_chunk``: null
-      in all of the first chunk, so it stays in the file as all null
-      (HDF5 and Zarr keep its later values). ``type_change``: it stays in
+    - Parquet: ``late_column`` as for CSV. ``type_change``: it stays in
       the file, null from the failing chunk on.
     - RLDS: ``type_change`` (text in one place, numbers in another) and
       ``unstorable`` (integers no 64-bit type holds): the column is not in
@@ -599,16 +598,16 @@ class ExportError(ResurrectorError):
     are not in the file and which are in it without some values, that
     the export stopped at this file, and which format would keep the
     columns where one would: Parquet for ``unstorable``, HDF5 or Zarr for
-    ``late_column`` and ``untyped_first_chunk``. It never suggests the
-    format the file already is. The CLI and the dashboard show
+    ``late_column``. It never suggests the format the file already is. The CLI and the dashboard show
     ``str(error)`` as it is.
 
     Where the file would have replaced an earlier export, which may have
     been whole, nothing is written and the message says so (:meth:`withhold`).
+    The agent tools remove the files (:meth:`removed`).
     """
 
     def __init__(
-        self, failures: list[ExportColumnFailure], output: Path, format: str | None = None, *, withheld: bool = False,
+        self, failures: list[ExportColumnFailure], output: Path, format: str | None = None, *, withheld: bool | str = False,
     ):
         self.failures = failures
         self.output = output
@@ -624,8 +623,9 @@ class ExportError(ResurrectorError):
             f"{self._file_sentence()} The export stopped there, so any later "
             "topics, splits or bags were not exported."
         ) if not withheld else (
-            f"{len(failures)} column(s) could not be written:\n{reasons}\n"
-            f"Nothing was written, so the earlier export in {output} is as it was."
+            f"{len(failures)} column(s) could not be written:\n{reasons}\n" + (
+                "The files were removed." if withheld == "removed" else
+                f"Nothing was written, so the earlier export in {output} is as it was.")
         )
         for advice in self._advice():
             message += " " + advice
@@ -639,6 +639,10 @@ class ExportError(ResurrectorError):
         """Say that the file isn't there, because ``kept`` holds an earlier export."""
         self.__init__(self.failures, kept, self.format, withheld=True)
 
+    def removed(self) -> None:
+        """Say that there is no file, for a caller that keeps none that isn't whole."""
+        self.__init__(self.failures, self.output, self.format, withheld="removed")
+
     @property
     def format(self) -> str | None:
         """The failed file's export format (``"parquet"``, ``"hdf5"``,
@@ -648,7 +652,7 @@ class ExportError(ResurrectorError):
     def _kept(self, failure: ExportColumnFailure) -> bool:
         """True if the failed column is still in the file, without some
         of its values."""
-        return self.format == "parquet" and failure.kind in (FAILURE_UNTYPED, FAILURE_TYPE_CHANGE)
+        return self.format == "parquet" and failure.kind == FAILURE_TYPE_CHANGE
 
     def _file_sentence(self) -> str:
         kept = [f.column for f in self.failures if self._kept(f)]
@@ -658,21 +662,17 @@ class ExportError(ResurrectorError):
             return f"These columns are not in that {where}; every other column is complete."
         if not absent:
             return (
-                "These columns are in that file but have no values where the "
-                "reasons above say; every other column is complete."
+                "These columns are in that file, but null from the row named "
+                "above on; every other column is complete."
             )
         return (
-            f"{_names(absent)} not in that file, and {_names(kept)} in it but "
-            "without values where the reasons above say; every other column "
-            "is complete."
+            f"{_names(absent)} not in that file, and {_names(kept)} in it, but "
+            "null from the row named above on; every other column is complete."
         )
 
-    def _late_kinds(self) -> set[str]:
-        """The late/untyped kinds among failures HDF5 or Zarr would keep."""
-        return {
-            f.kind for f in self.failures
-            if f.kind in (FAILURE_LATE_COLUMN, FAILURE_UNTYPED) and f.array_storable
-        }
+    def _late(self) -> bool:
+        """Whether HDF5 or Zarr would keep one of the columns that come late."""
+        return any(f.kind == FAILURE_LATE_COLUMN and f.array_storable for f in self.failures)
 
     def _advice(self) -> list[str]:
         advice = []
@@ -682,14 +682,10 @@ class ExportError(ResurrectorError):
                 "Parquet, which stores every column type."
             )
         if "hdf5" in self.suggested_formats:
-            when = (
-                "first appears, or first has values," if FAILURE_UNTYPED in self._late_kinds()
-                else "first appears"
-            )
             advice.append(
-                f"To keep a column that {when} after the first chunk, export "
-                "to HDF5 or Zarr, which fill the rows before it with missing "
-                "values."
+                "To keep a column that first appears after the first chunk, "
+                "export to HDF5 or Zarr, which fill the rows before it with "
+                "missing values."
             )
         return advice
 
@@ -698,8 +694,8 @@ class ExportError(ResurrectorError):
         """The formats the message suggests, in its order: ``"parquet"``
         when some column's type is one this format can't store
         (``unstorable``) and the file isn't Parquet; ``"hdf5"`` and
-        ``"zarr"`` when some CSV or Parquet column first appears (or first
-        has values) after the first chunk and its type is one they hold.
+        ``"zarr"`` when some CSV or Parquet column first appears after the
+        first chunk and its type is one they hold.
         Empty when no other format would keep the columns: Parquet can't
         add a late column either and fails the same type changes."""
         formats = []
@@ -707,7 +703,7 @@ class ExportError(ResurrectorError):
             f.kind == FAILURE_UNSTORABLE for f in self.failures
         ):
             formats.append("parquet")
-        if self._late_kinds() and self.format not in ("hdf5", "zarr"):
+        if self._late() and self.format not in ("hdf5", "zarr"):
             formats.extend(["hdf5", "zarr"])
         return formats
 
@@ -885,8 +881,9 @@ class Exporter:
             ExportError: The chosen format couldn't write some columns
                 (list, struct or binary columns in HDF5, Zarr or NumPy; a
                 column that first appears after a CSV or Parquet file's
-                columns were set by its first chunk; a type change
-                between chunks). Raised once that file is written; its
+                columns were set by its first chunk; a column that
+                turns from numbers into text, or that no type of the format
+                holds whole). Raised once that file is written; its
                 other columns are complete, and later topics are not
                 written. See :class:`ExportError` for what each format
                 does with the failed columns.
@@ -985,6 +982,7 @@ class Exporter:
                 [(bag_frame, topics)], folder, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
                 sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor, sync_boundary=sync_boundary,
                 task=task, action_topics=action_topics, split=split, on_anchor=on_anchor, unfinished=unfinished,
+                checked=True,
             )
             return topics_without_messages(bag_frame, topics)
         if sync:
@@ -1597,7 +1595,7 @@ def check_actions(
         said.stop(f"The command has to be in the dataset's {rows.name}s: {' or '.join(ways)}." if ways else None)
     for these, parts, topic, _ in missing:
         actions = [found[topic] for *_, found in parts if topic in found and found[topic].messages]
-        if actions and not (allow_any_action and all(a.bare or a.lacks is not None for a in actions)):
+        if actions and not (allow_any_action and all(a.bare or a.lacks is not None and not a.left for a in actions)):
             split = parts[0][0] if splits else ""
             with naming(split=split, bag="" if split or len(names) == 1 else some([name for name, *_ in parts], 3)):
                 logger.warning("No %s has a value of the action topic %s: %s.", rows.name, topic,
@@ -2037,26 +2035,34 @@ def _then_warn(chunks: Iterable, views: Iterable, others: Mapping[str, str] = {}
     a list too long for the table, so it's known once they are read."""
     from resurrector.core.bag_frame import _WARNED_LEFT_OUT
 
+    said = said_here()  # an export that fails can close this once it is over
     views = [v for v in views if hasattr(v, "left_out_fields")]
     # The table's own warning names fewer fields, so it adds nothing.
-    _WARNED_LEFT_OUT.update((str(v._bag_path), v.name) for v in views)
+    _WARNED_LEFT_OUT.update((str(v._bag_path), v.name) for view in views for v in _of_each_bag(view))
     try:
         yield from chunks
     finally:
-        warn_left_out_of_export(views, others)
+        with say_once(said):
+            warn_left_out_of_export(views, others)
+
+
+def _of_each_bag(view) -> list:
+    """``view``, or a view of each bag for a topic of joined bags."""
+    return getattr(view, "_views", [view])
 
 
 def fields_left_out(view, format: str | None = None, *, scan: bool = True) -> dict[str, str]:
     """``{field: what it holds}`` for the data an exported table of ``view``
     leaves out, pixels and points included. ``scan`` as in
     :meth:`TopicView.left_out_fields`."""
+    from resurrector.core.bag_frame import left_out_together
     from resurrector.core.lerobot_export import gives_pictures
 
-    if not hasattr(view, "left_out_fields") or format == "lerobot" and gives_pictures(view):
-        return {}
-    fields = view.left_out_fields(scan=scan)
-    for name, what in _not_decoded(view).items() if view.message_count else ():
-        fields.setdefault(name, what)
+    bags = [v for v in _of_each_bag(view) if hasattr(v, "left_out_fields") and not (format == "lerobot" and gives_pictures(v))]
+    fields = {name: what for name, (_, what) in left_out_together(bags, scan).fields().items()}
+    for bag in bags:
+        for name, what in _not_decoded(bag).items() if bag.message_count else ():
+            fields.setdefault(name, what)
     return fields
 
 
@@ -2067,21 +2073,18 @@ def _not_decoded(view) -> dict[str, str]:
     return {"data": "the pixels" if view.is_image_topic else "the points"}
 
 
-_WARNED: set[tuple] = set()  # (topic, its fields left out) warn_left_out_of_export has named
-
-
 def warn_left_out_of_export(views: Iterable, others: Mapping[str, str] = {}) -> None:
     """Log one warning per topic naming its :func:`fields_left_out`, and
-    ``others``, and what gets them. Once for all the bags of a dataset that
+    ``others``, and what gets them. Once an export for all the bags that
     leave out the same fields, or 100 bags would say it 100 times."""
     for view in views:
         fields = {**others, **fields_left_out(view, scan=False)}
-        key = (view.name, view.message_type, *fields)
-        if not fields or key in _WARNED:
+        if not fields or said_before((view.name, view.message_type, *fields)):
             continue
-        _WARNED.add(key)
+        bags = _of_each_bag(view)
+        like = next((v for v in bags if fields_left_out(v, scan=False)), bags[0])  # what gets them depends on its type
         with naming():  # neither: it's said of every split and bag
-            logger.warning("%s: %s", view.name, left_out_text(view, fields))
+            logger.warning("%s: %s", view.name, left_out_text(like, fields))
 
 
 def left_out_text(view, fields: dict[str, str], others: Sequence[str] = ()) -> str:
@@ -2109,7 +2112,7 @@ def _how_to_get(view) -> str:
 def synced_chunks(
     bag_frame: "BagFrame", topics: Sequence[str], sync_method: str,
     downsample_hz: float | None, tolerance_ms: float | None = None, anchor: str | None = None,
-    boundary: str = "null", on_anchor: Callable[[str], None] | None = None,
+    boundary: str = "null", on_anchor: Callable[[str], None] | None = None, said: Iterable[str] = (),
 ) -> Iterator:
     """The synced table of ``topics`` (the rows :meth:`BagFrame.sync`
     gives), streamed in ``SYNC_CHUNK_SIZE`` chunks (see
@@ -2118,21 +2121,19 @@ def synced_chunks(
     table's fixed columns is added to the later chunks, so each format's
     writer treats it as it does without sync: HDF5, Zarr and ``.npz`` keep
     it, CSV and Parquet report it. No chunks, and no warning, for a table
-    without rows: the callers say so."""
+    without rows: the callers say so, and also when no row has a value of the
+    topics ``said``."""
     from resurrector.core import sync as sync_module
-    from resurrector.core.transforms import iter_downsample_temporal
 
     if why_no_rows(bag_frame, topics, anchor):
         return iter(())
     views = sync_module.views_of(bag_frame, topics)
-    chunks = _then_warn(sync_module.iter_synchronize(
+    chunks, _ = sync_module.start_sync(
         views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor, boundary=boundary,
         chunk_size=sync_module.SYNC_CHUNK_SIZE,
-        late_columns="add", on_anchor=on_anchor,
-    ), views.values())
-    if downsample_hz:
-        chunks = iter_downsample_temporal(chunks, downsample_hz)
-    return chunks
+        late_columns="add", on_anchor=on_anchor, downsample_hz=downsample_hz, said=said, says_left_out=True,
+    )
+    return _then_warn(chunks, views.values())
 
 
 def nonempty_chunks(chunks: Iterable) -> Iterator | None:
@@ -2593,78 +2594,104 @@ class _FixedColumns:
 
 
 def _stream_parquet(chunks: Iterable, output_path: Path, name: str) -> ExportResult:
-    """Stream chunks to one Parquet file, a row group per chunk.
-
-    The schema comes from the first chunk (see :class:`_FixedColumns`).
-    A later chunk whose column has another type is cast to the file's
-    type only when every value survives the cast; otherwise the column
-    is reported and written as null from that chunk on. A uint64 field is
-    the exception: its chunks are Int64 until a value reaches 2**63, and the
-    rows written so far are then rewritten as uint64. Text and
-    non-text never convert into each other (Int64 values in a String
-    column, or "1.5" in a Float64 one, are reported), the same rule the
-    HDF5, Zarr and ``.npz`` writers apply.
-    """
-    import pyarrow.parquet as pq
-
-    from resurrector.core.bag_frame import to_arrow
-
-    filepath = output_path / f"{name}.parquet"
-    writer = None
-    schema = None
-    fixed: _FixedColumns | None = None
-    rows_written = 0
-    written = filepath
-    negative: set[str] = set()  # columns that had a negative value
+    """Stream chunks to one :class:`ParquetFile`, a row group per chunk."""
+    file = ParquetFile(output_path / f"{name}.parquet")
     try:
         for chunk in chunks:
-            table = to_arrow(chunk)
-            if writer is None:
-                schema = table.schema
-                writer = pq.ParquetWriter(str(filepath), schema)
-                fixed = _FixedColumns(schema.names, "Parquet schema")
-            else:
-                wider = _uint64_schema(table, schema, negative)
-                if wider != schema:
-                    writer.close()
-                    writer, schema = None, wider
-                    old, written = written, output_path / f"{name}.from-{rows_written}.parquet"
-                    writer = _rewrite_parquet(old, written, schema)
-                    old.unlink()
-                table = _fit_arrow_table(table, schema, fixed, rows_written)
-            negative.update(
-                c for c, dtype in chunk.schema.items()
-                if dtype == pl.Int64 and c not in negative and (chunk[c].min() or 0) < 0
-            )
-            writer.write_table(table)
-            rows_written += chunk.height
+            file.write(chunk)
     finally:
-        if writer is not None:
-            writer.close()
-    if written != filepath:
-        os.replace(written, filepath)
+        file.close()
 
-    logger.info("Streamed %d rows to %s", rows_written, filepath)
-    if fixed is not None and fixed.failures:
-        raise ExportError(fixed.failures, filepath)
-    return ExportResult(path=filepath, rows_written=rows_written)
+    logger.info("Streamed %d rows to %s", file.rows, file.path)
+    if file.failures:
+        raise ExportError(file.failures, file.path)
+    return ExportResult(path=file.path, rows_written=file.rows)
 
 
-def _uint64_schema(table, schema, negative: set[str]):
-    """``schema`` with uint64 for each int64 column whose values in ``table``
-    need it: a uint64 field that reached 2**63. A column that had a negative
-    value can't become unsigned, and stays as it is."""
-    import pyarrow as pa
+class ParquetFile:
+    """A Parquet file written a chunk at a time.
 
-    for i, spec in enumerate(schema):
-        at = table.schema.get_field_index(spec.name)
-        if (
-            at >= 0 and spec.type == pa.int64() and table.schema.field(at).type == pa.uint64()
-            and spec.name not in negative
-            and _lossless_cast(table.column(at), spec.type) is None
-        ):
-            schema = schema.set(i, spec.with_type(pa.uint64()))
-    return schema
+    The columns come from the first chunk (see :class:`_FixedColumns`). A
+    later chunk whose column has another type is cast to the file's type
+    when every value survives that. Otherwise the column gets the type that
+    holds both, and the rows written so far are rewritten: a field can be a
+    whole number in one bag and a fraction in the next, one of uint64 is
+    Int64 until a value reaches 2**63, and one that is null has no type until
+    it has a value. A column without such a type is
+    reported in ``failures`` and null from that chunk on: text and non-text
+    never convert into each other (the rule of the HDF5, Zarr and ``.npz``
+    writers), and Float64 can't hold every integer beyond +/-2**53.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path, self.rows = path, 0
+        self._written = path
+        self._writer = self._schema = self._fixed = None
+        self._types: dict[str, Any] = {}  # polars' types of the file's columns
+        self._negative: set[str] = set()  # integer columns that had a value below 0
+        self._inexact: set[str] = set()  # and those with one that Float64 can't hold
+
+    @property
+    def columns(self) -> list[str]:
+        """The file's columns. None before the first chunk."""
+        return list(self._types)
+
+    @property
+    def failures(self) -> list[ExportColumnFailure]:
+        return self._fixed.failures if self._fixed else []
+
+    def write(self, chunk: pl.DataFrame) -> None:
+        import pyarrow.parquet as pq
+
+        from resurrector.core.bag_frame import to_arrow
+
+        table = to_arrow(chunk)
+        self._negative.update(c for c in chunk.columns if below_0(chunk[c]))
+        self._inexact.update(c for c, dtype in chunk.schema.items() if dtype.is_integer() and _beyond_float64_exact(chunk[c]))
+        if self._writer is None:
+            self._types, self._schema = dict(chunk.schema), table.schema
+            self._writer = pq.ParquetWriter(str(self.path), self._schema)
+            self._fixed = _FixedColumns(self._schema.names, "Parquet schema")
+        else:
+            if wider := self._wider(chunk, table):
+                self._types.update(wider)
+                schema = self._schema
+                for spec in to_arrow(pl.DataFrame(schema=wider)).schema:
+                    schema = schema.set(schema.get_field_index(spec.name), spec)
+                self._rewrite(schema)
+            table = _fit_arrow_table(table, self._schema, self._fixed, self.rows)
+        self._writer.write_table(table)
+        self.rows += chunk.height
+
+    def _wider(self, chunk: pl.DataFrame, table) -> dict[str, Any]:
+        """The columns that need another type to hold ``chunk`` too, and which."""
+        wider = {}
+        for col, dtype in chunk.schema.items():
+            had = self._types.get(col, dtype)
+            both = type_of_both(had, dtype, col in self._negative)
+            if (
+                both not in (None, had) and col not in self._fixed.failed
+                and not (both == pl.Float64 and col in self._inexact)
+                and _lossless_cast(table.column(col), self._schema.field(col).type) is None
+            ):
+                wider[col] = both
+        return wider
+
+    def _rewrite(self, schema) -> None:
+        self._writer.close()
+        self._writer, self._schema = None, schema
+        old, names = self._written, (self.path.with_name(f"rewrite-{n}.parquet") for n in itertools.count(1))
+        self._written = next(path for path in names if not os.path.lexists(path))
+        self._writer = _rewrite_parquet(old, self._written, schema)
+        old.unlink()
+
+    def close(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
+            if self._written != self.path:
+                os.replace(self._written, self.path)
+                self._written = self.path
 
 
 def _rewrite_parquet(src: Path, dst: Path, schema):
@@ -2701,32 +2728,22 @@ def _fit_arrow_table(table, schema, fixed: _FixedColumns, start: int):
             column = table.column(spec.name)
             if not column.type.equals(spec.type):
                 text_mismatch = (
-                    not pa.types.is_null(spec.type)
-                    and not pa.types.is_null(column.type)
+                    not pa.types.is_null(column.type)
                     and _arrow_is_text(spec.type) != _arrow_is_text(column.type)
                 )
                 cast = None if text_mismatch else _lossless_cast(column, spec.type)
-                if cast is None and pa.types.is_null(spec.type):
-                    fixed.fail(spec.name, "TypeError", FAILURE_UNTYPED, (
-                        f"has no values in the first chunk, which set the "
-                        f"file's columns, so the file stores it as all null "
-                        f"and its {column.type} values from row {start} on "
-                        f"are not written"
-                    ), array_storable=_arrow_array_storable(column.type))
-                elif text_mismatch:
+                if text_mismatch:
                     fixed.fail(spec.name, "TypeError", FAILURE_TYPE_CHANGE, (
                         f"{column.type} values from row {start} on can't go "
                         f"in the file's {spec.type} column (its type comes "
-                        f"from the first chunk, and text and non-text values "
-                        f"are never converted into each other), so it is "
-                        f"null from row {start} on"
+                        f"from the rows before, and text and non-text values "
+                        f"are never converted into each other)"
                     ))
                 elif cast is None:
                     fixed.fail(spec.name, "TypeError", FAILURE_TYPE_CHANGE, (
                         f"{column.type} values from row {start} on can't be "
                         f"stored losslessly as the file's {spec.type} column "
-                        f"(its type comes from the first chunk), so it is "
-                        f"null from row {start} on"
+                        f"(its type comes from the rows before)"
                     ))
                 column = cast
         arrays.append(column if column is not None else pa.nulls(table.num_rows, spec.type))

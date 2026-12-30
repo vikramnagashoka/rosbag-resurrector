@@ -338,7 +338,6 @@ def test_the_way_to_get_what_is_left_out(tmp_path, monkeypatch, caplog, kind, bu
 
     def said() -> str:
         caplog.clear()
-        monkeypatch.setattr("resurrector.core.export._WARNED", set())
         bag.export(["/cmd"], "parquet", tmp_path / "out", overwrite=True)
         note = left_out_text(bag["/cmd"], fields_left_out(bag["/cmd"]), ["c.mcap"])
         assert ("(and the same for c.mcap)" in note) == ("export-frames" in note)

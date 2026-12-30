@@ -608,13 +608,14 @@ class SyncSchemaDriftError(ResurrectorError):
     streaming sync.
 
     The streaming engine fixes every output column's dtype from the
-    topic's first 50,000 messages (so each output chunk fits one writer).
-    Later values that dtype can't hold (values after nothing but nulls,
-    floats after ints in an integer column, ...) would otherwise fail
-    inside polars or be silently truncated.
+    topic's first 50,000 messages. Later values that dtype can't hold would
+    otherwise fail inside polars or be silently truncated: text beside
+    numbers, and in ``iter_synchronize()``, whose chunks all have the same
+    columns, also floats after ints in an integer column, or values after
+    nothing but nulls.
     """
 
-    def __init__(self, topic_name: str, column: str, expected: str, got: str):
+    def __init__(self, topic_name: str, column: str, expected: str, got: str, addable: bool = False):
         self.topic_name = topic_name
         self.column = column
         self.expected = expected
@@ -624,8 +625,9 @@ class SyncSchemaDriftError(ResurrectorError):
             f"{expected} at first, {got} later. The streaming sync "
             f"engine fixes each column's dtype from the topic's first messages "
             f"and can't hold these values. Leave {topic_name!r} out of the "
-            f"sync, or, in Python, pass engine='eager' to bf.sync() if the "
-            f"topics fit in memory (it unifies dtypes across the whole topic)."
+            f"sync, or, in Python, pass "
+            + ("late_columns='add' to iter_synchronize(): the column then gets a wider dtype from that chunk on." if addable else
+               "engine='eager' to bf.sync() if the topics fit in memory (it unifies dtypes across the whole topic).")
         )
 
 

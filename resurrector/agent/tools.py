@@ -65,7 +65,7 @@ from typing import Any, Callable, Iterable
 
 from resurrector.agent import budget
 from resurrector.agent.cache import AgentCache
-from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
+from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.core.bag_text import sec_text, short_names
 from resurrector.core.exceptions import (
     COPY_AGAIN,
@@ -1676,9 +1676,13 @@ def _drop_partial(partial: Path, e: BaseException) -> None:
     """
     import shutil
 
+    from resurrector.core.export import ExportError
+
     if isinstance(e, ToolError) and e.code == "cancelled":
         return
     shutil.rmtree(partial, ignore_errors=True)
+    if isinstance(e, ExportError):
+        e.removed()
 
 
 def _payload_note(bf: BagFrame, topics: list[str], format: str) -> dict[str, Any]:
@@ -3043,9 +3047,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     too late in a large topic for the table to hold.
     """
     import polars as pl
-    import pyarrow.parquet as pq
-
     from resurrector.core import sync as sync_module
+    from resurrector.core.export import ExportError, ParquetFile
 
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -3077,9 +3080,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
         anchor = max(views, key=lambda t: views[t].message_count)
 
     partial = _partial_dir()
-    out_file = partial / "synced.parquet"
-    writer = None
-    rows = 0
+    file = ParquetFile(partial / "synced.parquet")
     matched: dict[str, int] = {}
     # Rows where a topic has any value. Not its first column's non-nulls:
     # an unmatched number is NaN, and any one field can be missing.
@@ -3093,30 +3094,21 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     try:
         try:
             for chunk in _counting(chunks, failures):
-                ctx.tick(rows, None, "sync_topics")
-                if writer is not None and len(chunk.columns) > len(writer.schema.names):
+                ctx.tick(file.rows, None, "sync_topics")
+                if file.rows and len(chunk.columns) > len(file.columns):
                     # Parquet can't gain a column: keep the file's, name the rest.
                     for c in chunk.columns:
-                        if c in writer.schema.names or c in left_out:
+                        if c in file.columns or c in left_out:
                             continue
                         first = chunk[c].is_not_null().arg_max()
                         if first is not None and chunk[c][first] is not None:
                             left_out[c] = {"column": c, "starts_sec": _sec(
                                 chunk["timestamp_ns"][first] - bf.metadata.start_time_ns)}
-                    chunk = chunk.select(writer.schema.names)
+                    chunk = chunk.select(file.columns)
                 if has_value is None:
-                    columns: dict[str, list[str]] = {t: [] for t in topics}
-                    for c in chunk.columns:
-                        if (t := topic_of_column(c, names)) is not None:
-                            columns[t].append(c)
-                    has_value = {
-                        names[t]: pl.any_horizontal([
-                            pl.col(c).is_not_null() & pl.col(c).is_not_nan()
-                            if chunk.schema[c].is_float() else pl.col(c).is_not_null()
-                            for c in cols
-                        ]).sum().alias(names[t])
-                        for t, cols in columns.items() if cols
-                    }
+                    columns = sync_module.by_topic(chunk.columns, names)
+                    has_value = {names[t]: sync_module.has_value(chunk.schema, columns[t]).sum().alias(names[t])
+                                 for t in topics if t in columns}
                 # As a list: a topic can be called /self. Empty for topics with no plain field (/tf).
                 counts = chunk.select(list(has_value.values())).row(0, named=True) if has_value else {}
                 for pfx, n in counts.items():
@@ -3127,14 +3119,12 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                     single = _single_columns(bf, show, names)
                     preview = [{k: budget.clip(v) if isinstance(v, str) else budget.exact(v, k in single)
                                 for k, v in row.items()} for row in chunk.select(show).head(5).to_dicts()]
-                table = to_arrow(chunk)
-                if writer is None:
-                    writer = pq.ParquetWriter(out_file, table.schema)
-                writer.write_table(table)
-                rows += chunk.height
+                file.write(chunk)
         finally:
-            if writer is not None:
-                writer.close()
+            file.close()
+        if file.failures:
+            raise ExportError(file.failures, file.path)
+        rows = file.rows
         if rows == 0:
             raise ToolError("tool_failed", "The sync produced no rows.",
                             hint="Check the window and the anchor topic, or raise tolerance_ms.",

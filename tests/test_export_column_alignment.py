@@ -736,22 +736,117 @@ def test_parquet_casts_a_later_type_when_lossless(tmp_path, first, later, want):
     assert cols["v"] == want
 
 
+@pytest.mark.parametrize("first,later,want", [
+    (pl.Series("v", [1], dtype=pl.Int64), pl.Series("v", [2.5]), [1.0, 2.5]),
+    (pl.Series("v", [1.0], dtype=pl.Float32), pl.Series("v", [16777217.0]), [1.0, 16777217.0]),
+    (pl.Series("v", [True]), pl.Series("v", [3], dtype=pl.Int64), [1, 3]),
+    (pl.Series("v", [7], dtype=pl.Int64), pl.Series("v", [2**63 + 1], dtype=pl.UInt64), [7, 2**63 + 1]),
+    (pl.Series("v", [2**63 + 1], dtype=pl.UInt64), pl.Series("v", [7], dtype=pl.Int64), [2**63 + 1, 7]),
+    (pl.Series("v", [-7], dtype=pl.Int64), pl.Series("v", [2**63], dtype=pl.UInt64), None),
+    (pl.Series("v", [2**53 + 1], dtype=pl.Int64), pl.Series("v", [2.5]), None),
+    (pl.Series("v", [2.5]), pl.Series("v", [2**53 + 1], dtype=pl.Int64), None),
+], ids=["int-then-fraction", "float32-then-wider-float64", "bool-then-int", "int-then-uint64", "uint64-then-int",
+        "negative-then-uint64", "exact-int-then-fraction", "fraction-then-exact-int"])
+def test_parquet_gives_a_column_the_type_that_holds_both(tmp_path, first, later, want):
+    """Would catch: the rest of a column missing because a field is a whole
+    number in one bag and a fraction in the next, as the same export to HDF5
+    or CSV holds. ``want`` None: Float64 would round one of them."""
+    chunks = [pl.DataFrame({"timestamp_ns": [i], "v": v, "y": [i / 2]}) for i, v in enumerate((first, first, later, first))]
+    cols, failures = _write("parquet", chunks, tmp_path)
+    assert cols["timestamp_ns"] == [0, 1, 2, 3] and cols["y"] == [0, 0.5, 1, 1.5]
+    assert [p.name for p in tmp_path.iterdir()] == ["t.parquet"]
+    if want is None:
+        assert [(f.column, f.error_type) for f in failures] == [("v", "TypeError")] and "from row 2 on" in failures[0].message
+        assert cols["v"] == [first[0], first[0], None, None]
+        return
+    assert failures == [] and cols["v"] == [want[0], want[0], want[1], want[0]]
+    eager = pl.concat(chunks, how="diagonal_relaxed")
+    if want != [7, 2**63 + 1] and want != [2**63 + 1, 7]:  # which polars makes Float64
+        assert pl.read_parquet(tmp_path / "t.parquet").schema == eager.schema
+
+
+@pytest.mark.parametrize("values,want,times", [
+    ([True, 3, 2.5, 4], [1.0, 3.0, 2.5, 4.0], 2),
+    ([1, 2.0, 3], [1, 2, 3], 0),
+    ([None, 3, None, 2.5], [None, 3.0, None, 2.5], 2),
+    ([None, "a"], [None, "a"], 1), ([None, b"a", b"b"], [None, b"a", b"b"], 1),
+    ([None, [1, 2]], [None, [1, 2]], 1), ([None, {"x": 1.5}], [None, {"x": 1.5}], 1),
+], ids=["twice", "fraction-without-one", "null-int-fraction", "null-text", "null-bytes", "null-list", "null-struct"])
+def test_parquet_rewrites_a_file_when_a_value_needs_it(tmp_path, monkeypatch, values, want, times):
+    """Would catch: a file of the first rows left beside the export, a
+    rewrite of all rows for a 2.0 that the whole numbers hold, and the
+    values of a field that is null in the first chunk left out."""
+    from resurrector.core import export
+
+    rewrites, rewrite = [], export._rewrite_parquet
+    monkeypatch.setattr(export, "_rewrite_parquet", lambda *a: rewrites.append(a) or rewrite(*a))
+    cols, failures = _write("parquet", [pl.DataFrame({"timestamp_ns": [i], "v": [v]})
+                                         for i, v in enumerate(values)], tmp_path)
+    assert (failures, len(rewrites), [p.name for p in tmp_path.iterdir()]) == ([], times, ["t.parquet"])
+    assert cols["v"] == want and [type(v) for v in cols["v"]] == [type(v) for v in want]
+
+
+def test_parquet_rewrites_a_file_beside_any_other(tmp_path):
+    """Would catch: a rewrite over the file that it reads, after a chunk without rows, or over another topic's file."""
+    values = pl.Series([None]), pl.Series([], dtype=pl.Int64), pl.Series([2.5])
+    chunks = [pl.DataFrame({"timestamp_ns": pl.Series([i], dtype=pl.Int64).head(len(v)), "v": v}) for i, v in enumerate(values)]
+    others = [tmp_path / f"rewrite-{n}.parquet" for n in range(4)]
+    for other in others:
+        other.write_text("another topic's")
+    assert _write("parquet", chunks, tmp_path) == ({"timestamp_ns": [0, 2], "v": [None, 2.5]}, [])
+    assert {p: p.read_text() for p in tmp_path.iterdir() if p.name != "t.parquet"} == dict.fromkeys(others, "another topic's")
+
+
+def test_parquet_leaves_a_column_that_failed_as_it_is(tmp_path, monkeypatch):
+    """Would catch: the whole file rewritten, for a column that is null from there on."""
+    from resurrector.core import export
+
+    monkeypatch.setattr(export, "_rewrite_parquet", None)
+    cols, failures = _write("parquet", [pl.DataFrame({"timestamp_ns": [i], "v": [v]}) for i, v in enumerate((True, "a", 3, 2.5))], tmp_path)
+    assert cols["v"] == [True, None, None, None] and len(failures) == 1
+
+
+def test_parquet_takes_a_chunk_without_values(tmp_path):
+    """Would catch: text given up on because a chunk of it is all null."""
+    assert _write("parquet", [pl.DataFrame({"v": [v]}) for v in ("a", None, "b")], tmp_path) == ({"v": ["a", None, "b"]}, [])
+
+
+def test_parquet_names_a_column_whose_types_nothing_holds(tmp_path):
+    """Would catch: polars' SchemaError, which names no column."""
+    from decimal import Decimal
+
+    for first, later in ((True, Decimal("1.5")), (Decimal("1.5"), True)):
+        cols, failures = _write("parquet", [pl.DataFrame({"y": [i], "v": [v]}) for i, v in enumerate((first, later))], tmp_path)
+        assert [(f.column, f.kind) for f in failures] == [("v", "type_change")]
+        assert cols == {"y": [0, 1], "v": [first, None]}
+
+
+@pytest.mark.parametrize("length", [240, 247])
+def test_parquet_rewrites_a_file_with_a_long_name(tmp_path, length):
+    """Would catch: "File name too long" for a name that fits."""
+    _stream_parquet(iter([pl.DataFrame({"v": [1]}), pl.DataFrame({"v": [2.5]})]), tmp_path, "t" * length)
+    assert pl.read_parquet(tmp_path / f"{'t' * length}.parquet")["v"].to_list() == [1.0, 2.5]
+
+
+def test_parquet_goes_on_with_the_type_a_column_was_given(tmp_path):
+    """Would catch: ArrowInvalid from a rewrite of 2.5 as a whole number, for a
+    column that was one before. Float64 can't hold 2**63 + 1, so it's reported."""
+    values = pl.Series([1]), pl.Series([2.5]), pl.Series([2**63 + 1], dtype=pl.UInt64), pl.Series([7])
+    cols, failures = _write("parquet", [pl.DataFrame({"timestamp_ns": [i], "v": v}) for i, v in enumerate(values)], tmp_path)
+    assert [(f.column, f.kind) for f in failures] == [("v", "type_change")] and "uint64 values from row 2 on" in failures[0].message
+    assert "file's double column (its type comes from the rows before)" in failures[0].message
+    assert cols == {"timestamp_ns": [0, 1, 2, 3], "v": [1.0, 2.5, None, None]}
+
+
 @pytest.mark.parametrize("first,later", [
-    (pl.Series("v", [1], dtype=pl.Int64), pl.Series("v", [2.5])),
-    (pl.Series("v", [1.0], dtype=pl.Float32), pl.Series("v", [16777217.0])),
-    (pl.Series("v", [True]), pl.Series("v", [3], dtype=pl.Int64)),
-    (pl.Series("v", [None], dtype=pl.Null), pl.Series("v", [2.0])),
     (pl.Series("v", ["a"]), pl.Series("v", [[1, 2]])),
     (pl.Series("v", ["a"]), pl.Series("v", [7], dtype=pl.Int64)),
     (pl.Series("v", [1.5]), pl.Series("v", ["2.5"])),
     (pl.Series("v", [True]), pl.Series("v", ["true"])),
-], ids=["int-then-fraction", "float32-then-wider-float64", "bool-then-int",
-        "null-then-float", "string-then-list", "string-then-int",
+], ids=["string-then-list", "string-then-int",
         "float-then-numeric-text", "bool-then-text"])
 def test_parquet_reports_a_lossy_later_type(tmp_path, first, later):
-    """Would catch: pyarrow's ``safe`` cast letting 16777217.0 become
-    16777216.0 or 3 become True, or a raw ArrowInvalid / schema-mismatch
-    error. Text and non-text never convert into each other, as in the
+    """Would catch: a raw ArrowInvalid / schema-mismatch error. Text and non-text never convert into each other, as in the
     HDF5 / Zarr / npz writers: Int64 7 in a String column was stored as
     "7", and "2.5" in a Float64 one as 2.5. The column is null from the
     failing chunk on (the next chunk, which would cast fine, too); every
