@@ -64,7 +64,6 @@ class Rows:
     method: str = "nearest"
     tolerance_ms: float | None = None
     anchor: str | None = None
-    boundary: str = "null"
 
     def with_anchor(self, anchor: str | None) -> "Rows":
         return replace(self, anchor=anchor)
@@ -102,14 +101,16 @@ class EpisodeRows:
         have of it. True when no row can be made: the export says why."""
         from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD
 
+        large = any(self.bag[t].message_count > LARGE_TOPIC_THRESHOLD for t in self.topics)  # the export streams
         try:
             with unsaid(), peeking():
-                try:
-                    return self._value_in(self._columns_of(topic, "streaming"), text)
-                except (SyncOutOfOrderError, SyncSchemaDriftError):  # which the other engine takes
-                    if any(self.bag[t].message_count > LARGE_TOPIC_THRESHOLD for t in self.topics):
-                        raise
-                    return self._value_in(self._columns_of(topic, "eager"), text)
+                if large or _in_order(self.bag[topic]) and _in_order(self.bag[self._anchor]):
+                    try:
+                        return self._value_in(self._columns_of(topic, "streaming"), text)
+                    except (SyncOutOfOrderError, SyncSchemaDriftError):  # which the other engine takes
+                        if large:
+                            raise
+                return self._value_in(self._columns_of(topic, "eager"), text)
         except (DecodeFailedError, UnreadableBagError, SyncOutOfOrderError, SyncSchemaDriftError):
             return True, []
 
@@ -133,7 +134,7 @@ class EpisodeRows:
         method, most = ("sample_and_hold", None) if rows.format == "lerobot" else (
             rows.method, _tolerance_ns(rows.method, rows.tolerance_ms))
         messages = heapq.merge(*(_times(v) for v in _views(self.bag[topic])))
-        return _ends(_taken(self._times(), messages, method, most, hold=rows.boundary == "hold"))
+        return _ends(_taken(self._times(), messages, method, most))
 
     def why_no_value(self, topic: str, text: bool = False) -> tuple[str, bool]:
         """Why :meth:`value_of` found none, and whether messages that aren't in
@@ -191,13 +192,11 @@ class EpisodeRows:
 
         if self.rows.format == "lerobot":
             return map(int, self._grid)
-        views = _views(self.bag[self._anchor])
-        times = itertools.chain.from_iterable(map(_times, views))
+        anchor = self.bag[self._anchor]
+        times = itertools.chain.from_iterable(map(_times, _views(anchor)))
         if self.rows.hz:
             times = (t for chunk in iter_downsample_temporal(_in_chunks(times), self.rows.hz) for t in chunk["timestamp_ns"].to_list())
-        spans = [_span(v)[1:] for v in views if v.message_count]
-        in_order = all(before[1] <= after[0] for before, after in zip(spans, spans[1:]))
-        return times if in_order else iter(sorted(times))  # bags can overlap, or be given in another order
+        return times if _in_order(anchor) else iter(sorted(times))
 
     def _columns_of(self, topic: str, engine: str) -> Iterator[pl.DataFrame]:
         """The columns of ``topic`` in the rows, from the code that makes them for the export."""
@@ -222,7 +221,7 @@ class EpisodeRows:
             before = f"{safe_names([_ROWS, topic])[topic]}__"
             chunks = iter_synchronize(
                 {_ROWS: _Times(self.bag[self._anchor]), topic: view}, method=rows.method, tolerance_ms=rows.tolerance_ms,
-                anchor=_ROWS, boundary=rows.boundary, engine=engine, chunk_size=_PER_CHUNK, late_columns="add")
+                anchor=_ROWS, engine=engine, chunk_size=_PER_CHUNK, late_columns="add")
         for chunk in iter_downsample_temporal(chunks, rows.hz) if rows.hz else chunks:
             yield chunk.drop("timestamp_ns").rename(lambda c: c[len(before):])
 
@@ -250,11 +249,9 @@ def _has_value(chunk: pl.DataFrame, text: bool) -> pl.Series:
     )).alias("value"))["value"]
 
 
-def _taken(rows: Iterable[int], messages: Iterable[int], method: str, most: int | None, hold: bool) -> Iterator[int]:
+def _taken(rows: Iterable[int], messages: Iterable[int], method: str, most: int | None) -> Iterator[int]:
     """The times of the messages that rows at ``rows`` take, both in order, as
-    :mod:`resurrector.core.sync` matches them within ``most`` nanoseconds.
-    ``hold`` is ``boundary="hold"`` of ``interpolate``: a row before the first
-    message, or after the last, takes that one."""
+    :mod:`resurrector.core.sync` matches them within ``most`` nanoseconds."""
     messages = iter(messages)
     before, after = None, next(messages, None)
     for row in rows:
@@ -267,7 +264,7 @@ def _taken(rows: Iterable[int], messages: Iterable[int], method: str, most: int 
             beside = [min(reversed(beside), key=lambda t: abs(t - row))]
         elif method == "sample_and_hold":
             beside = [before] if before is not None else []
-        elif len(beside) == 1 and not hold:
+        elif len(beside) == 1:  # interpolate takes both
             beside = []
         reach = beside[1] - beside[0] if len(beside) == 2 else abs(beside[0] - row) if beside else 0
         if most is None or reach <= most:
@@ -294,6 +291,13 @@ def _ends(times: Iterable[int]) -> tuple[int, int] | None:
 
 def _views(view) -> list:
     return getattr(view, "_views", [view])  # of concatenated bags
+
+
+def _in_order(view) -> bool:
+    """Whether a topic's messages come in the order of their times. Those of
+    bags that overlap, or were given in another order, don't."""
+    spans = [_span(v)[1:] for v in _views(view) if v.message_count]
+    return all(before[1] <= after[0] for before, after in zip(spans, spans[1:]))
 
 
 def _span(view) -> tuple[int, int | None, int | None]:

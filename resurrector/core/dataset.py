@@ -637,7 +637,7 @@ class DatasetManager:
                 # Keep the original version intact. Only the surviving actions
                 # go to the writer, its checks and the dataset card.
                 config = {**config, "action_topics": [t for t in config["action_topics"] if t in topics]}
-            check_actions(episodes, config.get("action_topics"), _rows(config, episodes),
+            check_actions(episodes, config.get("action_topics"), _rows(config),
                           config.get("allow_any_action") or False)
 
         synced = config.get("sync_config") is not None
@@ -1223,7 +1223,7 @@ def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, 
         bags_without_rows(episodes, anchor if synced else None)
     except EmptyExportError as e:
         raise EmptyExportError(e.topics, e.bag, e.anchor, outcome="the version wasn't made") from None
-    check_actions(episodes, config["action_topics"], _rows(config, episodes), config["allow_any_action"])
+    check_actions(episodes, config["action_topics"], _rows(config), config["allow_any_action"])
     if config["export_format"] == "numpy":
         for bf, chosen in episodes:
             check_numpy_cap(bf, [anchor] if anchor and synced and len(chosen) > 1 else chosen, config["downsample_hz"])
@@ -1384,13 +1384,13 @@ def _boundary(sync_cfg: dict[str, Any] | None, episodes: list[tuple["BagFrame", 
     return "null" if large else sync_cfg["boundary"]
 
 
-def _rows(config: dict[str, Any], episodes: list[tuple["BagFrame", list[str]]]) -> "Rows":
+def _rows(config: dict[str, Any]) -> "Rows":
     """The settings of a version that decide the rows of its dataset."""
     from resurrector.core.rows_taken import Rows
 
     sync = config.get("sync_config") or {}
     return Rows(config.get("export_format", "parquet"), config.get("downsample_hz"), sync.get("method", "nearest"),
-                sync.get("tolerance_ms"), sync.get("anchor"), _boundary(config.get("sync_config"), episodes))
+                sync.get("tolerance_ms"), sync.get("anchor"))
 
 
 def bag_folder_names(bag_refs: list[dict[str, Any]]) -> list[str] | None:
