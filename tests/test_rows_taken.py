@@ -8,6 +8,7 @@ import logging
 import math
 import random
 import re
+import struct
 from contextlib import closing, nullcontext
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from resurrector.core.exceptions import EpisodeMismatchError, NotAnActionError
 from resurrector.core.export import Exporter, synced_chunks
 from resurrector.core.lerobot_export import _plan_episode, export_lerobot
 from resurrector.core.output_folder import read_listing
-from resurrector.core.rows_taken import EpisodeRows, Rows
+from resurrector.core.rows_taken import EpisodeRows, Rows, _times as times
 from resurrector.core.splits import split_export
 from resurrector.dashboard.api import app
 from tests.fixtures.rlds import read_rlds
@@ -85,8 +86,8 @@ def test_numbers_outside_the_rows_are_no_action(anywhere, fake_lerobot, name, fo
     said = str(e.value)
     row = "frame" if format == "lerobot" else "step"
     assert re.search(rf"it has values from \S+ to \S+ s, and the dataset's {row}s are from \S+ to \S+ s, and ", said), said
-    assert f"The command has to be in the dataset's {row}s: export a time range that has it, or change the " in said
-    assert f"To export it anyway, use {option}." in said
+    assert (f"The command has to be in the dataset's {row}s: choose topics that have messages while the command is given. "
+            f"To export it anyway, use {option}.") in said
     assert not out.exists() and fake_lerobot.create == []
     index.unlink(missing_ok=True)
     run(bag, out, index, True, format)
@@ -149,7 +150,8 @@ def test_no_row_near_a_message(tmp_path, caplog):
     with pytest.raises(NotAnActionError, match=re.escape(
             "/cmd (my_msgs/msg/Cmd) isn't taken as the action: it has values from 1.20 to 2.00 s, and the dataset's steps are from "
             "0.00 to 1.00 s, and the action would have only q.0, q.1, q.2, without a value. The command has to be in the dataset's "
-            "steps: export a time range that has it, or change the tolerance (50 ms, set with sync_tolerance_ms). ")) as e:
+            "steps: raise the tolerance (50 ms, set with sync_tolerance_ms) or choose topics that have messages while the command is "
+            "given. ")) as e:
         export(far, tmp_path / "out", "rlds")
     assert e.value.nothing_left
     export(far, tmp_path / "wide", "rlds", sync_tolerance_ms=200)
@@ -180,7 +182,9 @@ def test_an_action_that_no_row_has(tmp_path, fake_lerobot, format, split):  # no
     between = record(tmp_path / "b.mcap", lambda t: 3 if t % 500 == 250 else 0, (0, 3000))
     with pytest.raises(NotAnActionError, match=(
             rf"{'3 of its 30' if split else '6 of its 61'} messages have a value, and no {row} takes one of those, .*"
-            rf"export a time range that has it, or change the rate \(2 {row}s a second, set with downsample_hz\).*use allow_any_action=True")):
+            rf"in the dataset's {row}s: raise the rate \(2 {row}s a second, set with downsample_hz\)"
+            rf"{'' if row == 'frame' else re.escape(' or make a step of each of its messages (sync_anchor /cmd, without downsample_hz)')}"
+            r"\. To export it anyway, use allow_any_action=True")):
         export(between, tmp_path / "out", format, **settings)
     assert not (tmp_path / "out").exists() and fake_lerobot.create == []
     export(between, tmp_path / "any", format, **settings, allow_any_action=True)
@@ -287,7 +291,7 @@ def test_too_many_numbers_after_the_last_row_and_none_before(tmp_path, format, n
                           sorted(msgs, key=lambda m: m[0]))
     with pytest.raises(NotAnActionError, match=re.escape(f"isn't taken as the action: {lacks}")) as e:
         export(bag, tmp_path / "out", format)
-    assert "export a time range" not in str(e.value)
+    assert "The command has to be" not in str(e.value)
 
 
 @pytest.mark.parametrize("names, lacks", [(["a"], "its names (text) would be left out"), ([], "it has no data where the dataset has steps")])
@@ -529,17 +533,143 @@ def test_each_setting_counts_in_every_way_to_export(anywhere, name):
             assert any(v == v for v in next(v for k, v in steps.items() if k.startswith("action/"))), settings
 
 
-@pytest.mark.parametrize("name, setting", [
-    ("of_a_bag", "sync_tolerance_ms"), ("of_a_split", "sync_tolerance_ms"), ("exporter", "sync_tolerance_ms"),
-    ("splits", "sync_tolerance_ms"), ("dataset_manager", "tolerance_ms"), ("cli_export", "--sync-tolerance-ms"),
-    ("cli_split", "--sync-tolerance-ms"), ("cli_dataset", "--sync-tolerance-ms"), ("dashboard", "tolerance_ms"),
+@pytest.mark.parametrize("name, tolerance, anchor, rate", [
+    *((name, "sync_tolerance_ms", "sync_anchor", "downsample_hz") for name in ("of_a_bag", "of_a_split", "exporter", "splits")),
+    *((name, "--sync-tolerance-ms", "--sync-anchor", "--downsample") for name in ("cli_export", "cli_split", "cli_dataset")),
+    *((name, "tolerance_ms", "anchor", "downsample_hz") for name in ("dataset_manager", "dashboard")),
 ])
-def test_a_setting_has_the_name_the_caller_knows(anywhere, name, setting):
+def test_a_setting_has_the_name_the_caller_knows(anywhere, name, tolerance, anchor, rate):
     """Would catch: "set with tolerance_ms" from a function that calls it sync_tolerance_ms."""
-    bag = record(anywhere / "b.mcap", lambda t: 3, (0, 1000), (1200, 2000))
-    with pytest.raises((NotAnActionError, RuntimeError)) as e:
-        WAYS[name](bag, anywhere / "out", anywhere / "index.db", {})
-    assert f"the tolerance (50 ms, set with {setting})" in str(e.value)
+    far = record(anywhere / "far.mcap", lambda t: 3, (0, 1000), (1200, 2000))
+    between = record(anywhere / "between.mcap", lambda t: 3 if t % 500 == 250 else 0, (0, 3000))
+    for bag, settings, said in (
+        (far, {}, f"raise the tolerance (50 ms, set with {tolerance})"),
+        (between, {"hz": 2}, f"raise the rate (2 steps a second, set with {rate}) or make a step of each of its messages "
+                             f"({anchor} /cmd, without {rate})"),
+    ):
+        (anywhere / "index.db").unlink(missing_ok=True)
+        with pytest.raises((NotAnActionError, RuntimeError)) as e:
+            WAYS[name](bag, anywhere / "out", anywhere / "index.db", settings)
+        assert said in str(e.value)
+
+
+def every(step, has, obs=range(0, 2001, 20), end=2000):
+    """/obs at ``obs``, and /cmd every ``step`` ms with three numbers where ``has(ms)``, else none."""
+    return [(t * MS, "/obs", {"x": t}) for t in obs] + [(t * MS, "/cmd", {"q": [1.0] * 3 if has(t) else []}) for t in range(0, end + 1, step)]
+
+
+TOPICS = "choose topics that have messages while the command is given"
+EACH = "make a step of each of its messages (sync_anchor /cmd"
+# Why no row has a value: (format, settings, messages, what is said to help, with what it means, and what doesn't help).
+CAUSES = {
+    "after the last frame": ("lerobot", {}, every(50, lambda t: t > 2000, end=3000), {TOPICS: None}, [{"downsample_hz": 200}]),
+    "between two frames": ("lerobot", {"downsample_hz": 2}, every(50, lambda t: t % 500 == 250),
+                           {"raise the rate (2 frames a second, set with downsample_hz)": {"downsample_hz": 20}}, []),
+    "after the last step, held": ("rlds", {"sync_method": "sample_and_hold"}, every(50, lambda t: t > 2000, end=3000), {TOPICS: None},
+                                  [{"sync_tolerance_ms": 5000}]),
+    "after the last step, interpolated": ("rlds", {"sync_method": "interpolate"}, every(50, lambda t: t > 2050, end=3000), {TOPICS: None},
+                                          [{"sync_tolerance_ms": 5000}]),
+    "after the last step, empty before": ("rlds", {}, every(50, lambda t: t > 2050, end=3000), {TOPICS: None}, [{"sync_tolerance_ms": 5000}]),
+    "too far after the last step": ("rlds", {}, [m for m in every(50, lambda t: True, end=3000) if m[1] == "/obs" or m[0] > 2100 * MS], {
+        "raise the tolerance (50 ms, set with sync_tolerance_ms)": {"sync_tolerance_ms": 200}, TOPICS: None}, []),
+    "too far in a gap": ("rlds", {"sync_anchor": "/obs"}, [m for m in every(500, lambda t: True, obs=[*range(0, 901, 20), *range(1100, 2001, 20)])
+                                                         if m[1] == "/obs" or m[0] == 1000 * MS], {
+        "raise the tolerance (50 ms, set with sync_tolerance_ms)": {"sync_tolerance_ms": 100}, EACH + ")": {"sync_anchor": "/cmd"}}, []),
+    "between two steps, beside empty ones": ("rlds", {}, every(50, lambda t: t % 100 == 50, obs=range(0, 2001, 100)) + [
+        (t * MS + 1, "/obs", {"x": t}) for t in range(0, 2001, 100)], {EACH + ")": {"sync_anchor": "/cmd"}}, [{"sync_tolerance_ms": 5000}]),
+    "a low rate": ("rlds", {"downsample_hz": 2}, every(50, lambda t: t % 500 == 250), {
+        "raise the rate (2 steps a second, set with downsample_hz)": {"downsample_hz": 20},
+        EACH + ", without downsample_hz)": {"sync_anchor": "/cmd", "downsample_hz": None}}, [{"sync_anchor": "/cmd"}, {"sync_tolerance_ms": 5000}]),
+    "a low rate of its own": ("rlds", {"downsample_hz": 2, "sync_anchor": "/cmd"}, every(50, lambda t: t % 500 == 250), {
+        "raise the rate (2 steps a second, set with downsample_hz)": {"downsample_hz": 20}}, [{"sync_tolerance_ms": 5000}]),
+}
+
+
+@pytest.mark.parametrize("cause", CAUSES)
+def test_what_is_said_to_help_does(tmp_path, cause):
+    """Would catch: "change the tolerance" where none can help, and "change the rate" of frames that end before the command."""
+    format, settings, msgs, ways, others = CAUSES[cause]
+    bag = write_typed_bag(tmp_path / "b.mcap", {"/obs": OBS, "/cmd": CMD}, sorted(msgs, key=lambda m: m[0]))
+    with pytest.raises(NotAnActionError) as e:
+        export(bag, tmp_path / "no", format, **settings)
+    row = "frame" if format == "lerobot" else "step"
+    assert f". The command has to be in the dataset's {row}s: {' or '.join(ways)}. To export it anyway" in str(e.value)
+    for i, change in enumerate(c for c in ways.values() if c):
+        export(bag, tmp_path / f"out{i}", format, **settings | change)
+    for change in others:
+        with pytest.raises(NotAnActionError):
+            export(bag, tmp_path / "no", format, **settings | change)
+
+
+@FORMATS
+def test_nothing_helps_a_command_that_is_never_given(tmp_path, format):
+    with pytest.raises(NotAnActionError, match=r"none of its 41 messages has a number that isn't NaN(?! or text)") as e:
+        export(write_typed_bag(tmp_path / "b.mcap", {"/obs": OBS, "/cmd": OBS}, sorted(
+            [(t * MS, "/obs", {"x": t}) for t in range(0, 2001, 20)] + [(t * MS, "/cmd", {"x": math.nan}) for t in range(0, 2001, 50)],
+            key=lambda m: m[0])), tmp_path / "out", format)
+    assert "has to be in" not in str(e.value)
+
+
+@FORMATS
+@pytest.mark.parametrize("good, said", [(True, r"it has values from 2\.05 to 3\.00 s \(41 more can't be decoded: \w.*\), and the dataset's"),
+                                        (False, r"none of its 20 messages has a number that isn't NaN \(41 more can't be decoded: \w")],
+                         ids=["good later", "NaN later"])
+def test_messages_that_cannot_be_decoded_are_part_of_the_reason(tmp_path, format, good, said):
+    """The command is in them. Would catch: "it has values from 2.05 s" with no word of the 41 before."""
+    path = tmp_path / "b.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        obs = w.register_msgdef(*OBS)
+        cut = w._writer.register_channel("/cmd", "cdr", obs.id)
+        for t in range(0, 3001, 10):
+            at = {"log_time": T0 + t * MS, "publish_time": T0 + t * MS}
+            if t <= 2000 and t % 20 == 0:
+                w.write_message("/obs", obs, {"x": t}, **at)
+            if t % 50 == 0:
+                w._writer.add_message(cut, data=b"\0\1\0\0" + (b"\1" if t <= 2000 else struct.pack("<d", 1.0 if good else math.nan)), **at)
+        w.finish()
+    with pytest.raises(NotAnActionError, match=said):
+        export(path, tmp_path / "out", format)
+
+
+@pytest.mark.parametrize("numbers", ["NaN", "an empty list", "a list after the last step", "a list between two steps"])
+def test_text_is_a_value_of_an_rlds_action(tmp_path, numbers):
+    """RLDS keeps it, also alone. Would catch: "the action would have only mode, width, without a value" of a mode in each step."""
+    kind = ("my_msgs/msg/Grip", "std_msgs/Header header\nstring mode\n" + ("float64 width\n" if numbers == "NaN" else "float64[] width\n")
+            + HEADER.split("%s")[1])
+
+    def bag(name, mode):
+        width = {"NaN": lambda t: math.nan, "an empty list": lambda t: [], "a list after the last step": lambda t: [1.0] * (t > 2000),
+                 "a list between two steps": lambda t: [1.0] * (t % 500 == 250)}[numbers]
+        return write_typed_bag(tmp_path / name, {"/obs": OBS, "/cmd": kind}, sorted(
+            [(t * MS, "/obs", {"x": t}) for t in range(0, 2001, 20)]
+            + [(t * MS, "/cmd", {"header": stamp(t), "mode": mode, "width": width(t)}) for t in range(0, 2501, 50)], key=lambda m: m[0]))
+
+    export(bag("said.mcap", "open"), tmp_path / "out", "rlds", downsample_hz=2)
+    assert read_rlds(tmp_path / "out")[0]["steps"]["action/cmd__mode"] == ["open"] * 5
+    with pytest.raises(NotAnActionError, match="isn't taken as the action"):
+        export(bag("silent.mcap", ""), tmp_path / "no", "rlds", downsample_hz=2)
+    with pytest.raises(NotAnActionError, match="isn't taken as the action"):  # a frame has no text
+        export(bag("frames.mcap", "open"), tmp_path / "no", "lerobot", downsample_hz=2)
+
+
+@FORMATS
+def test_an_action_topic_that_is_always_empty_beside_a_good_one(tmp_path, format):
+    """Its messages can't be a command. README says that this one stops the export, and that one with NaN doesn't."""
+    msgs = [(t * MS, topic, {"q": q}) for t in range(0, 2001, 20) for topic, q in (("/obs", [1.0]), ("/arm", [2.0]), ("/grip", []))]
+    bag = write_typed_bag(tmp_path / "b.mcap", dict.fromkeys(["/obs", "/arm", "/grip"], CMD), msgs)
+    with pytest.raises(NotAnActionError, match=r"^/grip \(my_msgs/msg/Cmd\) isn't taken as the action: it has no data"):
+        BagFrame(bag).export(["/obs"], format, output=tmp_path / "out", sync=format == "rlds", action_topics=["/arm", "/grip"])
+
+
+def test_the_times_of_bags_that_overlap_are_not_held(tmp_path, monkeypatch):
+    """Would catch: 409 MB for 6.4 million rows."""
+    bags = [record(tmp_path / f"{n}.mcap", lambda t: 3, (start, 60_000), (start, 60_000)) for n, start in (("a", 0), ("b", 10))]
+    read = []
+    monkeypatch.setattr(rows_taken, "_times", lambda view: (read.append(t) or t for t in times(view)) if view.name == "/obs" else times(view))
+    rows = EpisodeRows(Rows("rlds", anchor="/obs"), concatenate_bags(bags), ["/obs", "/cmd"], ["/cmd"])._times()
+    assert [next(rows) - T0 for _ in range(4)] == [0, 10 * MS, 20 * MS, 30 * MS] and len(read) < 10
+    assert sorted(rest := list(rows)) == rest and len(rest) == 6001 - 4
 
 
 def test_the_rate_of_a_lerobot_dataset_has_the_name_the_caller_knows(tmp_path):

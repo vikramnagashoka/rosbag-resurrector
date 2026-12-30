@@ -910,7 +910,11 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
     import pydantic
 
     started = time.monotonic()
-    ctx = ctx or make_context()
+    if ctx is None:
+        try:
+            ctx = make_context()
+        except Exception as e:  # noqa: BLE001 - as below
+            return budget.enforce(budget.finalize_error(_map_exception(e)), wrote=False)
     args = dict(args or {})
     hits0, misses0 = ctx.cache.hits, ctx.cache.misses
     spec = REGISTRY.get(name)

@@ -292,10 +292,11 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation. An action topic with data that an action has no
-  place for (a camera, a point cloud, a trajectory, a CAN frame), or without a
-  value in any frame or step of the dataset, is refused with the reason;
-  `--allow-any-action` exports it anyway. An RLDS export names a split or bag
-  without one.
+  place for (a camera, a point cloud, a trajectory, a CAN frame) is refused
+  with the reason, and so are actions without a value in any frame or step of
+  the dataset, with what would give them one. `--allow-any-action` exports
+  them anyway. An RLDS export names a split, bag or action topic without a
+  value.
 - A LeRobot dataset skips a bag with no messages and names it, and names the
   fields with NaN or infinity in them.
 - LeRobot export and splits by time don't take the result of

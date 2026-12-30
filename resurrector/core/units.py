@@ -23,7 +23,7 @@ NO_LIMIT = "no limit"  # an infinite one in JSON, which has no infinity
 FLAGS: ContextVar[Mapping[str, str]] = ContextVar("resurrector_flags", default={})
 # What a function calls a setting that the commands have under another name.
 _AS_A_COMMAND = {"sync": "sync_method", "sync_method": "sync", "tolerance_ms": "sync_tolerance_ms", "downsample_hz": "downsample",
-                 "action_topics": "action_topic"}
+                 "action_topics": "action_topic", "anchor": "sync_anchor"}
 
 
 def called(name: str) -> str:
@@ -37,7 +37,7 @@ def called(name: str) -> str:
 def settings_of_a_new_version() -> Iterator[None]:
     """In the block, :func:`called` says where a dataset version's settings come
     from: they are fixed when it is made, so the export takes none of them."""
-    names = {"sync_anchor": "sync_anchor", "tolerance_ms": "sync_tolerance_ms", "downsample_hz": "downsample",
+    names = {"sync_anchor": "sync_anchor", "anchor": "sync_anchor", "tolerance_ms": "sync_tolerance_ms", "downsample_hz": "downsample",
              "allow_any_action": "allow_any_action"}
     flags = FLAGS.get()
     made_with = " (`dataset add-version`)" if flags else ""

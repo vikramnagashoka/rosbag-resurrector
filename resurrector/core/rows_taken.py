@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import math
 import re
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -55,6 +56,14 @@ def command_numbers(schema: pl.Schema) -> list[str]:
     return [c for c in numeric_columns(schema) if not _NO_COMMAND.search(c)]
 
 
+def text_values(schema: pl.Schema) -> list[str]:
+    """The columns of a topic's table that an RLDS action keeps beside its
+    numbers, without the names of coordinate frames."""
+    from resurrector.core.lerobot_export import other_columns
+
+    return [c for c in other_columns(schema) if not c.endswith("frame_id")]
+
+
 @dataclass(frozen=True)
 class Rows:
     """The settings of an export that decide its rows."""
@@ -73,19 +82,6 @@ class Rows:
         """What the dataset calls a row."""
         return "frame" if self.format == "lerobot" else "step"
 
-    @property
-    def decided_by(self) -> str:
-        """The settings that decide which messages are in a row, for a message to the user."""
-        from resurrector.core.lerobot_export import DEFAULT_FPS
-        from resurrector.core.sync import tolerance_used
-
-        hz = self.hz or (DEFAULT_FPS if self.format == "lerobot" else None)
-        said = [f"the rate ({hz:g} {self.name}s a second, set with {called('downsample_hz')})"] if hz else []
-        if self.format != "lerobot":
-            most = tolerance_used(self.method, self.tolerance_ms)
-            said.append(f"the tolerance ({most if isinstance(most, str) else f'{most:g} ms'}, set with {called('tolerance_ms')})")
-        return " or ".join(said)
-
 
 class EpisodeRows:
     """The rows that ``rows`` makes of ``topics`` of ``bag``, a bag, a slice
@@ -95,10 +91,10 @@ class EpisodeRows:
         self.rows, self.bag, self.action_topics = rows, bag, action_topics
         self.topics = [t for t in topics if t in bag and not getattr(bag[t], "undecodable_reason", None)]
 
-    def value_of(self, topic: str, text: bool = False) -> tuple[bool, list[str]]:
+    def value_of(self, topic: str) -> tuple[bool, list[str]]:
         """Whether a row has a value of ``topic``: a number that isn't NaN, or
-        with ``text`` anything. If none has, also the columns that the rows
-        have of it. True when no row can be made: the export says why."""
+        in RLDS text. If none has, also the columns that the rows have of it.
+        True when no row can be made: the export says why."""
         from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD
 
         large = any(self.bag[t].message_count > LARGE_TOPIC_THRESHOLD for t in self.topics)  # the export streams
@@ -106,21 +102,20 @@ class EpisodeRows:
             with unsaid(), peeking():
                 if large or _in_order(self.bag[topic]) and _in_order(self.bag[self._anchor]):
                     try:
-                        return self._value_in(self._columns_of(topic, "streaming"), text)
+                        return self._value_in(self._columns_of(topic, "streaming"))
                     except (SyncOutOfOrderError, SyncSchemaDriftError):  # which the other engine takes
                         if large:
                             raise
-                return self._value_in(self._columns_of(topic, "eager"), text)
+                return self._value_in(self._columns_of(topic, "eager"))
         except (DecodeFailedError, UnreadableBagError, SyncOutOfOrderError, SyncSchemaDriftError):
             return True, []
 
-    @staticmethod
-    def _value_in(chunks: Iterator[pl.DataFrame], text: bool) -> tuple[bool, list[str]]:
+    def _value_in(self, chunks: Iterator[pl.DataFrame]) -> tuple[bool, list[str]]:
         seen: dict[str, None] = {}
         chunk = None
         with closing(chunks):
             for chunk in chunks:
-                if _has_value(chunk, text).any():
+                if self._has_value(chunk).any():
                     return True, []
                 seen |= dict.fromkeys(c for c in chunk.columns if chunk[c].null_count() < chunk.height)
         return chunk is None, list(seen)
@@ -136,26 +131,72 @@ class EpisodeRows:
         messages = heapq.merge(*(_times(v) for v in _views(self.bag[topic])))
         return _ends(_taken(self._times(), messages, method, most))
 
-    def why_no_value(self, topic: str, text: bool = False) -> tuple[str, bool]:
-        """Why :meth:`value_of` found none, and whether messages that aren't in
-        a row have one."""
-        row, n, having = self.rows.name, 0, 0
+    def _has_value(self, chunk: pl.DataFrame) -> pl.Series:
+        """Which rows of ``chunk`` have a value for an action."""
+        numbers = command_numbers(chunk.schema)
+        text = text_values(chunk.schema) if self.rows.format == "rlds" else []
+        if not numbers and not text:
+            return pl.repeat(False, chunk.height, dtype=pl.Boolean, eager=True)
+        return chunk.select(pl.any_horizontal(
+            *(pl.col(c).is_not_nan().fill_null(False) if chunk[c].dtype.is_float() else pl.col(c).is_not_null() for c in numbers),
+            *((pl.col(c) != "").fill_null(False) if chunk[c].dtype == pl.String else pl.col(c).is_not_null() for c in text),
+        ).alias("value"))["value"]
+
+    def why_no_value(self, topic: str) -> tuple[str, bool | None]:
+        """Why :meth:`value_of` found none, and whether a message has a value
+        while the other topics are recorded, or None when none has at all."""
+        row, n, having, within = self.rows.name, 0, 0, False
         times: list[int] = []
-        for chunk in quietly(self.bag[topic].iter_chunks(_PER_CHUNK)):
+        failures: dict[str, list] = {}
+        text = False
+        start, end = self._others
+        for chunk in quietly(self.bag[topic].iter_chunks(_PER_CHUNK), failures):
             n += chunk.height
-            if (found := chunk.filter(_has_value(chunk, text))["timestamp_ns"]).len():
+            text = text or self.rows.format == "rlds" and bool(text_values(chunk.schema))
+            if (found := chunk.filter(self._has_value(chunk))["timestamp_ns"]).len():
                 having += found.len()
                 times = [min([*times, found.min()]), max([*times, found.max()])]
-        what = "text" if text else "a number that isn't NaN"
+                within = within or bool(found.is_between(start, end).any())
+        n -= (lost := sum(count for count, _ in failures.values()))
+        also = f" ({lost:,} more can't be decoded: {next(iter(failures.values()))[1]})" if lost else ""
+        what = f"a number that isn't NaN{' or text' if text else ''}"
         if not having:
-            return f"its message doesn't have {what}" if n == 1 else f"none of its {n:,} messages has {what}", False
+            return (f"its message doesn't have {what}" if n == 1 else f"none of its {n:,} messages has {what}") + also, None
         first, last = _ends(self._times()) or times
         if times[1] < first or times[0] > last:
-            return f"it has values {self._at(*times)}, and the dataset's {row}s are {self._at(first, last)}", True
+            return f"it has values {self._at(*times)}{also}, and the dataset's {row}s are {self._at(first, last)}", within
         if having == n:
-            return f"no {row} takes {'its message' if n == 1 else f'any of its {n:,} messages'}", True
-        return (f"{having:,} of its {n:,} messages {'has a value' if having == 1 else 'have a value'}, and no {row} takes "
-                f"{'it' if having == 1 else 'one of those'}"), True
+            return f"no {row} takes {'its message' if n == 1 else f'any of its {n:,} messages'}{also}", within
+        return (f"{having:,} of its {n:,} messages {'has a value' if having == 1 else 'have a value'}{also}, and no {row} takes "
+                f"{'it' if having == 1 else 'one of those'}"), within
+
+    def ways_out(self, topic: str, within: bool) -> list[str]:
+        """The changes that give a row a value of ``topic``, for a message to
+        the user. ``within`` is what :meth:`why_no_value` gives."""
+        from resurrector.core.lerobot_export import DEFAULT_FPS
+        from resurrector.core.sync import effective_tolerance_ms
+
+        rows, ways = self.rows, []
+        if rows.format == "lerobot":
+            if within:
+                ways.append(f"raise the rate ({rows.hz or DEFAULT_FPS:g} frames a second, set with {called('downsample_hz')})")
+        else:
+            def works(**changed) -> bool:
+                return EpisodeRows(replace(rows, **changed), self.bag, self.topics, self.action_topics).value_of(topic)[0]
+
+            most = effective_tolerance_ms(rows.method, rows.tolerance_ms)
+            if rows.hz and works(hz=None):
+                ways.append(f"raise the rate ({rows.hz:g} steps a second, set with {called('downsample_hz')})")
+            if most is not None and works(tolerance_ms=math.inf):
+                ways.append(f"raise the tolerance ({most:g} ms, set with {called('tolerance_ms')})")
+            if within and rows.anchor != topic:
+                if works(anchor=topic):
+                    ways.append(f"make a step of each of its messages ({called('anchor')} {topic})")
+                elif rows.hz and works(anchor=topic, hz=None):
+                    ways.append(f"make a step of each of its messages ({called('anchor')} {topic}, without {called('downsample_hz')})")
+        if not within:
+            ways.append("choose topics that have messages while the command is given")
+        return ways
 
     def _at(self, first: int, last: int) -> str:
         """The range in seconds from the recording's start, which ``--start`` and every report count from."""
@@ -169,9 +210,18 @@ class EpisodeRows:
         return self.rows.anchor if self.rows.anchor in self.topics else max(self.topics, key=lambda t: self.bag[t].message_count)
 
     @cached_property
-    def _grid(self) -> np.ndarray:
-        """The times of a LeRobot episode's frames."""
-        from resurrector.core.lerobot_export import DEFAULT_FPS, TopicSpan, build_grid, cameras, episode_ends, numeric_columns
+    def _others(self) -> tuple[int, int]:
+        """From when to when the topics beside the action are recorded: each
+        of them for frames, any of them for steps."""
+        if self.rows.format == "lerobot":
+            return self._episode or (0, -1)
+        spans = [_span(v)[1:] for t in self.topics if t not in self.action_topics for v in _views(self.bag[t]) if v.message_count]
+        return (min(first for first, _ in spans), max(last for _, last in spans)) if spans else (0, -1)
+
+    @cached_property
+    def _episode(self) -> tuple[int, int] | None:
+        """From when to when a LeRobot episode has frames."""
+        from resurrector.core.lerobot_export import TopicSpan, cameras, episode_ends, numeric_columns
 
         pictures = set(cameras(self.bag, self.topics, self.action_topics))
         spans = []
@@ -182,9 +232,16 @@ class EpisodeRows:
                     if topic in pictures or any(numeric_columns(c.schema) for c in chunks):
                         spans.append(TopicSpan(topic, first, last, count))
         if not spans:
-            return np.empty(0, dtype=np.int64)
+            return None
         late, early = episode_ends(spans)
-        return build_grid(late.first, early.last, int(self.rows.hz or DEFAULT_FPS))
+        return late.first, early.last
+
+    @cached_property
+    def _grid(self) -> np.ndarray:
+        """The times of a LeRobot episode's frames."""
+        from resurrector.core.lerobot_export import DEFAULT_FPS, build_grid
+
+        return build_grid(*self._episode, int(self.rows.hz or DEFAULT_FPS)) if self._episode else np.empty(0, dtype=np.int64)
 
     def _times(self) -> Iterator[int]:
         """The times of the rows, in order."""
@@ -193,10 +250,12 @@ class EpisodeRows:
         if self.rows.format == "lerobot":
             return map(int, self._grid)
         anchor = self.bag[self._anchor]
-        times = itertools.chain.from_iterable(map(_times, _views(anchor)))
-        if self.rows.hz:
-            times = (t for chunk in iter_downsample_temporal(_in_chunks(times), self.rows.hz) for t in chunk["timestamp_ns"].to_list())
-        return times if _in_order(anchor) else iter(sorted(times))
+        times = [_times(v) for v in _views(anchor)]
+        if not self.rows.hz:
+            return heapq.merge(*times)
+        chunks = iter_downsample_temporal(_in_chunks(itertools.chain.from_iterable(times)), self.rows.hz)
+        kept = (t for chunk in chunks for t in chunk["timestamp_ns"].to_list())
+        return kept if _in_order(anchor) else iter(sorted(kept))
 
     def _columns_of(self, topic: str, engine: str) -> Iterator[pl.DataFrame]:
         """The columns of ``topic`` in the rows, from the code that makes them for the export."""
@@ -237,16 +296,6 @@ class _Times:
 
     def to_polars(self, force: bool = False) -> pl.DataFrame:
         return pl.concat(self.iter_chunks())
-
-
-def _has_value(chunk: pl.DataFrame, text: bool) -> pl.Series:
-    """Which rows have a number that isn't NaN and can be a command, or with ``text`` anything."""
-    columns = [c for c in chunk.columns if c != "timestamp_ns"] if text else command_numbers(chunk.schema)
-    if not columns:
-        return pl.repeat(False, chunk.height, dtype=pl.Boolean, eager=True)
-    return chunk.select(pl.any_horizontal(*(
-        pl.col(c).is_not_nan().fill_null(False) if chunk[c].dtype.is_float() else pl.col(c).is_not_null() for c in columns
-    )).alias("value"))["value"]
 
 
 def _taken(rows: Iterable[int], messages: Iterable[int], method: str, most: int | None) -> Iterator[int]:

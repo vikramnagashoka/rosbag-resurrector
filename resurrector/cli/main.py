@@ -3921,7 +3921,9 @@ def dashboard(
     import uvicorn
 
     from resurrector.cli import undecodable
+    from resurrector.ingest.custom_decoders import load_env_python
     undecodable.load_paths(decoders)
+    load_env_python()  # or the first pages would wait for it
 
     # Before saying "Open ...": an index the pages can't read, or a port
     # another program already answers on.

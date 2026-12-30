@@ -27,6 +27,7 @@ from resurrector.ingest import custom_decoders
 from resurrector.ingest.parser import _DECODER_REGISTRY, described, list_decoders, register_decoder, unregister_decoder
 from tests.fixtures.typed_bag import write_typed_bag
 from tests.fixtures.undecodable_bag import GIZMO_TYPE, write_msg_folder, write_undecodable_bag
+from tests.test_bridge_api import _free_port
 
 N = "my_msgs/msg/N"
 IMU = "sensor_msgs/msg/Imu"
@@ -218,6 +219,85 @@ def test_a_variable_that_is_set_after_the_first_read(bags, tmp_path, monkeypatch
     path = decoder(tmp_path / "mine.py", GIZMO_TYPE) if kind == "py" else write_msg_folder(tmp_path / "ws")
     monkeypatch.setenv(custom_decoders.ENV_VAR, str(path))
     assert ("mine" if kind == "py" else "x") in by_python(*bags["nothing"][:2], None)
+
+
+SEQUENCES = [("a", "a"), ("ab", "b"), ("ba", "a"), ("b", "b"), ("ac", "c"), ("cb", "b"), ("aba", "a"), ("", "built in"), ("c", "c")]
+
+
+@pytest.mark.parametrize("known_to", ["the bag", "Resurrector"])
+def test_each_value_of_the_variable_counts_from_the_next_read(bags, tmp_path, monkeypatch, known_to):
+    """As in a new process. Would catch: c still used after "a:c" became "c:b", or nothing."""
+    bag, topic, msg_type = bags[known_to]
+    built_in = by_python(bag, topic, None)
+    for n in "abc":
+        decoder(tmp_path / f"{n}.py", msg_type, n)
+    for names, used in SEQUENCES:
+        monkeypatch.setenv(custom_decoders.ENV_VAR, os.pathsep.join(str(tmp_path / f"{n}.py") for n in names))
+        assert by_python(bag, topic, None) == (built_in if used == "built in" else [used]), names
+        assert custom_decoders.loaded_paths() == [(tmp_path / f"{n}.py").resolve() for n in dict.fromkeys(reversed(names))][::-1], names
+    # What the program registers stays, whatever the variable names next.
+    register_decoder(msg_type, lambda raw: {"own": 1.0})
+    for names in ("a", ""):
+        monkeypatch.setenv(custom_decoders.ENV_VAR, os.pathsep.join(str(tmp_path / f"{n}.py") for n in names))
+        assert by_python(bag, topic, None) == ["own"]
+
+
+def test_each_folder_in_the_variable_counts_from_the_next_read(bags, tmp_path, monkeypatch):
+    folders = {n: write_msg_folder(tmp_path / n) for n in "ab"}
+    for n, folder in folders.items():
+        [text] = folder.rglob("Gizmo.msg")
+        text.write_text(f"std_msgs/Header header\nfloat64 {n}_x\nint32 n\n")
+    for names in ("a", "ab", "ba", "b"):
+        monkeypatch.setenv(custom_decoders.ENV_VAR, os.pathsep.join(str(folders[n]) for n in names))
+        assert [f for f in by_python(*bags["nothing"][:2], None) if f.endswith("_x")] == [f"{names[-1]}_x"]
+    monkeypatch.setenv(custom_decoders.ENV_VAR, "")
+    with pytest.raises(resurrector.UndecodableTopicError):
+        by_python(*bags["nothing"][:2], None)
+
+
+@pytest.fixture
+def shared(tmp_path, monkeypatch):
+    """Two decoder files that register one function, which a module of the user's has."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "my_robot_decoders.py").write_text("def decode(raw):\n    return {'mine': float(len(raw))}\n")
+    monkeypatch.syspath_prepend(str(tmp_path / "lib"))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path / "lib"), str(Path(resurrector.__file__).parents[1])]))
+    for name in ("shared.py", "again.py"):
+        (tmp_path / name).write_text(f"from my_robot_decoders import decode\nfrom resurrector import register_decoder\nregister_decoder({N!r}, decode)\n")
+    variable(monkeypatch, tmp_path / "shared.py")
+    yield tmp_path
+    sys.modules.pop("my_robot_decoders", None)
+
+
+@pytest.mark.parametrize("name", ["shared.py", "again.py"])
+def test_a_function_that_is_registered_already(bags, shared, name):
+    """Would catch: "ran but registered no decoder" of a file that the variable names too."""
+    bag, topic, msg_type = bags["the bag"]
+    assert by_export(bag, topic, shared / "out", "--decoders", shared / name) == ["mine"]
+    assert resurrector.load_decoders(shared / name) == [msg_type] == resurrector.load_decoders(shared / name)
+    assert by_python(bag, topic, None) == ["mine"]
+
+
+def test_the_dashboards_bridge_with_such_a_file(bags, shared):
+    """It's given each loaded path, and has the variable too. Would catch: 400, "Bridge exited during startup"."""
+    bag, topic, _ = bags["the bag"]
+    client = TestClient(app)
+    run("scan", bag)
+    [found] = client.get("/api/bags").json()
+    assert client.get(f"/api/bags/{found['id']}/topics{topic}", params={"limit": 3}).status_code == 200
+    r = client.post("/api/bridge/start", json={"mode": "playback", "bag_path": str(bag), "port": _free_port(), "topics": [topic]})
+    try:
+        assert r.status_code == 200, r.text
+    finally:
+        client.post("/api/bridge/stop")
+
+
+def test_a_file_that_registers_in_a_thread(bags, tmp_path):
+    path = tmp_path / "threads.py"
+    path.write_text(f"import threading\nfrom resurrector import register_decoder\nt = threading.Thread(target=register_decoder, "
+                    f"args=({N!r}, lambda raw: {{'mine': 1.0}}))\nt.start()\nt.join()\n")
+    assert resurrector.load_decoders(path) == [N]
+    assert by_python(*bags["the bag"][:2], None) == ["mine"]
 
 
 def test_a_variable_that_gets_one_more_path(bags, tmp_path, monkeypatch):
@@ -416,9 +496,21 @@ def test_a_decoder_file_that_reads_a_bag_in_threads_has_an_end(bags, tmp_path, m
     assert by_python(bag, topic, None) == ["mine"]
 
 
+def test_the_dashboard_loads_the_files_before_it_serves(tmp_path, monkeypatch):
+    """Would catch: the first pages waiting for a file that imports torch."""
+    ran, seen = tmp_path / "ran.txt", []
+    variable(monkeypatch, decoder(tmp_path / "mine.py", N, before=f"open({str(ran)!r}, 'a').write('x')"))
+    monkeypatch.setattr("uvicorn.run", lambda *_, **__: seen.append(ran.read_text()))
+    monkeypatch.setattr("resurrector.bridge.server.port_problem", lambda *_: "")
+    run("dashboard", "--port", "8999")
+    assert seen == ["x"]
+
+
 def test_a_read_does_not_go_on_without_a_file_that_is_slow(bags, tmp_path, monkeypatch):
     """Would catch: the bag's own fields for a request that came while the user's decoder loaded."""
     bag, topic, msg_type = bags["the bag"]
+    run("scan", bag)
+    [found] = TestClient(app).get("/api/bags").json()
     monkeypatch.setattr(custom_decoders, "_WAIT_SEC", 0.2)
     go = tmp_path / "go"
     variable(monkeypatch, decoder(tmp_path / "slow.py", msg_type, before=(
@@ -427,8 +519,16 @@ def test_a_read_does_not_go_on_without_a_file_that_is_slow(bags, tmp_path, monke
     first.start()
     while True not in custom_decoders._env_busy:
         time.sleep(0.01)
-    with pytest.raises(DecodersStillLoadingError, match="The decoder files in RESURRECTOR_DECODERS have been loading for 0.2 seconds"):
-        by_python(bag, topic, None)
-    go.touch()
-    first.join(20)
+    try:
+        with pytest.raises(DecodersStillLoadingError, match="The decoder files in RESURRECTOR_DECODERS have been loading for 0.2 seconds"):
+            by_python(bag, topic, None)
+        # An agent gets an error in its form, and a page one that says to try again. Would catch: a raise, and 422.
+        said = tools.call("topic_stats", {"bag": str(bag), "topic": topic})["error"]
+        assert "have been loading for" in said["message"] and set(said) == {"code", "message", "hint"}
+        for page in ("/api/bags", f"/api/bags/{found['id']}/topics{topic}"):
+            r = TestClient(app).get(page)
+            assert r.status_code == 503 and "have been loading for" in r.json()["detail"], page
+    finally:
+        go.touch()
+        first.join(20)
     assert by_python(bag, topic, None) == ["mine"]

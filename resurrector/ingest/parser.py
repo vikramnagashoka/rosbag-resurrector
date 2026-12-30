@@ -1156,6 +1156,7 @@ def register_decoder(msg_type: str, decoder: DecoderFn) -> None:
     if not msg_type:
         raise ValueError("msg_type cannot be empty")
     _DECODER_REGISTRY[msg_type] = decoder
+    custom_decoders.registered(msg_type)
 
 
 def registered_decoder(msg_type: str) -> DecoderFn | None:
@@ -1175,6 +1176,7 @@ def unregister_decoder(msg_type: str) -> bool:
     none, until another decoder is registered.
     """
     custom_decoders.load_env_python()  # or it would come back when a bag is read
+    custom_decoders.registered(msg_type)
     return _DECODER_REGISTRY.pop(msg_type, None) is not None
 
 
@@ -1421,19 +1423,21 @@ def _starts_whole(data: bytes) -> None:
 
 # Set by a caller that has to report failures itself (an agent never sees the
 # log): ``{message type: [count, first error]}``, filled as messages are read.
-DECODE_FAILURES: ContextVar[dict[str, list]] = ContextVar("resurrector_decode_failures")
+DECODE_FAILURES: ContextVar[dict[str, list] | None] = ContextVar("resurrector_decode_failures")
 
 _PEEKING: ContextVar[bool] = ContextVar("resurrector_peeking", default=False)
 
 
 @contextmanager
-def peeking() -> Iterator[None]:
+def peeking(failures: dict[str, list] | None = None) -> Iterator[None]:
     """Reads in the block look at messages another read reports on: what
-    doesn't decode is neither logged nor counted in ``DECODE_FAILURES``."""
-    token = _PEEKING.set(True)
+    doesn't decode is not logged, and counted in ``failures`` alone, as
+    ``DECODE_FAILURES`` has it."""
+    token, counted = _PEEKING.set(True), DECODE_FAILURES.set(failures)
     try:
         yield
     finally:
+        DECODE_FAILURES.reset(counted)
         _PEEKING.reset(token)
 
 
@@ -1442,7 +1446,7 @@ def _decode_failure(
 ) -> dict[str, Any]:
     """Log a message that didn't decode; return its ``_parse_error`` placeholder."""
     seen = DECODE_FAILURES.get(None)
-    if seen is not None and not _PEEKING.get():
+    if seen is not None:
         where = f" in {bag}" if (bag := bag_here()) else ""
         seen.setdefault(msg_type + where, [0, str(exc) or type(exc).__name__])[0] += 1
     if failures is None or failures.first(msg_type, exc):

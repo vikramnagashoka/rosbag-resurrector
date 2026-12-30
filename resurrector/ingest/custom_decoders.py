@@ -16,8 +16,9 @@ from a path on the user's machine:
 Loaded definitions are process-wide, like registered decoders. Of the paths in
 ``RESURRECTOR_DECODERS`` (``os.pathsep``-separated), Python files load before
 the first decoder is chosen, since they can replace any, and ``.msg`` folders,
-which take a search, the first time a type has no other decoder. Paths added
-to the variable later load at the next read.
+which take a search, the first time a type has no other decoder. When the
+variable changes, the next read goes by its new value. A file isn't loaded
+again because it was edited: :func:`load_decoders` does that.
 
 A decoder from Python comes before any ``.msg`` file, which is only for a type
 that has no other. Between two from Python, or two ``.msg`` files, what the
@@ -38,6 +39,7 @@ import logging
 import os
 import sys
 import threading
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable
 
@@ -66,11 +68,13 @@ _python_modules = 0
 _env_lock = threading.RLock()
 _env_msg_files: dict[str, Path] = {}
 _env_paths: list[Path] = []
-_env_decoders: dict[str, Callable] = {}    # what its Python files registered
+_env_decoders: dict[str, Callable | None] = {}    # the types its Python files registered, and the built-in decoder of each
 _env_done: dict[bool, str] = {}    # the value of which the Python files (True) or the other paths (False) are loaded
 _env_busy: set[bool] = set()       # which of the two are loading now
 _WAIT_SEC = 60.0    # longer than a file takes that imports torch
 _env_late = False   # a thread has waited that long for the files loading now
+# The types that the Python file running now has registered.
+_registered: ContextVar[set[str] | None] = ContextVar("resurrector_decoder_file", default=None)
 
 
 def load_decoders(path: str | os.PathLike) -> list[str]:
@@ -245,6 +249,36 @@ def bodies_from_schemas(schemas) -> dict[str, str]:
     return out
 
 
+def registered(msg_type: str) -> None:
+    """Note that ``msg_type`` got a decoder, or lost it: by the file that runs, or by the program itself."""
+    if (types := _registered.get()) is not None:
+        types.add(msg_type)
+    _env_decoders.pop(msg_type, None)
+
+
+def _entries(value: str, python: bool) -> list[str]:
+    """The variable's Python files, or its other paths. Of two alike, the later."""
+    paths = dict.fromkeys(map(str.strip, reversed(value.split(os.pathsep))))
+    return [p for p in reversed(paths) if p and p.endswith(".py") == python]
+
+
+def _forget_env(python: bool) -> None:
+    """Take back what the variable's former value gave."""
+    from resurrector.ingest.parser import _DECODER_REGISTRY
+
+    with _lock:
+        _env_paths[:] = [p for p in _env_paths if (p.suffix == ".py") != python]
+        if not python:
+            _env_msg_files.clear()
+            return
+    for t, builtin in list(_env_decoders.items()):
+        if builtin is None:
+            _DECODER_REGISTRY.pop(t, None)
+        else:
+            _DECODER_REGISTRY[t] = builtin
+    _env_decoders.clear()
+
+
 def _load_env(python: bool) -> None:
     """Load the variable's Python files, or its other paths: those that aren't loaded yet."""
     from resurrector.ingest.parser import _BUILTIN_DECODERS, _DECODER_REGISTRY
@@ -261,16 +295,21 @@ def _load_env(python: bool) -> None:
             return
         _env_busy.add(python)
         try:
-            own = {t: fn for t, fn in _DECODER_REGISTRY.items() if fn not in _BUILTIN_DECODERS and fn is not _env_decoders.get(t)}
-            for entry in reversed(dict.fromkeys(map(str.strip, reversed(value.split(os.pathsep))))):  # of two alike, the later
-                if entry and entry.endswith(".py") == python:
-                    try:
-                        if user_path(entry).resolve() not in (*_env_paths, *_loaded):
-                            types = _load(entry, _env_msg_files, _env_paths)
-                            if python:
-                                _env_decoders.update({t: _DECODER_REGISTRY[t] for t in types})
-                    except (OSError, ValueError) as exc:
-                        logger.warning("%s: can't load %s: %s", ENV_VAR, entry, exc)
+            entries, before = _entries(value, python), _entries(_env_done.get(python, ""), python)
+            if entries[:len(before)] == before:
+                entries = entries[len(before):]  # the rest is loaded, and comes first
+            else:
+                _forget_env(python)
+            builtin = {t: fn for t, fn in _DECODER_REGISTRY.items() if fn in _BUILTIN_DECODERS} | _env_decoders
+            own = {t: fn for t, fn in _DECODER_REGISTRY.items() if t not in builtin}
+            for entry in entries:
+                try:
+                    if user_path(entry).resolve() not in (*_env_paths, *_loaded):
+                        types = _load(entry, _env_msg_files, _env_paths)
+                        if python:
+                            _env_decoders.update({t: builtin.get(t) for t in types if t not in own})
+                except (OSError, ValueError) as exc:
+                    logger.warning("%s: can't load %s: %s", ENV_VAR, entry, exc)
             _DECODER_REGISTRY.update(own)
             _env_done[python] = value
         finally:
@@ -285,7 +324,7 @@ def _load_python(p: Path) -> list[str]:
     global _python_modules
     from resurrector.ingest.parser import _DECODER_REGISTRY
 
-    before = dict(_DECODER_REGISTRY)
+    before, env = dict(_DECODER_REGISTRY), dict(_env_decoders)
     with _lock:
         _python_modules += 1
         module_name = f"resurrector_user_decoders_{_python_modules}"
@@ -294,6 +333,7 @@ def _load_python(p: Path) -> list[str]:
         raise ValueError(f"{p} can't be loaded as a Python module")
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module  # dataclasses and pickling look modules up here
+    token = _registered.set(types := set())
     try:
         with contextlib.redirect_stdout(sys.stderr):  # a command's stdout can be JSON
             spec.loader.exec_module(module)
@@ -304,8 +344,13 @@ def _load_python(p: Path) -> list[str]:
                 _DECODER_REGISTRY[t] = before[t]
             else:
                 del _DECODER_REGISTRY[t]
+        _env_decoders.clear()
+        _env_decoders.update(env)
         raise ValueError(f"{p.name} raised {type(exc).__name__} while loading: {exc}") from exc
-    added = sorted(t for t, fn in _DECODER_REGISTRY.items() if before.get(t) is not fn)
+    finally:
+        _registered.reset(token)
+    # By call, since the same function can be registered again; by what changed, for a call in a thread of the file's.
+    added = sorted(t for t, fn in _DECODER_REGISTRY.items() if t in types or before.get(t) is not fn)
     if not added:
         raise ValueError(
             f"{p.name} ran but registered no decoder. Call "

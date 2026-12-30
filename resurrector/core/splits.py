@@ -83,7 +83,7 @@ def validate_split_ratios(split: dict[str, float]) -> dict[str, float]:
     return ratios
 
 
-@calling(tolerance_ms="sync_tolerance_ms")
+@calling(tolerance_ms="sync_tolerance_ms", anchor="sync_anchor")
 def split_export(
     bag_frame: "BagFrame",
     topics: list[str],

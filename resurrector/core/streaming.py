@@ -100,15 +100,15 @@ def concat_chunks(chunks: Iterable[pl.DataFrame]) -> pl.DataFrame:
 _T = TypeVar("_T")
 
 
-def quietly(items: Iterable[_T]) -> Iterator[_T]:
+def quietly(items: Iterable[_T], failures: dict[str, list] | None = None) -> Iterator[_T]:
     """``items`` of a pass over messages that an earlier pass read too: what
-    doesn't decode was reported and counted there, so not again here."""
+    doesn't decode was reported and counted there, so here in ``failures`` alone."""
     from resurrector.ingest.parser import peeking
 
     it, done = iter(items), object()
     try:
         while True:
-            with peeking():
+            with peeking(failures):
                 item = next(it, done)
             if item is done:
                 return

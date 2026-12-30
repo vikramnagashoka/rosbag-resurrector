@@ -761,7 +761,7 @@ class Exporter:
         )
     """
 
-    @calling(tolerance_ms="sync_tolerance_ms")
+    @calling(tolerance_ms="sync_tolerance_ms", anchor="sync_anchor")
     def export(
         self,
         bag_frame: "BagFrame",
@@ -1571,7 +1571,7 @@ def check_actions(
             elif all(a.why or a.bare for a in with_messages):
                 value, columns = False, []
             else:
-                value, columns = these.value_of(topic, text=all(a.text for a in with_messages))
+                value, columns = these.value_of(topic)
             if value and lerobot:
                 return
             acts |= value
@@ -1581,23 +1581,27 @@ def check_actions(
         # A step has the columns of each topic, also where another bag has the only messages.
         whole = {t: next((found[t].left for *_, found in per_bag if t in found and found[t].left), []) for t in topics}
         left = {(id(parts), t): columns if lerobot else whole[t] for _, parts, t, columns in missing}
+        ways: dict[str, None] = {}
         for these, parts, topic, _ in missing:
             reason = None
             for name, bag, found in parts:
                 if topic not in found:
                     continue
-                why, elsewhere = found[topic].said, False
+                why = found[topic].said
                 if not why:
-                    why, elsewhere = reason = reason or these.why_no_value(topic, found[topic].text)
-                said.add(name, bag[topic], why, {t: left.get((id(parts), t), []) for t in found}, value=False, elsewhere=elsewhere)
-        said.stop(rows)
+                    if reason is None:
+                        reason, within = these.why_no_value(topic)
+                        ways.update(dict.fromkeys(these.ways_out(topic, within) if within is not None else ()))
+                    why = reason
+                said.add(name, bag[topic], why, {t: left.get((id(parts), t), []) for t in found}, value=False)
+        said.stop(f"The command has to be in the dataset's {rows.name}s: {' or '.join(ways)}." if ways else None)
     for these, parts, topic, _ in missing:
         actions = [found[topic] for *_, found in parts if topic in found and found[topic].messages]
         if actions and not (allow_any_action and all(a.bare or a.lacks is not None for a in actions)):
             split = parts[0][0] if splits else ""
             with naming(split=split, bag="" if split or len(names) == 1 else some([name for name, *_ in parts], 3)):
                 logger.warning("No %s has a value of the action topic %s: %s.", rows.name, topic,
-                               actions[0].said or these.why_no_value(topic, actions[0].text)[0])
+                               actions[0].said or these.why_no_value(topic)[0])
 
 
 def _bags_of(bag) -> list:
@@ -1610,13 +1614,13 @@ class _Refused:
     def __init__(self, topics: Sequence[str], several: bool, splits: int):
         self.topics, self.several, self.splits = topics, several, splits
         self.alike: dict[str, dict[tuple, tuple[str, str, list[str]]]] = {t: {} for t in topics}  # (text, shorter, bags)
-        self.something_left = self.elsewhere = False
+        self.something_left = False
 
     def add(self, where: str, view, lacks: "dict[str, str] | str", left: Mapping[str, list[str] | None],
-            value: bool = True, elsewhere: bool = False) -> None:
+            value: bool = True) -> None:
         """``view`` lacks this in the bag or split ``where``, in which each
         action topic would have the columns ``left``, with a ``value`` or
-        without. ``elsewhere``: messages that aren't in a row have one."""
+        without."""
         columns = left[view.name]
         if columns:
             then = (f"{'of it ' if len(self.topics) > 1 else ''}the action would have only {some(columns, 6)}"
@@ -1625,7 +1629,6 @@ class _Refused:
             then = ("it would add nothing to the action" if any(c is None or c for c in left.values())
                     else "there would be no action")
         self.something_left |= value and bool(columns)
-        self.elsewhere |= elsewhere
         text, shorter = (f"{_lacks_text(lacks, sizes)}, and {then}." for sizes in (True, False))
         alike, key = self.alike[view.name], (view.message_type, shorter)
         first, _, wheres = alike.setdefault(key, (text, shorter, []))
@@ -1634,8 +1637,8 @@ class _Refused:
         if where not in wheres:
             wheres.append(where)
 
-    def stop(self, rows: Rows | None = None) -> None:
-        """Raise when there is anything to say. ``rows`` decide what is in the dataset."""
+    def stop(self, advice: str | None = None) -> None:
+        """Raise when there is anything to say, with ``advice`` on what to do."""
         wrong = {}
         for topic, alike in self.alike.items():
             lines = [f"{topic} ({kind}) isn't taken as the action"
@@ -1650,9 +1653,7 @@ class _Refused:
         option = called("allow_any_action")
         if not option.startswith("--"):
             option = option.replace("allow_any_action", "allow_any_action=True")
-        advice = {"advice": f"The command has to be in the dataset's {rows.name}s: export a time range that has it, or change "
-                            f"{rows.decided_by}."} if rows and self.elsewhere else {}
-        raise NotAnActionError(wrong, option, nothing_left=not self.something_left, **advice)
+        raise NotAnActionError(wrong, option, nothing_left=not self.something_left, **({"advice": advice} if advice else {}))
 
 
 @dataclass
@@ -1667,7 +1668,6 @@ class _Action:
     why: str = ""  # why no row can have a value
     messages: bool = True  # whether it has any
     bare: bool = False  # whether they have no data at all
-    text: bool = False  # whether its data is text, not numbers
 
     @property
     def said(self) -> str:
@@ -1723,9 +1723,8 @@ def _action_of(view, format: str) -> _Action:
     lists = {name: what for name, what in text.items() if what != "text" and format == "lerobot"}  # of a decoder of one's own
     if lacks := _not_decoded(view) if alone else {**lists, **left_out.data()}:
         return _Action(left, lacks)
-    command = command_numbers(pl.Schema(schema))
-    if command or text and format == "rlds":
-        return _Action(left, text=not command)
+    if command_numbers(pl.Schema(schema)) or text and format == "rlds":
+        return _Action(left)
     if lacks := {**text, **{name: what for name, what in left_out.for_all().items() if not name.endswith("layout.dim")}}:
         return _Action(left, lacks, bare=True)
     stamped = any(not c.endswith("data_offset") for c in left)

@@ -43,6 +43,7 @@ from resurrector.core.exceptions import (
     DamagedBagError,
     DatasetExistsError,
     DecodeFailedError,
+    DecodersStillLoadingError,
     EarlierExportError,
     InvalidDatasetVersionError,
     InvalidTimeWindowError,
@@ -1580,8 +1581,8 @@ async def _core_error_handler(request: Request, exc: ResurrectorError) -> JSONRe
     if isinstance(exc, ImportError):
         missing = _capability_unavailable(exc)
         return JSONResponse(status_code=missing.status_code, content={"detail": missing.detail})
-    return JSONResponse(status_code=413 if isinstance(exc, LargeTopicError) else 422,
-                        content={"detail": _bag_error_text(exc)})
+    status = 413 if isinstance(exc, LargeTopicError) else 503 if isinstance(exc, DecodersStillLoadingError) else 422
+    return JSONResponse(status_code=status, content={"detail": _bag_error_text(exc)})
 
 
 def _bag_error_text(exc: Exception) -> str:
