@@ -62,12 +62,13 @@ def _until_stopped(client):
 
 def _got_so_far(ws) -> list[dict]:
     """The data messages sent to this client up to now."""
-    time.sleep(0.1)
-    ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})  # answered last
     got = []
-    while (message := ws.receive_json()).get("type") != "error":
-        got += [message] if "type" not in message else []
-    assert message["kind"] == "playback_control", message
+    for _ in range(3):  # by the third answer the server has sent what waited, however busy the machine is
+        time.sleep(0.04)
+        ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})
+        while (message := ws.receive_json()).get("type") != "error":
+            got += [message] if "type" not in message else []
+        assert message["kind"] == "playback_control", message
     return got
 
 

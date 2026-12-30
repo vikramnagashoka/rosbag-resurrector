@@ -158,9 +158,9 @@ def test_no_row_near_a_message(tmp_path, caplog):
     good = record(tmp_path / "good.mcap", lambda t: 3)
     with closing(DatasetManager(tmp_path / "index.db")) as mgr, caplog.at_level(logging.WARNING):
         mgr.create("ds")
-        for made in (True, False):  # said when the version is made, and again by its export
+        for new in (True, False):  # said when the version is made, and again by its export
             caplog.clear()
-            if made:
+            if new:
                 mgr.create_version("ds", "1", [BagRef(str(good)), BagRef(str(far))], topics=["/obs"], export_format="rlds",
                                    action_topics=["/cmd"], sync_config=SyncConfig("nearest"))
             else:
