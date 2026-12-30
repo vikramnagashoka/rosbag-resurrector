@@ -183,7 +183,7 @@ def test_an_action_that_no_row_has(tmp_path, fake_lerobot, format, split):  # no
     with pytest.raises(NotAnActionError, match=(
             rf"{'3 of its 30' if split else '6 of its 61'} messages have a value, and no {row} takes one of those, .*"
             rf"in the dataset's {row}s: raise the rate \(2 {row}s a second, set with downsample_hz\)"
-            rf"{'' if row == 'frame' else re.escape(' or make a step of each of its messages (sync_anchor /cmd, without downsample_hz)')}"
+            rf"{'' if row == 'frame' else re.escape(' or make a step of each of its messages (/cmd as sync_anchor, without downsample_hz)')}"
             r"\. To export it anyway, use allow_any_action=True")):
         export(between, tmp_path / "out", format, **settings)
     assert not (tmp_path / "out").exists() and fake_lerobot.create == []
@@ -545,7 +545,7 @@ def test_a_setting_has_the_name_the_caller_knows(anywhere, name, tolerance, anch
     for bag, settings, said in (
         (far, {}, f"raise the tolerance (50 ms, set with {tolerance})"),
         (between, {"hz": 2}, f"raise the rate (2 steps a second, set with {rate}) or make a step of each of its messages "
-                             f"({anchor} /cmd, without {rate})"),
+                             f"(/cmd as {anchor}, without {rate})"),
     ):
         (anywhere / "index.db").unlink(missing_ok=True)
         with pytest.raises((NotAnActionError, RuntimeError)) as e:
@@ -559,7 +559,7 @@ def every(step, has, obs=range(0, 2001, 20), end=2000):
 
 
 TOPICS = "choose topics that have messages while the command is given"
-EACH = "make a step of each of its messages (sync_anchor /cmd"
+EACH = "make a step of each of its messages (/cmd as sync_anchor"
 # Why no row has a value: (format, settings, messages, what is said to help, with what it means, and what doesn't help).
 CAUSES = {
     "after the last frame": ("lerobot", {}, every(50, lambda t: t > 2000, end=3000), {TOPICS: None}, [{"downsample_hz": 200}]),
@@ -635,7 +635,7 @@ def test_messages_that_cannot_be_decoded_are_part_of_the_reason(tmp_path, format
 @pytest.mark.parametrize("numbers", ["NaN", "an empty list", "a list after the last step", "a list between two steps"])
 def test_text_is_a_value_of_an_rlds_action(tmp_path, numbers):
     """RLDS keeps it, also alone. Would catch: "the action would have only mode, width, without a value" of a mode in each step."""
-    kind = ("my_msgs/msg/Grip", "std_msgs/Header header\nstring mode\n" + ("float64 width\n" if numbers == "NaN" else "float64[] width\n")
+    kind = ("my_msgs/msg/Grip", "std_msgs/Header header\nstring child_frame_id\nstring mode\n" + ("float64 width\n" if numbers == "NaN" else "float64[] width\n")
             + HEADER.split("%s")[1])
 
     def bag(name, mode):
@@ -643,13 +643,15 @@ def test_text_is_a_value_of_an_rlds_action(tmp_path, numbers):
                  "a list between two steps": lambda t: [1.0] * (t % 500 == 250)}[numbers]
         return write_typed_bag(tmp_path / name, {"/obs": OBS, "/cmd": kind}, sorted(
             [(t * MS, "/obs", {"x": t}) for t in range(0, 2001, 20)]
-            + [(t * MS, "/cmd", {"header": stamp(t), "mode": mode, "width": width(t)}) for t in range(0, 2501, 50)], key=lambda m: m[0]))
+            + [(t * MS, "/cmd", {"header": stamp(t), "child_frame_id": "grip", "mode": mode, "width": width(t)}) for t in range(0, 2501, 50)], key=lambda m: m[0]))
 
     export(bag("said.mcap", "open"), tmp_path / "out", "rlds", downsample_hz=2)
     assert read_rlds(tmp_path / "out")[0]["steps"]["action/cmd__mode"] == ["open"] * 5
     with pytest.raises(NotAnActionError, match="isn't taken as the action"):
         export(bag("silent.mcap", ""), tmp_path / "no", "rlds", downsample_hz=2)
-    with pytest.raises(NotAnActionError, match="isn't taken as the action"):  # a frame has no text
+    said = {"NaN": "none of its 51 messages has a number that isn't NaN, and", "an empty list": r"its child_frame_id \(text\), mode \(text\) would",
+            "a list after the last step": "it has values from 2.05 to 2.50 s", "a list between two steps": "5 of its 51 messages have a value"}
+    with pytest.raises(NotAnActionError, match=said[numbers]):  # a frame has no text
         export(bag("frames.mcap", "open"), tmp_path / "no", "lerobot", downsample_hz=2)
 
 
@@ -670,6 +672,27 @@ def test_the_times_of_bags_that_overlap_are_not_held(tmp_path, monkeypatch):
     rows = EpisodeRows(Rows("rlds", anchor="/obs"), concatenate_bags(bags), ["/obs", "/cmd"], ["/cmd"])._times()
     assert [next(rows) - T0 for _ in range(4)] == [0, 10 * MS, 20 * MS, 30 * MS] and len(read) < 10
     assert sorted(rest := list(rows)) == rest and len(rest) == 6001 - 4
+
+
+@pytest.mark.parametrize("command", [False, True])
+def test_the_settings_of_a_version_are_those_of_a_new_one(anywhere, monkeypatch, command):
+    """Made by a version of Resurrector that didn't look. Would catch: "/cmd as sync_anchor" of an export that has no such setting."""
+    bag, index = record(anywhere / "b.mcap", lambda t: 3 if t % 500 == 250 else 0), anywhere / "index.db"
+    made(index)
+    with closing(DatasetManager(index)) as mgr, monkeypatch.context() as m:
+        m.setattr("resurrector.core.export.check_actions", lambda *_, **__: None)
+        mgr.create_version("ds", "1", [BagRef(str(bag))], topics=["/obs"], export_format="rlds", action_topics=["/cmd"],
+                           sync_config=SyncConfig("nearest"), downsample_hz=2)
+    with pytest.raises((NotAnActionError, RuntimeError)) as e:
+        if command:
+            run_cli("dataset", "export", "ds", "1", "-o", anywhere / "out", "--db", index)
+        else:
+            with closing(DatasetManager(index)) as mgr:
+                mgr.export_version("ds", "1", anywhere / "out")
+    of = " of a new version (`dataset add-version`)"
+    said = (f"(/cmd as --sync-anchor{of}, without --downsample{of})" if command
+            else "(/cmd as anchor of a new version, without downsample_hz of a new version)")
+    assert said in str(e.value), e.value
 
 
 def test_the_rate_of_a_lerobot_dataset_has_the_name_the_caller_knows(tmp_path):

@@ -242,6 +242,25 @@ def test_each_value_of_the_variable_counts_from_the_next_read(bags, tmp_path, mo
         assert by_python(bag, topic, None) == ["own"]
 
 
+@pytest.mark.parametrize("known_to", ["the bag", "Resurrector"])
+def test_what_else_happened_before_the_variable_changes(bags, tmp_path, monkeypatch, known_to):
+    """Would catch: the variable's decoder kept after a file failed that replaced it, and one that comes back."""
+    bag, topic, msg_type = bags[known_to]
+    built_in = by_python(bag, topic, None)
+    variable(monkeypatch, decoder(tmp_path / "mine.py", msg_type))
+    fails = decoder(tmp_path / "fails.py", msg_type, "fails")
+    fails.write_text(fails.read_text() + "raise RuntimeError('boom')\n")
+    with pytest.raises(ValueError, match="boom"):
+        resurrector.load_decoders(fails)
+    assert by_python(bag, topic, None) == ["mine"]
+    monkeypatch.setenv(custom_decoders.ENV_VAR, "")
+    assert by_python(bag, topic, None) == built_in
+    variable(monkeypatch, tmp_path / "mine.py")
+    assert unregister_decoder(msg_type)
+    monkeypatch.setenv(custom_decoders.ENV_VAR, "")
+    assert msg_type not in list_decoders()
+
+
 def test_each_folder_in_the_variable_counts_from_the_next_read(bags, tmp_path, monkeypatch):
     folders = {n: write_msg_folder(tmp_path / n) for n in "ab"}
     for n, folder in folders.items():

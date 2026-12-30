@@ -191,9 +191,9 @@ class EpisodeRows:
                 ways.append(f"raise the tolerance ({most:g} ms, set with {called('tolerance_ms')})")
             if within and rows.anchor != topic:
                 if works(anchor=topic):
-                    ways.append(f"make a step of each of its messages ({called('anchor')} {topic})")
+                    ways.append(f"make a step of each of its messages ({topic} as {called('anchor')})")
                 elif rows.hz and works(anchor=topic, hz=None):
-                    ways.append(f"make a step of each of its messages ({called('anchor')} {topic}, without {called('downsample_hz')})")
+                    ways.append(f"make a step of each of its messages ({topic} as {called('anchor')}, without {called('downsample_hz')})")
         if not within:
             ways.append("choose topics that have messages while the command is given")
         return ways
