@@ -80,7 +80,6 @@ class _Column:
     name: str
     key: str  # its place in the record: steps/observation/<name>
     file: str
-    action: str = ""  # the action topic it is of
     runs: list[list[tuple[str, int]]] = field(default_factory=list)  # per episode: (kind, rows), in order
     low: int = 0
     high: int = 0
@@ -127,7 +126,7 @@ class RldsWriter:
 
     def __init__(
         self, folder: Path, split: str = "train", *, task: str | None = None,
-        action_of: Callable[[str], str] = lambda column: "", called: str = "",
+        is_action: Callable[[str], bool] = lambda column: False, called: str = "",
     ) -> None:
         try:
             import tensorflow as tf
@@ -141,13 +140,11 @@ class RldsWriter:
         self._folder = folder
         self._split = split
         self._task = task
-        self._action_of = action_of
+        self._is_action = is_action
         self._called = f" of {called}" if called else ""  # which of the datasets of several topics it is
         self._work = folder / ".columns"
         self._columns: dict[str, _Column] = {}
         self._episodes: list[tuple[str, int]] = []  # (bag, steps)
-        self.acted: set[str] = set()  # the action topics with a value in a step of the last episode read
-        self.no_action: Exception | None = None  # what :meth:`finish` raises, unless another split has one
         self.failures: list = []
 
     @property
@@ -168,7 +165,6 @@ class RldsWriter:
         for column in self._columns.values():
             column.runs.append([])
         steps = least = 0
-        self.acted = set()
         for chunk in chunks:
             if not chunk.height:
                 continue
@@ -189,9 +185,8 @@ class RldsWriter:
         return steps
 
     def _new_column(self, name: str, steps: int) -> _Column:
-        topic = "" if name == "timestamp_ns" else self._action_of(name)
-        group = "action/" if topic else "observation/"
-        column = _Column(name, f"steps/{'' if name == 'timestamp_ns' else group}{name}", str(len(self._columns)), topic)
+        group = "action/" if self._is_action(name) else "observation/"
+        column = _Column(name, f"steps/{'' if name == 'timestamp_ns' else group}{name}", str(len(self._columns)))
         column.runs = [[(_MISSING, n)] for _, n in self._episodes] + [[]]
         if steps:
             column.add(_MISSING, steps)
@@ -201,9 +196,6 @@ class RldsWriter:
         """Append a chunk's values to the column's file. Returns the fewest
         bytes they can take in the record."""
         kind, values = _raw_values(series)
-        if column.action and column.action not in self.acted and kind != _MISSING and not (
-                kind.startswith("float") and np.isnan(values).all()):
-            self.acted.add(column.action)
         if kind == _MISSING and series is not None and column.empty is None:
             column.empty = _kind_of_text(series.dtype)
         seen = column.kinds - {_MISSING}
@@ -263,18 +255,12 @@ class RldsWriter:
     @staticmethod
     def match(splits: Sequence["RldsWriter"]) -> None:
         """Give the splits of one export the same columns and types."""
-        if not all(w.no_action for w in splits):
-            for writer in splits:
-                writer.no_action = None
         for writer in splits:
             writer.like([other for other in splits if other is not writer])
 
     def finish(self, description: str, metadata: Mapping[str, Any] = {}) -> None:
         """Write the shards and the two JSON files. ``metadata`` as in :func:`export_rlds`."""
         from resurrector.core.export import ExportColumnFailure
-
-        if self.no_action:
-            raise self.no_action
 
         dtypes: dict[str, str] = {}
         for column in self._columns.values():
@@ -628,7 +614,6 @@ def export_rlds(
     sync_boundary: str = "null",
     task: str | None = None,
     action_topics: Sequence[str] = (),
-    allow_any_action: bool = False,
     split: str = "train",
     metadata: Mapping[str, Any] = {},
     on_bag: Callable[[int, int, str], None] | None = None,
@@ -644,7 +629,6 @@ def export_rlds(
         folder: An existing, empty folder. It becomes the dataset when the
             topics are synced or there is only one; otherwise each topic,
             having its own times, becomes a dataset in a folder named after it.
-        allow_any_action: Don't raise when no step has a value of the action.
         split: The dataset's one split, named after the train/val/test
             folder it goes in.
         metadata: The ``description``, ``license`` and ``citation`` that
@@ -660,13 +644,11 @@ def export_rlds(
     Raises:
         EpisodeTooLargeError: A bag's rows don't fit in one record.
         EmptyExportError: No bag has a message on its topics.
-        NotAnActionError: No step of a synced dataset has a value of an action.
         ExportError: Some columns hold values no one type can store. Raised
             once that dataset is written without them.
     """
     from resurrector.core.exceptions import EmptyExportError
-    from resurrector.core.export import ExportError, episode_names, no_action_value, no_rows, synced_chunks, topic_chunks
-    from resurrector.core.rows_taken import Rows
+    from resurrector.core.export import ExportError, episode_names, no_rows, synced_chunks, topic_chunks
     from resurrector.core.sync import views_of
 
     topics = list(dict.fromkeys(t for _, chosen in bags for t in chosen))
@@ -675,14 +657,10 @@ def export_rlds(
     empty = set(range(len(bags)))
     called = episode_names(bags)
 
-    def write(
-        where: Path, tables: Iterable[tuple[int, Iterable[pl.DataFrame]]], action_of, of: str = "", actions: Sequence[str] = (),
-    ) -> bool:
+    def write(where: Path, tables: Iterable[tuple[int, Iterable[pl.DataFrame]]], is_action, of: str = "") -> bool:
         where.mkdir(exist_ok=True)
-        writer = RldsWriter(where, split, task=task, action_of=action_of, called="" if where == folder else where.name)
+        writer = RldsWriter(where, split, task=task, is_action=is_action, called="" if where == folder else where.name)
         names = []
-        acted: set[str] = set()
-        without: list[tuple[str, str, int]] = []  # (bag, action topic, its messages) of those no step has a value of
         tables = list(tables)  # each bag's chunks are read when its turn comes
         for i, (at, chunks) in enumerate(tables, 1):
             bag = called[at]
@@ -693,9 +671,6 @@ def export_rlds(
             if wrote:
                 names.append(bag)
                 empty.discard(at)
-                acted |= writer.acted
-                without += [(bag, t, n) for t in actions if t in bags[at][1] and t not in writer.acted
-                            and (n := bags[at][0][t].message_count)]
             elif len(bags) > 1:
                 anchor = no_rows(*bags[at], sync_anchor).anchor if sync else None
                 logger.warning("%s has no messages to export%s, so it has no episode.",
@@ -703,16 +678,8 @@ def export_rlds(
         if not names:
             shutil.rmtree(where)
             return False
-        if actions and not acted and not allow_any_action:
-            writer.no_action = no_action_value(bags, actions, "step")
 
         def finish() -> None:
-            for bag, topic, n in () if writer.no_action else without:
-                with naming(split=this, bag=bag if len(bags) > 1 else ""):
-                    logger.warning(
-                        "No step has a value of the action topic %s, though it has %s: none is close enough to a step (%s), "
-                        "or those that are have no data.", topic, "a message" if n == 1 else f"{n:,} messages",
-                        Rows("rlds", method=sync_method, tolerance_ms=sync_tolerance_ms).reach)
             with naming(split=this):
                 writer.finish(f"Recorded in {some(names)}. Exported with RosBag Resurrector.", metadata)
             if writer.failures:
@@ -726,7 +693,7 @@ def export_rlds(
 
     if len(topics) == 1:
         write(folder, ((i, topic_chunks(bf[topics[0]], downsample_hz)) for i, (bf, _) in enumerate(bags)),
-              lambda column: topics[0] if topics[0] in action_topics else "")
+              lambda column: topics[0] in action_topics)
     elif sync:
         columns = safe_names(topics)
 
@@ -753,17 +720,13 @@ def export_rlds(
                 for chunk in topic_chunks(bf[chosen[0]], downsample_hz)
             )
 
-        def action_of(column: str) -> str:
-            topic = topic_of_column(column, columns)
-            return topic if topic in action_topics else ""
-
-        write(folder, ((i, table(i, bf, chosen)) for i, (bf, chosen) in enumerate(bags)), action_of,
-              actions=[t for t in action_topics if t in topics])
+        write(folder, ((i, table(i, bf, chosen)) for i, (bf, chosen) in enumerate(bags)),
+              lambda column: topic_of_column(column, columns) in action_topics)
     else:
         for topic, folder_name in safe_names(topics, files=True).items():
             tables = ((i, topic_chunks(views_of(bf, chosen)[topic], downsample_hz))
                       for i, (bf, chosen) in enumerate(bags) if topic in chosen)
-            if not write(folder / folder_name, tables, lambda column: topic if topic in action_topics else "", f" on {topic}"):
+            if not write(folder / folder_name, tables, lambda column: topic in action_topics, f" on {topic}"):
                 logger.warning("Topic '%s' has no messages in the exported range; no dataset written for it", topic)
     if len(empty) == len(bags):
         errors = [no_rows(*bag, sync_anchor if sync else None) for bag in bags]

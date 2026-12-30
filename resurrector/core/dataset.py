@@ -741,7 +741,6 @@ class DatasetManager:
                 fps=int(config.get("downsample_hz") or DEFAULT_FPS),
                 task=task or metadata.get("description") or dataset_name,
                 action_topics=action_topics,
-                allow_any_action=config.get("allow_any_action") or False,
                 robot_type=metadata.get("robot_type") or None,
                 on_bag=on_bag,
             )
@@ -753,8 +752,7 @@ class DatasetManager:
 
             skipped = export_rlds(
                 episodes, output_path, sync=synced, task=task, action_topics=action_topics,
-                allow_any_action=config.get("allow_any_action") or False, metadata=metadata, on_bag=on_bag,
-                sync_boundary=_boundary(sync_cfg, episodes),
+                metadata=metadata, on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes),
                 on_anchor=lambda anchor, bag: used.anchors.update({bag: anchor}), **settings)
             about.update(used.as_listed())
             no_data = {i: why_empty(no_rows(*episodes[i], settings["sync_anchor"] if synced else None), *episodes[i])
@@ -1263,7 +1261,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
             logger.warning("%s", went_without(undecodable, names[ref["path"]]))
         episodes.append((bf, check_export(bf, topics, export_format, config.get("downsample_hz"),
                                           sync=sync_cfg is not None, anchor=anchor, action_topics=actions,
-                                          allow_any_action=True)))  # checked together once the selection is known
+                                          allow_any_action=None)))  # checked together once the selection is known
     return episodes
 
 

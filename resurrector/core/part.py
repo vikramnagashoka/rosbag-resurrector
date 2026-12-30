@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from typing import TypeVar
 
 _PART: ContextVar[tuple[str, str]] = ContextVar("resurrector_part", default=("", ""))
+_UNSAID: ContextVar[bool] = ContextVar("resurrector_unsaid", default=False)
 
 _T = TypeVar("_T")
 
@@ -47,6 +48,17 @@ def named(items: Iterable[_T], *, bag: str) -> Iterator[_T]:
         yield item
 
 
+@contextmanager
+def unsaid() -> Iterator[None]:
+    """In the block, a :func:`part_logger` logs nothing: it is a look at what
+    another read says."""
+    token = _UNSAID.set(True)
+    try:
+        yield
+    finally:
+        _UNSAID.reset(token)
+
+
 def here() -> str:
     """:func:`part_name` of the block's split or bag, to start an error with."""
     return part_name(*_PART.get())
@@ -59,13 +71,14 @@ def bag_here() -> str:
 
 class _NamesThePart(logging.Filter):
     """Puts the name before the text. ``unnamed`` keeps the text's format
-    string, by which :class:`resurrector.agent.tools._CoreWarnings` knows it."""
+    string, by which :class:`resurrector.agent.tools._CoreWarnings` knows it.
+    Drops it in an :func:`unsaid` block."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if name := here():
             record.unnamed = str(record.msg)
             record.msg, record.args = "%s%s", (name, record.getMessage())
-        return True
+        return not _UNSAID.get()
 
 
 _NAMES_THE_PART = _NamesThePart()

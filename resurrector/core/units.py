@@ -49,6 +49,19 @@ def settings_of_a_new_version() -> Iterator[None]:
         FLAGS.reset(token)
 
 
+@contextmanager
+def calling(**names: str) -> Iterator[None]:
+    """In the block, :func:`called` gives each of ``names`` the name that the
+    function run has for it: ``calling(tolerance_ms="sync_tolerance_ms")``.
+    A command's flag, or an outer block, comes first."""
+    flags = FLAGS.get()
+    token = FLAGS.set({**{name: flags.get(theirs) or theirs for name, theirs in names.items()}, **flags})
+    try:
+        yield
+    finally:
+        FLAGS.reset(token)
+
+
 def _limit_ns(value: float, scale: int, bound: Literal["min", "max"]) -> int:
     """First whole nanosecond inside a decimal limit.
 

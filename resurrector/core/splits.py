@@ -30,7 +30,7 @@ from resurrector.core.part import naming
 from resurrector.core.paths import check_name, user_path
 from resurrector.core.streaming import quietly
 from resurrector.core.topic_names import each_clash_once, safe_names
-from resurrector.core.units import number
+from resurrector.core.units import calling, number
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -83,6 +83,7 @@ def validate_split_ratios(split: dict[str, float]) -> dict[str, float]:
     return ratios
 
 
+@calling(tolerance_ms="sync_tolerance_ms")
 def split_export(
     bag_frame: "BagFrame",
     topics: list[str],
@@ -206,8 +207,7 @@ def split_export(
         if strategy == "time":
             manifest, skipped = _split_export_time(
                 bag_frame, topics, folder, split, windows, format=format, name=output.name, **aligned,
-                downsample_hz=downsample_hz, task=task, action_topics=action_topics, allow_any_action=allow_any_action,
-                about=about, used=used,
+                downsample_hz=downsample_hz, task=task, action_topics=action_topics, about=about, used=used,
             )
         else:
             manifest, skipped = _split_export_random(

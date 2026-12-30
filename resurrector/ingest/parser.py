@@ -1865,7 +1865,7 @@ class LeftOut:
         for name, (kind, what, then) in self._found.items():
             longest = self.longest.get(name, 0)
             if kind == "numbers" and f"{name}.0" in self.columns:
-                what = f"in the rows where it has more than {row_list_max(name)} numbers; up to {longest:,}"
+                what = f"in the messages where it has more than {row_list_max(name)} numbers; up to {longest:,}"
             elif kind == "numbers" and longest > then:
                 what = f"up to {longest:,} numbers"
             out[name] = (kind, what)

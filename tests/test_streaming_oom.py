@@ -841,6 +841,7 @@ def test_agent_tool_levels_off_after_the_first_chunk(joint_state_bags, tmp_path,
 _ACTION_CHECK_CHILD = """
 import json, resource, sys
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.exceptions import NotAnActionError
 from resurrector.core.export import check_actions
 from resurrector.core.rows_taken import Rows
 
@@ -852,19 +853,24 @@ path, topic, format, hz = sys.argv[1:]
 bag = BagFrame(path)
 next(bag[topic].iter_chunks(10))  # load the decoder
 before = peak_bytes()
-check_actions([(bag, bag.topic_names)], [topic], Rows(format, float(hz) or None, anchor="/obs"))
-print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag[topic]._find_left_out(False).complete}))
+refused = ""
+try:
+    check_actions([(bag, bag.topic_names)], [topic], Rows(format, float(hz) or None, anchor="/obs"))
+except NotAnActionError as e:
+    refused = str(e)
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag[topic]._find_left_out(False).complete, "refused": refused}))
 """
 
 
-def _action_check(bags, topic, format, hz):
+def _action_check(bags, topic, format, hz, refused=""):
     got = {}
     for label, bag in bags.items():
         proc = subprocess.run([sys.executable, "-c", _ACTION_CHECK_CHILD, str(bag), topic, format, str(hz)],
                               capture_output=True, text=True, timeout=600)
         assert proc.returncode == 0, proc.stderr[-2000:]
         got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert got["4x"]["whole"] and got["16x"]["whole"], got
+    for run in got.values():
+        assert refused in run["refused"] if refused else run["whole"] and not run["refused"], got
     assert got["16x"]["delta_mb"] < 60 and got["16x"]["delta_mb"] - got["4x"]["delta_mb"] < 20, got
 
 
@@ -877,7 +883,8 @@ def test_action_topic_check_bounded(joint_state_bags):
 
 @pytest.fixture(scope="session")
 def changing_command_bags(tmp_path_factory):
-    """/cmd with 7 numbers and then 6, 200K and 800K messages, and /obs with a tenth as many."""
+    """/cmd with 7 numbers, and 200 in its last message, 200K and 800K messages; /nan with as many, of NaN; and /obs with
+    a tenth as many, so the last row is before the 200 numbers."""
     from mcap.reader import make_reader
     from mcap.writer import Writer
 
@@ -885,9 +892,10 @@ def changing_command_bags(tmp_path_factory):
 
     root = tmp_path_factory.mktemp("oom_commands")
     one = write_typed_bag(root / "one.mcap", {"/obs": ("m/msg/Obs", "float64 x\n"), "/cmd": ("m/msg/Cmd", "float64[] q\n")},
-                          [(0, "/obs", {"x": 1.0}), (1, "/cmd", {"q": [1.0] * 7}), (2, "/cmd", {"q": [1.0] * 6})])
+                          [(0, "/obs", {"x": 1.0}), (1, "/cmd", {"q": [1.0] * 7}), (2, "/cmd", {"q": [1.0] * 200}),
+                           (3, "/cmd", {"q": [float("nan")]})])
     with open(one, "rb") as f:
-        (obs, obs_schema), (seven, cmd_schema), (six, _) = [(m.data, s) for s, _, m in make_reader(f).iter_messages()]
+        (obs, obs_schema), (seven, cmd_schema), (many, _), (nan, _) = [(m.data, s) for s, _, m in make_reader(f).iter_messages()]
     bags = {}
     for label, n in (("4x", 200_000), ("16x", 800_000)):
         bags[label] = root / f"{label}.mcap"
@@ -895,11 +903,12 @@ def changing_command_bags(tmp_path_factory):
             w = Writer(f)
             w.start(profile="ros2", library="resurrector-tests")
             of = {topic: w.register_channel(topic, "cdr", w.register_schema(s.name, s.encoding, s.data))
-                  for topic, s in (("/obs", obs_schema), ("/cmd", cmd_schema))}
+                  for topic, s in (("/obs", obs_schema), ("/cmd", cmd_schema), ("/nan", cmd_schema))}
             for i in range(n):
                 if i % 10 == 0:
                     w.add_message(of["/obs"], log_time=i * 10**6, publish_time=i * 10**6, data=obs)
-                w.add_message(of["/cmd"], log_time=i * 10**6, publish_time=i * 10**6, data=seven if i < n * 0.9 else six)
+                w.add_message(of["/cmd"], log_time=i * 10**6, publish_time=i * 10**6, data=seven if i < n - 1 else many)
+                w.add_message(of["/nan"], log_time=i * 10**6, publish_time=i * 10**6, data=nan)
             w.finish()
     yield bags
 
@@ -907,9 +916,16 @@ def changing_command_bags(tmp_path_factory):
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
 @pytest.mark.parametrize("format, hz", [("lerobot", 30), ("rlds", 0), ("rlds", 30)])
 def test_check_of_a_changing_action_bounded(changing_command_bags, format, hz):
-    """A command that changes length is checked over the messages that the
+    """A list that is once too long is looked for in the messages that the
     dataset's rows take. Would catch: their times, or the anchor's, kept."""
     _action_check(changing_command_bags, "/cmd", format, hz)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("format, hz", [("lerobot", 30), ("rlds", 0), ("rlds", 30)])
+def test_check_of_an_action_without_a_value_bounded(changing_command_bags, format, hz):
+    """Every row is looked at, and then every message for the reason. Would catch: the rows of the whole dataset kept."""
+    _action_check(changing_command_bags, "/nan", format, hz, refused="messages has a number that isn't NaN")
 
 
 @pytest.fixture(scope="session")

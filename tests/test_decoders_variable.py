@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -19,35 +20,36 @@ import resurrector
 from resurrector.agent import tools
 from resurrector.cli.main import app as cli
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.exceptions import DecodersStillLoadingError
 from resurrector.dashboard.api import app
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from resurrector.ingest import custom_decoders
-from resurrector.ingest.parser import _DECODER_REGISTRY, list_decoders, register_decoder, unregister_decoder
+from resurrector.ingest.parser import _DECODER_REGISTRY, described, list_decoders, register_decoder, unregister_decoder
 from tests.fixtures.typed_bag import write_typed_bag
 from tests.fixtures.undecodable_bag import GIZMO_TYPE, write_msg_folder, write_undecodable_bag
 
 N = "my_msgs/msg/N"
 IMU = "sensor_msgs/msg/Imu"
+AT_START = dict(_DECODER_REGISTRY)
 
 
 @pytest.fixture(autouse=True)
 def _own_decoders(tmp_path, monkeypatch):
-    kept = dict(_DECODER_REGISTRY)
     monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
     monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path.parent))
     monkeypatch.setenv("COLUMNS", "300")
     variable(monkeypatch)
     yield
-    custom_decoders._reset_for_tests()
-    _DECODER_REGISTRY.clear()
-    _DECODER_REGISTRY.update(kept)
+    variable(monkeypatch)
 
 
 def variable(monkeypatch, *paths) -> None:
     """As in a new process with the variable set to ``paths``."""
     monkeypatch.setenv(custom_decoders.ENV_VAR, os.pathsep.join(map(str, paths)))
     custom_decoders._reset_for_tests()
+    _DECODER_REGISTRY.clear()
+    _DECODER_REGISTRY.update(AT_START)
 
 
 def decoder(path: Path, msg_type: str, field: str = "mine", before: str = "") -> Path:
@@ -162,6 +164,14 @@ def test_a_folder_given_comes_before_the_variables(bags, tmp_path, monkeypatch):
     assert "x" in fields and "old_x" not in fields
 
 
+@pytest.mark.parametrize("variables, given", [("py", "folder"), ("folder", "py")])
+def test_a_python_decoder_comes_before_a_folder_wherever_each_is_named(bags, tmp_path, monkeypatch, variables, given):
+    """A .msg file is for a type nothing else decodes. README says so; it said that what is given always came first."""
+    paths = {"py": decoder(tmp_path / "mine.py", GIZMO_TYPE), "folder": write_msg_folder(tmp_path / "ws")}
+    variable(monkeypatch, paths[variables])
+    assert by_export(*bags["nothing"][:2], tmp_path / "out", "--decoders", paths[given]) == ["mine"]
+
+
 def test_another_process_gets_the_same_from_the_loaded_paths(bags, tmp_path, monkeypatch):
     """`bridge playback` starts one with these. Would catch: the variable's decoder replacing the option's there."""
     bag, topic, msg_type = bags["the bag"]
@@ -185,6 +195,54 @@ def test_several_paths_the_later_first(bags, tmp_path, monkeypatch):
     variable(monkeypatch, "a.py", write_msg_folder(tmp_path / "ws"), "", " b.py ")
     assert by_python(bag, topic, None) == ["b"]
     assert "x" in by_python(*bags["nothing"][:2], None)
+    variable(monkeypatch, "a.py", "b.py", "a.py")
+    assert by_python(bag, topic, None) == ["a"]
+
+
+def test_a_path_loaded_again_comes_last(bags, tmp_path, monkeypatch):
+    """In this process, and in one that loads the same paths in their order."""
+    bag, topic, msg_type = bags["the bag"]
+    a, b = decoder(tmp_path / "a.py", msg_type, "a"), decoder(tmp_path / "b.py", msg_type, "b")
+    for path in (a, b, a):
+        resurrector.load_decoders(path)
+    assert by_python(bag, topic, None) == ["a"]
+    assert custom_decoders.loaded_paths() == [b.resolve(), a.resolve()]
+
+
+@pytest.mark.parametrize("kind", ["py", "folder"])
+def test_a_variable_that_is_set_after_the_first_read(bags, tmp_path, monkeypatch, kind):
+    """In a notebook, with os.environ. Would catch: each later read refused, as though it weren't set."""
+    by_python(*bags["the bag"][:2], None)
+    with pytest.raises(resurrector.UndecodableTopicError):
+        by_python(*bags["nothing"][:2], None)
+    path = decoder(tmp_path / "mine.py", GIZMO_TYPE) if kind == "py" else write_msg_folder(tmp_path / "ws")
+    monkeypatch.setenv(custom_decoders.ENV_VAR, str(path))
+    assert ("mine" if kind == "py" else "x") in by_python(*bags["nothing"][:2], None)
+
+
+def test_a_variable_that_gets_one_more_path(bags, tmp_path, monkeypatch):
+    """Each file runs once, the later path counts, and what the program registers comes before both."""
+    bag, topic, msg_type = bags["the bag"]
+    ran = tmp_path / "ran.txt"
+    a, b, c = (decoder(tmp_path / f"{n}.py", msg_type, n, before=f"open({str(ran)!r}, 'a').write({n!r})") for n in "abc")
+    variable(monkeypatch, a)
+    assert by_python(bag, topic, None) == ["a"]
+    monkeypatch.setenv(custom_decoders.ENV_VAR, os.pathsep.join(map(str, (a, b))))
+    assert by_python(bag, topic, None) == by_python(bag, topic, None) == ["b"]
+    register_decoder(msg_type, lambda raw: {"own": 1.0})
+    monkeypatch.setenv(custom_decoders.ENV_VAR, os.pathsep.join(map(str, (a, b, c))))
+    assert by_python(bag, topic, None) == ["own"]
+    resurrector.load_decoders(b)
+    assert by_python(bag, topic, None) == ["b"] and ran.read_text() == "abcb"
+
+
+def test_what_a_server_is_given_is_loaded_once(bags, tmp_path, monkeypatch):
+    """`mcp --decoders` adds the path to the variable, for the commands it suggests."""
+    ran = tmp_path / "ran.txt"
+    mine = decoder(tmp_path / "mine.py", N, before=f"open({str(ran)!r}, 'a').write('x')")
+    resurrector.load_decoders(mine)
+    monkeypatch.setenv(custom_decoders.ENV_VAR, str(mine.resolve()))
+    assert by_python(*bags["the bag"][:2], None) == ["mine"] and ran.read_text() == "x"
 
 
 @pytest.mark.parametrize("entry, said", [("gone.py", "No such file or folder"), ("exits.py", "SystemExit while loading"),
@@ -208,12 +266,76 @@ def test_a_decoder_file_that_exits_does_not_end_the_command_with_success(bags, t
     assert r.exit_code == 1 and "SystemExit while loading" in " ".join(r.output.split())
 
 
-def test_a_file_that_prints_leaves_the_json_whole(bags, tmp_path):
+@pytest.mark.parametrize("args", [["info", "BAG", "--json", "-"], ["tool", "bag_summary", "--bag", "BAG"],
+                                  ["tool", "topic_stats", "--bag", "BAG", "--topic", "/n"]])
+def test_a_file_that_prints_leaves_the_json_whole(bags, tmp_path, args):
+    """Would catch: "hello" before the JSON of `resurrector tool`, which is all an agent reads."""
     env = {**os.environ, "RESURRECTOR_DECODERS": str(decoder(tmp_path / "says.py", N, before="print('hello')")),
            "PYTHONPATH": str(Path(resurrector.__file__).parents[1])}
-    r = subprocess.run([sys.executable, "-m", "resurrector.cli.main", "info", str(bags["the bag"][0]), "--json", "-"],
+    r = subprocess.run([sys.executable, "-m", "resurrector.cli.main", *(str(bags["the bag"][0]) if a == "BAG" else a for a in args)],
                        env=env, capture_output=True, text=True, timeout=60)
-    assert json.loads(r.stdout)["topics"], r.stderr
+    assert json.loads(r.stdout), r.stderr
+    assert r.stderr.count("hello") == 1
+
+
+def half(path: Path, msg_type: str) -> Path:
+    """A file that registers a decoder, removes another and then fails."""
+    decoder(path, msg_type)
+    path.write_text(path.read_text() + f"from resurrector import unregister_decoder\nunregister_decoder({IMU!r})\nraise RuntimeError('boom')\n")
+    return path
+
+
+@pytest.mark.parametrize("how", ["variable", "load_decoders"])
+def test_a_file_that_fails_half_way_changes_nothing(bags, tmp_path, monkeypatch, caplog, how):
+    """Would catch: "can't load half.py", and its decoder used all the same, with answers kept as those of no decoder."""
+    before, none = by_python(*bags["Resurrector"][:2], None), custom_decoders.definitions_fingerprint()
+    path = half(tmp_path / "half.py", N)
+    if how == "variable":
+        variable(monkeypatch, path)
+    else:
+        with pytest.raises(ValueError, match="RuntimeError while loading: boom"):
+            resurrector.load_decoders(path)
+    assert by_python(*bags["the bag"][:2], None) == ["x"]
+    assert by_python(*bags["Resurrector"][:2], None) == before
+    assert ("can't load" in caplog.text) == (how == "variable")
+    assert custom_decoders.definitions_fingerprint() == none and custom_decoders.loaded_paths() == []
+
+
+def test_a_file_that_reads_a_bag_and_registers_nothing(bags, tmp_path, monkeypatch):
+    """Would catch: the types of the variable's file returned as this one's."""
+    variable(monkeypatch, decoder(tmp_path / "theirs.py", N))
+    reads = tmp_path / "reads.py"
+    reads.write_text(f"from resurrector import BagFrame\nBagFrame({str(bags['the bag'][0])!r})['/n'].to_polars()\n")
+    with pytest.raises(ValueError, match="registered no decoder"):
+        resurrector.load_decoders(reads)
+
+
+def test_answers_are_kept_apart_for_each_set_of_decoders(bags, tmp_path, monkeypatch):
+    """The caches of the agent tools and the dashboard have this in their keys, before anything is read."""
+    seen = [custom_decoders.definitions_fingerprint()]
+    mine, ws = decoder(tmp_path / "mine.py", N), write_msg_folder(tmp_path / "ws")
+    for paths in ([mine], [mine, decoder(tmp_path / "more.py", GIZMO_TYPE)]):
+        variable(monkeypatch, *paths)
+        seen.append(custom_decoders.definitions_fingerprint())
+    variable(monkeypatch, ws)
+    custom_decoders.load_env_decoders()
+    seen.append(custom_decoders.definitions_fingerprint())
+    [text] = ws.rglob("Gizmo.msg")
+    text.write_text(text.read_text() + "float64 more\n")
+    seen.append(custom_decoders.definitions_fingerprint())
+    assert len(set(seen)) == 5
+    variable(monkeypatch, mine)
+    assert custom_decoders.definitions_fingerprint() == seen[1]
+
+
+def test_a_picture_that_the_variable_decodes_is_not_its_size_alone(tmp_path, monkeypatch):
+    """The first question asked of a topic. Would catch: "its pictures would be an observation" of a command."""
+    bag = generate_bag(tmp_path / "demo.mcap", BagConfig(duration_sec=0.5))
+    variable(monkeypatch)
+    assert described(BagFrame(bag)["/camera/rgb"]).alone
+    view = BagFrame(bag)["/camera/rgb"]
+    variable(monkeypatch, decoder(tmp_path / "mine.py", "sensor_msgs/msg/Image"))
+    assert not described(view).alone
 
 
 def test_a_decoder_that_is_removed_stays_removed(bags, tmp_path, monkeypatch):
@@ -238,8 +360,57 @@ def test_a_thread_waits_for_the_file_another_one_loads(bags, tmp_path, monkeypat
     assert got == [["mine"]] * 4
 
 
-def test_a_decoder_file_that_reads_a_bag_as_it_loads(bags, tmp_path, monkeypatch):
+def test_a_decoder_file_that_reads_a_bag_as_it_loads(bags, tmp_path, monkeypatch, caplog):
+    """Would catch: a file that loads itself, over and over."""
     bag, topic, msg_type = bags["the bag"]
-    reads = f"from resurrector import BagFrame\nassert BagFrame({str(bag)!r})[{topic!r}].to_polars().height == 20"
+    ran = tmp_path / "ran.txt"
+    reads = (f"open({str(ran)!r}, 'a').write('x')\nfrom resurrector import BagFrame\n"
+             f"assert BagFrame({str(bag)!r})[{topic!r}].to_polars().height == 20")
     variable(monkeypatch, decoder(tmp_path / "reads.py", msg_type, before=reads))
+    assert by_python(bag, topic, None) == ["mine"]
+    assert ran.read_text() == "x" and caplog.messages == []
+
+
+POOL = """
+from concurrent.futures import ThreadPoolExecutor
+from resurrector import BagFrame
+with ThreadPoolExecutor(2) as pool:
+    list(pool.map(lambda _: BagFrame({bag!r})[{topic!r}].to_polars(), range(6)))
+"""
+
+
+def test_a_decoder_file_that_reads_a_bag_in_threads_has_an_end(bags, tmp_path, monkeypatch, caplog):
+    """The threads wait for the file, and it for them. Would catch: a command that never ends, and says nothing."""
+    bag, topic, msg_type = bags["the bag"]
+    monkeypatch.setattr(custom_decoders, "_WAIT_SEC", 0.3)
+    pool = decoder(tmp_path / "pool.py", msg_type, before=POOL.format(bag=str(bag), topic=topic))
+    variable(monkeypatch, pool)
+    got = []
+    thread = threading.Thread(target=lambda: got.append(by_python(bag, topic, None)), daemon=True)
+    started = time.monotonic()
+    thread.start()
+    thread.join(20)
+    assert got == [["x"]] and time.monotonic() - started < 10  # only the first of the 6 waits
+    [said] = caplog.messages
+    assert "can't load" in said and "pool.py" in said and "in threads of its own never is" in said
+    variable(monkeypatch)
+    resurrector.load_decoders(pool)  # nothing waits for it
+    assert by_python(bag, topic, None) == ["mine"]
+
+
+def test_a_read_does_not_go_on_without_a_file_that_is_slow(bags, tmp_path, monkeypatch):
+    """Would catch: the bag's own fields for a request that came while the user's decoder loaded."""
+    bag, topic, msg_type = bags["the bag"]
+    monkeypatch.setattr(custom_decoders, "_WAIT_SEC", 0.2)
+    go = tmp_path / "go"
+    variable(monkeypatch, decoder(tmp_path / "slow.py", msg_type, before=(
+        f"import time, pathlib\nwhile not pathlib.Path({str(go)!r}).exists():\n    time.sleep(0.01)")))
+    first = threading.Thread(target=by_python, args=(bag, topic, None), daemon=True)
+    first.start()
+    while True not in custom_decoders._env_busy:
+        time.sleep(0.01)
+    with pytest.raises(DecodersStillLoadingError, match="The decoder files in RESURRECTOR_DECODERS have been loading for 0.2 seconds"):
+        by_python(bag, topic, None)
+    go.touch()
+    first.join(20)
     assert by_python(bag, topic, None) == ["mine"]

@@ -71,6 +71,7 @@ from resurrector.core.export_listing import some
 from resurrector.core.part import here, naming, part_logger
 from resurrector.core.streaming import concat_chunks, quietly
 from resurrector.core.topic_names import renamed, safe_names, topic_list
+from resurrector.core.units import calling
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame, TopicView
@@ -915,6 +916,7 @@ def _remove_empty_image_dirs(root: Path) -> None:
 
 # ------------------------------------------------------------------ public
 
+@calling(downsample_hz="fps")
 def export_lerobot(
     bags: Sequence["BagFrame"],
     topics: Sequence[str] | None,
@@ -1019,7 +1021,7 @@ def export_lerobot(
         result = write_lerobot(
             episodes, folder, name=root.name,
             fps=fps, task=task, action_topics=action_topics,
-            repo_id=repo_id, robot_type=robot_type, use_videos=use_videos, allow_any_action=allow_any_action,
+            repo_id=repo_id, robot_type=robot_type, use_videos=use_videos,
         )
         result.list_in(about)
         about["fields_left_out"] = left_out_of(episodes, "lerobot", about)
@@ -1066,9 +1068,8 @@ class LeRobotWriter:
         robot_type: str | None = None,
         use_videos: bool = True,
         split: str = "",
-        allow_any_action: bool = False,
     ):
-        from resurrector.core.export import check_fps, episode_names, no_action_value
+        from resurrector.core.export import check_fps, episode_names
 
         import_lerobot_dataset()
         self.root, self.name, self.fps, self.task, self.split = root, name, check_fps(fps), task, split
@@ -1135,10 +1136,6 @@ class LeRobotWriter:
             )
         self.camera_keys = _camera_keys(list(self.shapes))
         first = self.plans[0]
-        # The error for an action without a number in any frame, of this split and the others.
-        self._no_action = None if allow_any_action or not action_topics or any(
-            ep.action is not None and not np.isnan(ep.action).all() for ep in self.plans
-        ) else no_action_value(episodes, action_topics, "frame")
         self.result = LeRobotExportResult(
             path=root,
             episodes=len(self.plans),
@@ -1159,9 +1156,6 @@ class LeRobotWriter:
         """Give the splits of one export the same fields in the same order.
         :class:`EpisodeMismatchError` if they don't have the same ones."""
         first = splits[0]
-        if not all(w._no_action for w in splits):  # noqa: SLF001
-            for w in splits:
-                w._no_action = None  # noqa: SLF001
         _check_same_features([(w.split, w.contents[0][1]) for w in splits], splits=True)
         names = first.result.state_names, first.result.action_names
         for writer in splits[1:]:
@@ -1169,8 +1163,6 @@ class LeRobotWriter:
             writer.result.state_names, writer.result.action_names = names
 
     def write(self, on_bag: Callable[[int, int, str], None] | None = None) -> None:
-        if self._no_action:
-            raise self._no_action
         self.root.rmdir()  # LeRobot creates its own
         dataset = None
         first = self.plans[0]

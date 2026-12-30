@@ -100,7 +100,7 @@ from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
 from resurrector.core.topic_names import anchor_name, comma_note, not_synced, renamed, safe_names, topic_of_column
-from resurrector.core.units import NO_LIMIT, ms_to_ns, number, sec_to_ns
+from resurrector.core.units import NO_LIMIT, calling, ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import (
     SAID, add_bag_file, is_ros2_bag_directory, missing_note, recording_size, ros2_mcap_files,
@@ -3268,7 +3268,7 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     _preflight(bf, "decode", topics=chosen)
     partial = _partial_dir()
     try:
-        with _count_failures() as failures:
+        with _count_failures() as failures, calling(tolerance_ms="tolerance_ms"):
             bf.export(topics=topics, format=format, output=str(partial), preset=preset,
                       sync=None if sync is None else True,
                       **{f"sync_{name}": value for name, value in settings.items()},

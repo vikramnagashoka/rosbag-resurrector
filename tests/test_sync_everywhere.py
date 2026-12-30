@@ -128,7 +128,7 @@ def test_every_door_says_which_values_are_held(stops, tmp_path, caplog, toleranc
     r = client.post(f"/api/bags/{number}/export", params={
         "topics": "/a,/b", "sync": True, "sync_method": "sample_and_hold", "output_dir": str(tmp_path / "x"),
         **({} if tolerance is None else {"sync_tolerance_ms": tolerance})})
-    assert r.json()["notes"] == said, r.text
+    assert r.json()["notes"] == lines(50, 0, "sync_tolerance_ms"), r.text
     for call, args in (("sync_topics", {"method": "sample_and_hold", **asked}),
                        ("export", {"sync": {"method": "sample_and_hold", **asked}})):
         out = tools.call(call, {"bag": str(stops), "topics": BOTH, **args})

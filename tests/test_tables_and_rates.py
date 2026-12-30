@@ -106,7 +106,7 @@ class TestLists:
 
 LISTS = "float64[] data\nfloat64 x\n"
 ITEMS = "t/Item[] parts\nstring[] names\nfloat64 x\n" + "=" * 80 + "\nMSG: t/Item\nfloat64 q\n"
-PARTLY = "data (in the rows where it has more than 128 numbers; up to {})"
+PARTLY = "data (in the messages where it has more than 128 numbers; up to {})"
 
 
 def _later(n_of, kind="t/msg/L", definition=LISTS):

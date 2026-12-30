@@ -99,7 +99,7 @@ KINDS = {
     "128 numbers": ("my_msgs/msg/N", "float32[] q\n", lambda i: {"q": [i] * 128}, None),
     "129 numbers": ("my_msgs/msg/N", "float32[] q\n", lambda i: {"q": [i] * 129}, "its q (129 numbers) would be left out"),
     "joints, once 200 of them": (*MULTI, lambda i: {"layout": layout(3), "data": [i] * (200 if i == 9 else 3)},
-                                 "its data (in the rows where it has more than 128 numbers; up to 200) would be left out"),
+                                 "its data (in the messages where it has more than 128 numbers; up to 200) would be left out"),
     "camera": ("sensor_msgs/msg/Image", IMAGE, image, "its data (the pixels) would be left out"),
     "video": ("foxglove_msgs/msg/CompressedVideo", "uint32 sec\nuint8[] data\nstring format\n",
               lambda i: {"sec": i, "data": bytes(3000), "format": "h264"}, "its data (bytes) would be left out"),

@@ -1,33 +1,58 @@
-"""Which messages of a topic the rows of a LeRobot or RLDS dataset take.
+"""What the rows of a LeRobot or RLDS dataset hold of its action topics.
 
-LeRobot's frames end where the first topic does, and a synced table has a row
-for each message of its anchor, so a dataset can hold less of a topic than the
-recording. What is checked of the dataset is about the messages in it: one
-after the last frame can't spoil the action, and can't be the action either.
+LeRobot's frames end where the first topic does, a synced table has a row for
+each message of its anchor, and a low rate passes over messages, so a dataset
+can hold less of a topic than the recording. What is checked of its action is
+about what is in it: a message after the last frame can't spoil the action,
+and can't be the action either.
 
-The range is from the first message a row takes to the last. With fewer rows
-than messages some in between are in none; the writers, which have the rows,
-refuse an action without a value in any. Memory: one message time at a time.
+Whether a row has a value is asked of the code that makes the rows for the
+export (:func:`~resurrector.core.sync.iter_synchronize`,
+:func:`~resurrector.core.lerobot_export.asof_on_grid`), up to the first row
+that has one. The rows need only the times of the anchor, so its messages
+aren't decoded.
 """
 
 from __future__ import annotations
 
+import heapq
 import itertools
+import re
 from contextlib import closing
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
 
+import numpy as np
 import polars as pl
 
+from resurrector.core.bag_text import sec_text
+from resurrector.core.exceptions import (
+    DecodeFailedError, SyncOutOfOrderError, SyncSchemaDriftError, UnreadableBagError,
+)
+from resurrector.core.part import unsaid
 from resurrector.core.streaming import quietly
 from resurrector.core.units import called
-from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.parser import parse_bag, peeking
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame, TimeslicedBagFrame
 
-NONE_TAKEN = (1, 0)
+_PER_CHUNK = 1_000
 _TIMES_PER_CHUNK = 50_000
+_ROWS = "the rows"  # no topic can be called that
+
+# Numbers that are no command by themselves.
+_NO_COMMAND = re.compile(r"(^|[._])(stamp|timestamp)([._](s|secs?|seconds|ms|msecs?|us|usecs?|ns|nsecs?|nanosecs?|nanoseconds))?$"
+                         r"|^time(\.(secs?|nanosec|nsecs?))?$|(^|\.)layout\.data_offset$")
+
+
+def command_numbers(schema: pl.Schema) -> list[str]:
+    """The columns of a topic's table that can be a command: its numbers,
+    without times and the layout of an array."""
+    from resurrector.core.lerobot_export import numeric_columns
+
+    return [c for c in numeric_columns(schema) if not _NO_COMMAND.search(c)]
 
 
 @dataclass(frozen=True)
@@ -45,79 +70,208 @@ class Rows:
         return replace(self, anchor=anchor)
 
     @property
-    def reach(self) -> str:
-        """How a row of a synced table takes a message, for a message to the user."""
+    def name(self) -> str:
+        """What the dataset calls a row."""
+        return "frame" if self.format == "lerobot" else "step"
+
+    @property
+    def decided_by(self) -> str:
+        """The settings that decide which messages are in a row, for a message to the user."""
+        from resurrector.core.lerobot_export import DEFAULT_FPS
         from resurrector.core.sync import tolerance_used
 
-        most = tolerance_used(self.method, self.tolerance_ms)
-        return f"{self.method}, {most if isinstance(most, str) else f'{most:g} ms, set with ' + called('tolerance_ms')}"
+        hz = self.hz or (DEFAULT_FPS if self.format == "lerobot" else None)
+        said = [f"the rate ({hz:g} {self.name}s a second, set with {called('downsample_hz')})"] if hz else []
+        if self.format != "lerobot":
+            most = tolerance_used(self.method, self.tolerance_ms)
+            said.append(f"the tolerance ({most if isinstance(most, str) else f'{most:g} ms'}, set with {called('tolerance_ms')})")
+        return " or ".join(said)
 
-    def taken(
-        self, bag, topics: Sequence[str], action_topics: Sequence[str], topic: str, alike: bool = False,
-    ) -> tuple[int, int] | None:
+
+class EpisodeRows:
+    """The rows that ``rows`` makes of ``topics`` of ``bag``, a bag, a slice
+    of one or concatenated bags."""
+
+    def __init__(self, rows: Rows, bag, topics: Sequence[str], action_topics: Sequence[str]):
+        self.rows, self.bag, self.action_topics = rows, bag, action_topics
+        self.topics = [t for t in topics if t in bag and not getattr(bag[t], "undecodable_reason", None)]
+
+    def value_of(self, topic: str, text: bool = False) -> tuple[bool, list[str]]:
+        """Whether a row has a value of ``topic``: a number that isn't NaN, or
+        with ``text`` anything. If none has, also the columns that the rows
+        have of it. True when no row can be made: the export says why."""
+        from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD
+
+        try:
+            with unsaid(), peeking():
+                try:
+                    return self._value_in(self._columns_of(topic, "streaming"), text)
+                except (SyncOutOfOrderError, SyncSchemaDriftError):  # which the other engine takes
+                    if any(self.bag[t].message_count > LARGE_TOPIC_THRESHOLD for t in self.topics):
+                        raise
+                    return self._value_in(self._columns_of(topic, "eager"), text)
+        except (DecodeFailedError, UnreadableBagError, SyncOutOfOrderError, SyncSchemaDriftError):
+            return True, []
+
+    @staticmethod
+    def _value_in(chunks: Iterator[pl.DataFrame], text: bool) -> tuple[bool, list[str]]:
+        seen: dict[str, None] = {}
+        chunk = None
+        with closing(chunks):
+            for chunk in chunks:
+                if _has_value(chunk, text).any():
+                    return True, []
+                seen |= dict.fromkeys(c for c in chunk.columns if chunk[c].null_count() < chunk.height)
+        return chunk is None, list(seen)
+
+    def taken(self, topic: str) -> tuple[int, int] | None:
         """The times of the first and the last message of ``topic`` that is in
-        a row of ``bag``'s ``topics``: :data:`NONE_TAKEN` when none is, and
-        None for all of them, or when no row can be made.
-
-        ``alike`` says that each of its messages has what the others have, so
-        that only :data:`NONE_TAKEN` matters: that rarely takes any reading."""
-        lerobot = self.format == "lerobot"
-        if lerobot and alike:  # each frame has a value of every topic
-            return None
-        topics = [t for t in topics if t in bag and not getattr(bag[t], "undecodable_reason", None)]
-        ends = _frames(bag, topics, action_topics, self.hz) if lerobot else self._rows(bag, topics, exact=not alike)
-        _, first, last = _span(bag[topic])
-        if ends is None or first is None or alike and first <= ends[1] and last >= ends[0]:
-            return None
-        start, end = self._ends(_times(bag[topic]), *ends)
-        if start is None or end is None or end < start:
-            return NONE_TAKEN
-        return None if (start, end) == (first, last) else (start, end)
-
-    def _rows(self, bag, topics: Sequence[str], exact: bool) -> tuple[int, int] | None:
-        """The times of the first and the last row of the synced table."""
-        from resurrector.core.transforms import iter_downsample_temporal
-
-        anchor = self.anchor if self.anchor in topics else max(topics, key=lambda t: bag[t].message_count)
-        _, first, last = _span(bag[anchor])
-        if first is not None and self.hz and exact:
-            for chunk in iter_downsample_temporal(_in_chunks(_times(bag[anchor])), self.hz):
-                last = int(chunk["timestamp_ns"][-1])
-        return None if first is None else (first, last)
-
-    def _ends(self, times: Iterable[int], first: int, last: int) -> tuple[int | None, int | None]:
-        """The first and the last of the sorted ``times`` that the rows from
-        ``first`` to ``last`` take, as :mod:`resurrector.core.sync` matches them."""
+        a row, or None when none is."""
         from resurrector.core.sync import _tolerance_ns
 
-        before = after = until = beyond = None  # the times beside the first row, and beside the last
-        for t in times:
-            if t <= first:
-                before = t
-            elif after is None:
-                after = t
-            if t > last:
-                beyond = t
-                break
-            until = t
+        rows = self.rows
+        method, most = ("sample_and_hold", None) if rows.format == "lerobot" else (
+            rows.method, _tolerance_ns(rows.method, rows.tolerance_ms))
+        messages = heapq.merge(*(_times(v) for v in _views(self.bag[topic])))
+        return _ends(_taken(self._times(), messages, method, most, hold=rows.boundary == "hold"))
 
-        method, most = "sample_and_hold", None  # LeRobot's frames
-        if self.format != "lerobot":
-            method, most = self.method, _tolerance_ns(self.method, self.tolerance_ms)
+    def why_no_value(self, topic: str, text: bool = False) -> tuple[str, bool]:
+        """Why :meth:`value_of` found none, and whether messages that aren't in
+        a row have one."""
+        row, n, having = self.rows.name, 0, 0
+        times: list[int] = []
+        for chunk in quietly(self.bag[topic].iter_chunks(_PER_CHUNK)):
+            n += chunk.height
+            if (found := chunk.filter(_has_value(chunk, text))["timestamp_ns"]).len():
+                having += found.len()
+                times = [min([*times, found.min()]), max([*times, found.max()])]
+        what = "text" if text else "a number that isn't NaN"
+        if not having:
+            return f"its message doesn't have {what}" if n == 1 else f"none of its {n:,} messages has {what}", False
+        first, last = _ends(self._times()) or times
+        if times[1] < first or times[0] > last:
+            return f"it has values {self._at(*times)}, and the dataset's {row}s are {self._at(first, last)}", True
+        if having == n:
+            return f"no {row} takes {'its message' if n == 1 else f'any of its {n:,} messages'}", True
+        return (f"{having:,} of its {n:,} messages {'has a value' if having == 1 else 'have a value'}, and no {row} takes "
+                f"{'it' if having == 1 else 'one of those'}"), True
 
-        def near(a: int | None, b: int | None) -> bool:
-            return a is not None and b is not None and (most is None or b - a <= most)
+    def _at(self, first: int, last: int) -> str:
+        """The range in seconds from the recording's start, which ``--start`` and every report count from."""
+        start = min(parse_bag(v._bag_path).get_metadata().start_time_ns  # noqa: SLF001
+                    for t in self.topics for v in _views(self.bag[t]))
+        first, last = (sec_text((t - start) / 1e9) for t in (first, last))
+        return f"at {first} s" if first == last else f"from {first} to {last} s"
 
-        if method == "nearest":  # of two equally close, the later
-            start = before if near(before, first) and (after is None or first - before < after - first) else after
-            end = beyond if near(last, beyond) and (until is None or beyond - last <= last - until) else until
-        elif method == "sample_and_hold":
-            start, end = before if near(before, first) else after, until
+    @cached_property
+    def _anchor(self) -> str:
+        return self.rows.anchor if self.rows.anchor in self.topics else max(self.topics, key=lambda t: self.bag[t].message_count)
+
+    @cached_property
+    def _grid(self) -> np.ndarray:
+        """The times of a LeRobot episode's frames."""
+        from resurrector.core.lerobot_export import DEFAULT_FPS, TopicSpan, build_grid, cameras, episode_ends, numeric_columns
+
+        pictures = set(cameras(self.bag, self.topics, self.action_topics))
+        spans = []
+        for topic in self.topics:
+            count, first, last = _span(self.bag[topic])
+            if count:
+                with closing(quietly(self.bag[topic].iter_chunks(_PER_CHUNK))) as chunks:
+                    if topic in pictures or any(numeric_columns(c.schema) for c in chunks):
+                        spans.append(TopicSpan(topic, first, last, count))
+        if not spans:
+            return np.empty(0, dtype=np.int64)
+        late, early = episode_ends(spans)
+        return build_grid(late.first, early.last, int(self.rows.hz or DEFAULT_FPS))
+
+    def _times(self) -> Iterator[int]:
+        """The times of the rows, in order."""
+        from resurrector.core.transforms import iter_downsample_temporal
+
+        if self.rows.format == "lerobot":
+            return map(int, self._grid)
+        views = _views(self.bag[self._anchor])
+        times = itertools.chain.from_iterable(map(_times, views))
+        if self.rows.hz:
+            times = (t for chunk in iter_downsample_temporal(_in_chunks(times), self.rows.hz) for t in chunk["timestamp_ns"].to_list())
+        spans = [_span(v)[1:] for v in views if v.message_count]
+        in_order = all(before[1] <= after[0] for before, after in zip(spans, spans[1:]))
+        return times if in_order else iter(sorted(times))  # bags can overlap, or be given in another order
+
+    def _columns_of(self, topic: str, engine: str) -> Iterator[pl.DataFrame]:
+        """The columns of ``topic`` in the rows, from the code that makes them for the export."""
+        from resurrector.core.lerobot_export import asof_on_grid
+        from resurrector.core.sync import iter_synchronize
+        from resurrector.core.topic_names import safe_names
+        from resurrector.core.transforms import iter_downsample_temporal
+
+        view, rows = self.bag[topic], self.rows
+        if rows.format == "lerobot":
+            # The first frames alone, before all of them: the first has a value in nearly every recording.
+            for grid in (self._grid[:_PER_CHUNK], self._grid)[self._grid.size <= _PER_CHUNK:]:
+                if grid.size:
+                    with closing(view.iter_chunks(_PER_CHUNK)) as chunks:
+                        until = itertools.takewhile(lambda c, end=grid[-1]: c["timestamp_ns"][0] <= end, chunks)
+                        yield asof_on_grid(until, grid, None).drop("timestamp_ns")
+            return
+        before = ""
+        if topic == self._anchor:
+            chunks = view.iter_chunks(_PER_CHUNK)
         else:
-            hold = self.boundary == "hold"  # a row before a topic's first message, or after its last, takes that one
-            start = before if before == first or near(before, after) or hold and after is None and near(before, first) else after
-            end = beyond if until != last and near(until, beyond) or hold and until is None and near(last, beyond) else until
-        return start, end
+            before = f"{safe_names([_ROWS, topic])[topic]}__"
+            chunks = iter_synchronize(
+                {_ROWS: _Times(self.bag[self._anchor]), topic: view}, method=rows.method, tolerance_ms=rows.tolerance_ms,
+                anchor=_ROWS, boundary=rows.boundary, engine=engine, chunk_size=_PER_CHUNK, late_columns="add")
+        for chunk in iter_downsample_temporal(chunks, rows.hz) if rows.hz else chunks:
+            yield chunk.drop("timestamp_ns").rename(lambda c: c[len(before):])
+
+
+class _Times:
+    """The message times of a topic, in place of it as the anchor of a sync."""
+
+    def __init__(self, view):
+        self._view, self.name, self.message_count = view, _ROWS, view.message_count
+
+    def iter_chunks(self, chunk_size: int = 0) -> Iterator[pl.DataFrame]:
+        return _in_chunks(itertools.chain.from_iterable(map(_times, _views(self._view))))
+
+    def to_polars(self, force: bool = False) -> pl.DataFrame:
+        return pl.concat(self.iter_chunks())
+
+
+def _has_value(chunk: pl.DataFrame, text: bool) -> pl.Series:
+    """Which rows have a number that isn't NaN and can be a command, or with ``text`` anything."""
+    columns = [c for c in chunk.columns if c != "timestamp_ns"] if text else command_numbers(chunk.schema)
+    if not columns:
+        return pl.repeat(False, chunk.height, dtype=pl.Boolean, eager=True)
+    return chunk.select(pl.any_horizontal(*(
+        pl.col(c).is_not_nan().fill_null(False) if chunk[c].dtype.is_float() else pl.col(c).is_not_null() for c in columns
+    )).alias("value"))["value"]
+
+
+def _taken(rows: Iterable[int], messages: Iterable[int], method: str, most: int | None, hold: bool) -> Iterator[int]:
+    """The times of the messages that rows at ``rows`` take, both in order, as
+    :mod:`resurrector.core.sync` matches them within ``most`` nanoseconds.
+    ``hold`` is ``boundary="hold"`` of ``interpolate``: a row before the first
+    message, or after the last, takes that one."""
+    messages = iter(messages)
+    before, after = None, next(messages, None)
+    for row in rows:
+        while after is not None and after <= row:
+            before, after = after, next(messages, None)
+        beside = [t for t in (before, after) if t is not None]
+        if before == row or not beside:
+            beside = beside[:1]
+        elif method == "nearest":  # of two equally close, the later
+            beside = [min(reversed(beside), key=lambda t: abs(t - row))]
+        elif method == "sample_and_hold":
+            beside = [before] if before is not None else []
+        elif len(beside) == 1 and not hold:
+            beside = []
+        reach = beside[1] - beside[0] if len(beside) == 2 else abs(beside[0] - row) if beside else 0
+        if most is None or reach <= most:
+            yield from beside
 
 
 def between(bag: "BagFrame", start: int, end: int) -> "TimeslicedBagFrame":
@@ -129,26 +283,13 @@ def between(bag: "BagFrame", start: int, end: int) -> "TimeslicedBagFrame":
     return part
 
 
-def _frames(
-    bag: "BagFrame", topics: Sequence[str], action_topics: Sequence[str], fps: float | None,
-) -> tuple[int, int] | None:
-    """The times of an episode's first and last frame."""
-    from resurrector.core.lerobot_export import DEFAULT_FPS, TopicSpan, build_grid, cameras, episode_ends, numeric_columns
-
-    pictures = set(cameras(bag, topics, action_topics))
-    spans = []
-    for topic in topics:
-        count, first, last = _span(bag[topic])
-        if first is None:
-            continue
-        with closing(quietly(bag[topic].iter_chunks(1000))) as chunks:
-            if topic in pictures or any(numeric_columns(c.schema) for c in chunks):
-                spans.append(TopicSpan(topic, first, last, count))
-    if not spans:
-        return None
-    late, early = episode_ends(spans)
-    grid = build_grid(late.first, early.last, int(fps or DEFAULT_FPS))
-    return (int(grid[0]), int(grid[-1])) if len(grid) else None
+def _ends(times: Iterable[int]) -> tuple[int, int] | None:
+    """The first and the last of ``times``."""
+    first = last = None
+    for t in times:
+        first = t if first is None else min(first, t)
+        last = t if last is None else max(last, t)
+    return None if first is None else (first, last)
 
 
 def _views(view) -> list:
@@ -156,26 +297,19 @@ def _views(view) -> list:
 
 
 def _span(view) -> tuple[int, int | None, int | None]:
-    """How many messages a topic has, and the times of the first and the last."""
+    """How many messages a topic of one bag has, and the times of the first and the last."""
     from resurrector.core.bag_frame import _count_window
 
-    infos = []
-    for v in _views(view):
-        info = v._info  # noqa: SLF001
-        if info.message_count and (info.first_time_ns is None or info.last_time_ns is None):
-            info = _count_window(parse_bag(v._bag_path), [info], v._start_time_ns, v._end_time_ns)[info.name]  # noqa: SLF001
-        if info.message_count:
-            infos.append(info)
-    if not infos:
-        return 0, None, None
-    return (sum(i.message_count for i in infos), min(i.first_time_ns for i in infos), max(i.last_time_ns for i in infos))
+    info = view._info  # noqa: SLF001
+    if info.message_count and (info.first_time_ns is None or info.last_time_ns is None):
+        info = _count_window(parse_bag(view._bag_path), [info], view._start_time_ns, view._end_time_ns)[info.name]  # noqa: SLF001
+    return info.message_count, info.first_time_ns, info.last_time_ns
 
 
 def _times(view) -> Iterator[int]:
-    """The times of a topic's messages, from their headers."""
-    for v in _views(view):
-        for _, t, _ in parse_bag(v._bag_path).iter_sizes([v.name], v._start_time_ns, v._end_time_ns):  # noqa: SLF001
-            yield t
+    """The times of a topic's messages in one bag, from their headers."""
+    for _, t, _ in parse_bag(view._bag_path).iter_sizes([view.name], view._start_time_ns, view._end_time_ns):  # noqa: SLF001
+        yield t
 
 
 def _in_chunks(times: Iterator[int]) -> Iterator[pl.DataFrame]:
