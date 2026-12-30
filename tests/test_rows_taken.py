@@ -98,6 +98,26 @@ def test_exactly_on_the_first_and_the_last_row(tmp_path, format, obs, at, taken)
         export(bag, tmp_path / "out", format)
 
 
+def test_of_two_messages_as_close_to_the_last_row_the_later_is_taken(tmp_path):
+    """/obs stops at 2000 ms, between /cmd's messages of 1980 and 2020 ms."""
+    def bag(at):
+        return record(tmp_path / f"{at}.mcap", lambda t: 200 if t == at else 3, cmd=(20, 3000), step=40)
+
+    with pytest.raises(NotAnActionError, match="up to 200"):
+        export(bag(2020), tmp_path / "out", "rlds")
+    export(bag(2060), tmp_path / "out", "rlds")
+
+
+def test_a_topic_without_numbers_does_not_end_the_frames(tmp_path):
+    """Would catch: the 200 numbers at 1500 ms taken for a message after the last frame."""
+    msgs = [(t * MS, "/obs", {"x": t}) for t in range(0, 2001, 20)] + [(t * MS, "/note", {"text": "a"}) for t in range(0, 1001, 100)]
+    msgs += [(t * MS, "/cmd", {"q": [1.0] * (200 if t == 1500 else 3)}) for t in range(0, 2001, 50)]
+    bag = write_typed_bag(tmp_path / "b.mcap", {"/obs": OBS, "/note": ("my_msgs/msg/Note", "string text\n"), "/cmd": CMD},
+                          sorted(msgs, key=lambda m: m[0]))
+    with pytest.raises(NotAnActionError, match="up to 200"):
+        BagFrame(bag).export(["/obs", "/note"], "lerobot", output=tmp_path / "out", action_topics=["/cmd"])
+
+
 def test_the_message_the_first_frame_holds_is_in_it(tmp_path):
     """/obs starts at 1010 ms, so the first frame holds /cmd's message of 1000 ms, and a row takes the nearest."""
     bag = record(tmp_path / "b.mcap", lambda t: 200 if t == 1000 else 3, (1010, 3000))
@@ -148,6 +168,21 @@ def test_the_writers_refuse_an_action_that_no_row_has(tmp_path, fake_lerobot, fo
         export(once, tmp_path / "once", format, **settings)
         train, val = (read_rlds(tmp_path / "once" / s)[0]["steps"]["action/cmd__q.0"] for s in ("train", "val"))
         assert [v for v in train if v == v] == [500.0] and all(v != v for v in val)
+
+
+@FORMATS
+def test_an_action_of_nothing_but_nan(tmp_path, format):
+    """Would catch: a dataset whose action is NaN throughout; and one refused for a split like that beside a good one."""
+    def bag(last):
+        msgs = [(t * MS, "/obs", {"x": t}) for t in range(0, 3001, 20)]
+        msgs += [(t * MS, "/cmd", {"q": [1.0 if t < last else math.nan]}) for t in range(0, 3001, 50)]
+        return write_typed_bag(tmp_path / f"{last}.mcap", {"/obs": OBS, "/cmd": CMD}, sorted(msgs, key=lambda m: m[0]))
+
+    for split in (None, {"train": 0.5, "val": 0.5}):
+        with pytest.raises(NotAnActionError, match=f"no {'frame' if format == 'lerobot' else 'step'} has a value of it"):
+            export(bag(0), tmp_path / "no", format, split=split)
+    assert not (tmp_path / "no").exists()
+    export(bag(1500), tmp_path / "out", format, split={"train": 0.5, "val": 0.5})
 
 
 @FORMATS
@@ -207,8 +242,8 @@ def test_the_range_is_that_of_the_rows_the_exporters_make(tmp_path, seed):
             [(t * MS, "/obs", {"x": 0}) for t in obs] + [(t * MS, "/cmd", {"x": i}) for i, t in enumerate(cmd)], key=lambda m: m[0])))
         if k % 3:
             rows = Rows("rlds", rng.choice([None, 7, 30]), rng.choice(["nearest", "sample_and_hold", "interpolate"]),
-                        rng.choice([None, 0, 5, 7.5, 20, 100]), "/obs")
-            table = pl.concat(synced_chunks(bag, ["/obs", "/cmd"], rows.method, rows.hz, rows.tolerance_ms, rows.anchor),
+                        rng.choice([None, 0, 5, 7.5, 20, 100]), "/obs", rng.choice(["null", "hold"]))
+            table = pl.concat(synced_chunks(bag, ["/obs", "/cmd"], rows.method, rows.hz, rows.tolerance_ms, rows.anchor, rows.boundary),
                               how="diagonal_relaxed")
             values = table["cmd__x"].to_list()
         else:

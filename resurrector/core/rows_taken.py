@@ -62,7 +62,7 @@ class Rows:
         ``alike`` says that each of its messages has what the others have, so
         that only :data:`NONE_TAKEN` matters: that rarely takes any reading."""
         lerobot = self.format == "lerobot"
-        if lerobot and alike or self.boundary == "hold":  # each frame has a value of every topic
+        if lerobot and alike:  # each frame has a value of every topic
             return None
         topics = [t for t in topics if t in bag and not getattr(bag[t], "undecodable_reason", None)]
         ends = _frames(bag, topics, action_topics, self.hz) if lerobot else self._rows(bag, topics, exact=not alike)
@@ -114,8 +114,9 @@ class Rows:
         elif method == "sample_and_hold":
             start, end = before if near(before, first) else after, until
         else:
-            start = before if before == first or near(before, after) else after
-            end = beyond if until != last and near(until, beyond) else until
+            hold = self.boundary == "hold"  # a row before a topic's first message, or after its last, takes that one
+            start = before if before == first or near(before, after) or hold and after is None and near(before, first) else after
+            end = beyond if until != last and near(until, beyond) or hold and until is None and near(last, beyond) else until
         return start, end
 
 
