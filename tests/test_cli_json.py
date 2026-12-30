@@ -509,12 +509,6 @@ def test_tool_flag_given_once_is_a_list_of_one(bags):
     assert r.exit_code == 0, r.stdout
 
 
-def test_tool_null_list_flag_stays_null(bags):
-    # `--topics null` is "no topics given", not a list holding null.
-    r = run("tool", "health_check", "--bag", bags["a"], "--topics", "null")
-    assert r.exit_code == 0, r.stdout
-
-
 def test_tool_flags_with_an_equals_sign_keep_the_value(bags, tmp_path):
     # Would catch: `--bag=my-run.mcap` looking for my_run.mcap, and
     # `--start=-1` refused as "not a number", because the dashes of the
@@ -523,8 +517,9 @@ def test_tool_flags_with_an_equals_sign_keep_the_value(bags, tmp_path):
     shutil.copy(bags["a"], bag)
     r = run("tool", "bag_summary", f"--bag={bag}")
     assert r.exit_code == 0, r.stdout
+    from resurrector.agent.tools import REGISTRY
     from resurrector.cli.main import _parse_tool_args
-    assert _parse_tool_args(["--max-points=5", "--start=-1", "--topic=/a-b"]) == {
+    assert _parse_tool_args(["--max-points=5", "--start=-1", "--topic=/a-b"], REGISTRY["read_series"].fn) == {
         "max_points": 5, "start": -1, "topic": "/a-b"}
 
 
@@ -538,7 +533,6 @@ def test_tool_text_that_looks_like_a_number_stays_text(bags, tmp_path):
     fn = REGISTRY["find_bags"].fn
     assert _parse_tool_args(["--path", "2026", "--query", "true", "--limit", "3"], fn) == {
         "path": "2026", "query": "true", "limit": 3}
-    assert _parse_tool_args(["--path", "null"], fn) == {"path": None}
     r = run("tool", "read_series", "--bag", bags["a"], "--topic", "/imu/data", "--fields", "1")
     assert "valid string" not in r.stdout
 
@@ -564,7 +558,7 @@ def test_benchmark_update_baseline_still_prints_json(bags, tmp_path):
 
 
 def test_tool_args_json_keeps_mcp_types(bags):
-    # --args is the MCP payload verbatim: a string where a list goes is still an error.
+    # As over MCP, one name where a list goes is an error. Only a flag given once is a list of one.
     r = run("tool", "read_series", "--args", json.dumps({"bag": str(bags["a"]), "topic": "/imu/data",
                                                          "fields": "linear_acceleration.x"}))
     assert r.exit_code == 1

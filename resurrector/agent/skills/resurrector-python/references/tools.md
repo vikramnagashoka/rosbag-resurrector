@@ -1,13 +1,13 @@
 # Resurrector tools reference
 
-Generated from the tool registry of resurrector 0.9.0 by `scripts/gen_agent_docs.py`. Don't edit it by hand.
+Generated from the tool registry of resurrector 0.10.0 by `scripts/gen_agent_docs.py`. Don't edit it by hand.
 
 The same 13 tools run over MCP (`resurrector mcp`) and in a shell (`resurrector tool NAME`), with the same JSON results.
 
 ## Calling from a shell
 
-- `resurrector tool NAME --arg value ...`: each flag is an argument name (`-` or `_`). Values parse as JSON when they can (numbers, `true`/`false`, `null`, lists), else as text. Repeat a flag for a list. A list flag given once is a list of one. `--contract null` names a file.
-- `resurrector tool NAME --args '{"arg": value}'`: all arguments as one JSON object, exactly what an MCP call sends. Give each key once. Omit `contract` to run without one.
+- `resurrector tool NAME --arg value ...`: each flag is an argument name (`-` or `_`). The value is read as the type the argument takes: a number, `true`/`false`, a JSON list or object, or the text as typed, with no quotes of its own. Repeat a flag for a list. A list flag given once is a list of one. For the default leave the flag out: `null` is read as a word.
+- `resurrector tool NAME --args '{"arg": value}'`: all arguments as one JSON object, exactly what an MCP call sends. Give each key once. Use nonempty arrays for topics and fields. An omitted optional argument or JSON `null` selects its default. Check required inputs first. For example, `{"contract":null}` runs without a contract.
 - `--out DIR`: the output folder for tools that write files (default `./resurrector_out`).
 - Discover names with `resurrector tool --list`. For a JSON Schema and usage notes read `inputSchema` and `description` from `resurrector tool NAME --describe`.
 - Exit code 0 is a result, 1 a tool error, 2 a bug in Resurrector (`internal_error`).

@@ -49,7 +49,7 @@ import time
 import traceback
 import unicodedata
 from pathlib import Path
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -609,7 +609,7 @@ def _server_class():
                 try:
                     arguments = tools.given(spec, arguments)
                 except tools.ToolError as e:
-                    return _error_result(e.code, e.message, f"The {name} tool's input schema lists its arguments.")
+                    return _error_result(e.code, e.message, f"{e.hint} The {name} tool's input schema lists its arguments.")
             state = {"asked": False, "started": False}
             token = _CALL_STATE.set(state)
             started = time.monotonic()
@@ -863,17 +863,7 @@ def build_server(out_dir: str | None = None, skills_dir: Path = SKILLS_DIR):
 
     class ToolMetadata(FuncMetadata):
         def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
-            # Keep support for hosts that stringify arrays and objects. Never
-            # turn a string into null (e.g. run_qc would skip a contract named
-            # "null"), or reinterpret a valid text argument as a container.
-            parsed = super().pre_parse_json(data)
-            for key, value in data.items():
-                if not isinstance(value, str):
-                    continue
-                annotation = self.arg_model.model_fields[key].annotation
-                if parsed[key] is None or annotation is str or str in get_args(annotation):
-                    parsed[key] = value
-            return parsed
+            return data  # tools.given has read the text. The SDK's own reading turns "null" into None.
 
     ctx = tools.make_context(out_dir, surface="mcp")
     server = _server_class()(

@@ -61,8 +61,10 @@ If the command or tools are missing, stop and ask the user to upgrade.
    record at least one message (`no_messages` otherwise); with a `min`, a
    topic that recorded 0 or 1 message fails (`rate_low`). Only `version`,
    `topics`, `tf_frames`, `type`, `rate_hz`, `min` and `max` are read; any
-   other key is refused, so a misspelled rule can't pass silently. Start a
-   key with `_` for a note (`"_why": "camera feeds the grasp planner"`).
+   other key is refused, so a misspelled rule can't pass silently. Give
+   each topic and each rate limit once. Duplicate keys in JSON or YAML
+   invalidate the contract. Start a key with `_` for a note
+   (`"_why": "camera feeds the grasp planner"`).
 4. **Try it locally.**
    `resurrector contract check good.mcap -c contract.json --fail-on-violation --json -`
    must print `"passed": true` and exit 0. Exit 1 is a violation; exit 2

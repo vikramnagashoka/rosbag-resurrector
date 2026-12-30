@@ -54,9 +54,12 @@ import sys
 import threading
 import time
 import traceback
+import types
+import typing
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -97,7 +100,7 @@ from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
 from resurrector.core.topic_names import anchor_name, comma_note, not_synced, renamed, safe_names, topic_of_column
-from resurrector.core.units import ms_to_ns, number, sec_to_ns
+from resurrector.core.units import NO_LIMIT, ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import (
     SAID, add_bag_file, is_ros2_bag_directory, missing_note, recording_size, ros2_mcap_files,
@@ -172,6 +175,21 @@ UNDECODABLE_CHOICES = ["load_definitions", "health_only", "stop"]
 UNDECODABLE_CAP = 50
 
 
+def _json_argument(value: Any, name: str = "") -> Any:
+    """Keep retries and logs valid JSON, even when recording rejected arguments.
+
+    MCP serializes infinity as null, which would reset an unlimited tolerance
+    to the method's default on retry. An export can nest that limit in sync.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return NO_LIMIT if name == "tolerance_ms" and value == math.inf else str(value)
+    if isinstance(value, dict):
+        return {k: _json_argument(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_argument(v) for v in value]
+    return value
+
+
 def _undecodable_follow_up(name: str, args: dict[str, Any], topics: list[UndecodableTopic],
                            selected: list[str] | None = None) -> dict[str, Any]:
     """The exact call behind each choice of an ``undecodable_topics`` error.
@@ -185,6 +203,7 @@ def _undecodable_follow_up(name: str, args: dict[str, Any], topics: list[Undecod
     ``selected`` is the call's topic selection when the caller knows it
     (export's default is every topic).
     """
+    args = _json_argument(args)
     bag = args.get("bag")
     follow: dict[str, Any] = {
         "load_definitions": {"tool": "load_definitions", "args": {"path": "<folder of .msg files>"},
@@ -790,20 +809,99 @@ class CoreNotes(_CoreWarnings):
         ]
 
 
+def param_types(fn: Callable) -> dict[str, tuple]:
+    """The types each of ``fn``'s parameters takes: ``list[str] | None`` is two."""
+    return {
+        name: typing.get_args(tp) if typing.get_origin(tp) in (typing.Union, types.UnionType) else (tp,)
+        for name, tp in typing.get_type_hints(fn).items() if name != "return"
+    }
+
+
+def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object's pairs as a dict. A repeated key would silently replace a setting, even inside sync."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Repeated argument {key!r}")
+        result[key] = value
+    return result
+
+
+def from_text(accepts: tuple, text: str) -> Any:
+    """What ``text`` means for a parameter that takes the types ``accepts``: the number, true/false, list
+    or object it spells where the parameter takes one, else the text as it came.
+
+    So ``null``, ``2026`` and ``[1]`` can name a folder, and ``null`` is never "not given": read that way,
+    a ``topics`` of ``null`` exported every topic. A command-line flag is always text, and some MCP hosts
+    send lists and objects as text.
+    """
+    import pydantic
+
+    kinds = {typing.get_origin(t) or t for t in accepts} & {int, float, bool, list, dict}
+    if not kinds:
+        return text
+    try:
+        if bool in kinds:
+            return pydantic.TypeAdapter(bool).validate_python(text)  # also yes, no, 1 and 0
+        value = json.loads(text, object_pairs_hook=unique_keys)
+    except (pydantic.ValidationError, json.JSONDecodeError, RecursionError):
+        return text
+    if int in kinds and isinstance(value, float) and value.is_integer():
+        # A float can round a fraction to a whole page offset, or a large offset to a
+        # different one. Only expand a decimal exponent when the float is finite.
+        try:
+            exact = Decimal(text)
+        except InvalidOperation:
+            return text
+        return int(exact) if exact == exact.to_integral_value() else text
+    if type(value) in (int, float):
+        return value if kinds & {int, float} else text
+    return value if type(value) in kinds else text
+
+
 def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
-    """``args`` without the nulls that stand for an argument's default, which many hosts send for each one
-    they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed.
-    So is ``true`` for a number, which pydantic reads as 1."""
+    """``args`` as the tool takes them: text read by :func:`from_text`, and without the nulls that stand for
+    an argument's default, which many hosts send for each one they leave out.
+
+    Refused, because the tool would run on something else: an empty text (``run_qc`` with ``contract=""``
+    checked no contract, and passed), empty selections (even before a decoder prompt), ``true`` for a
+    number (pydantic reads 1), and the text ``null`` where no text goes.
+    """
     params = inspect.signature(spec.fn).parameters
+    accepts = param_types(spec.fn)
+    out: dict[str, Any] = {}
     for name, value in args.items():
-        if value == "" and name in params and params[name].default != "":
-            needed = params[name].default is inspect.Parameter.empty
-            raise ToolError("invalid_arguments", f"{name} is empty.",
-                            hint="Give it a value." if needed else "Give it a value, or leave it out.")
-        if isinstance(value, bool) and name in params and "bool" not in str(params[name].annotation):
-            raise ToolError("invalid_arguments", f"{name} can't be {str(value).lower()}.", hint=_arguments_hint())
-    return {k: v for k, v in args.items()
-            if v is not None or k not in params or params[k].default is inspect.Parameter.empty}
+        if name not in params:
+            out[name] = value  # pydantic names it
+            continue
+        if isinstance(value, str):
+            try:
+                value = from_text(accepts[name], value)
+            except ValueError as e:
+                raise ToolError("invalid_arguments", f"{name}: {e}.",
+                                hint="Give each key once, and numbers of up to 4,300 digits.") from None
+        optional = params[name].default is not inspect.Parameter.empty
+        if value is None and optional:
+            continue
+        hint = "Give it a value, or leave it out." if optional else "Give it a value."
+        # Use the same values as the tool for Python iterators, byte strings
+        # and mapping keys. Follow-ups must be replayable as JSON.
+        if isinstance(value, (bytes, bytearray, dict)) or list[str] in accepts[name]:
+            import pydantic
+
+            try:
+                value = pydantic.TypeAdapter(typing.Union[accepts[name]]).validate_python(value)
+            except pydantic.ValidationError as e:
+                raise ToolError("invalid_arguments", f"{name}: {_validation_message(e)}", hint=hint) from None
+        if isinstance(value, (str, list)) and not value and params[name].default != "":
+            raise ToolError("invalid_arguments", f"{name} is empty.", hint=hint)
+        if isinstance(value, list) and list[str] in accepts[name] and "" in value:
+            raise ToolError("invalid_arguments", f"{name} contains an empty name.", hint=hint)
+        if (isinstance(value, bool) and bool not in accepts[name]
+                or isinstance(value, str) and value in ("null", "true", "false") and str not in accepts[name]):
+            raise ToolError("invalid_arguments", f"{name} can't be {str(value).lower()}.", hint=hint)
+        out[name] = value
+    return out
 
 
 def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None = None) -> dict[str, Any]:
@@ -824,7 +922,9 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
         try:
             refresh_decoders(ctx)
             with contextlib.redirect_stdout(sys.stderr), _CoreWarnings() as warned:
-                result = pydantic.validate_call(spec.fn)(**given(spec, args))
+                args = given(spec, args)
+                _current_call.set((name, args))  # what a follow-up call and the log repeat
+                result = pydantic.validate_call(spec.fn)(**args)
             if notes := warned.notes(result):
                 rest = spec.trim_hint("notes", NOTE_CAP, result) if callable(spec.trim_hint) else spec.trim_hint
                 budget.put_list(result, "notes", notes, NOTE_CAP, rest or budget.TRIM_HINT)
@@ -909,7 +1009,6 @@ def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: f
         # The `agent install` flags that name this server's entry, for `agent status`'s fix.
         **({"install": which} if ctx.surface == "mcp" and (which := _install_flags()) else {}),
         "tool": name,
-        "args": args,
         "ok": err is None,
         "code": err.get("code") if err else None,
         "truncated": any(result[k] is True for k in result if k == "truncated" or k.endswith("_truncated")),
@@ -925,9 +1024,17 @@ def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: f
         "fix_timeout_sec": fix_timeout_sec,
     }
     try:
+        line["args"] = _json_argument(args)
+        entry = json.dumps(line, default=str, allow_nan=False)
+    except (RecursionError, TypeError, ValueError):
+        # Logging invalid input (e.g. a cyclic list) must not swallow the
+        # tool's actual error. Keep the diagnostic without its arguments.
+        line["args"] = None
+        entry = json.dumps(line, default=str)
+    try:
         ctx.home.mkdir(parents=True, exist_ok=True)
         with open(ctx.home / CALL_LOG_FILE, "a") as fh:
-            fh.write(json.dumps(line, default=str) + "\n")
+            fh.write(entry + "\n")
     except OSError as e:
         logger.warning("can't write the agent call log: %s", e)
 
@@ -1227,7 +1334,7 @@ def _shell_command(name: str, args: dict[str, Any]) -> str:
     Names the install by full path (see :mod:`resurrector.core.invocation`),
     so it runs whether or not ``resurrector`` is on the terminal's PATH.
     """
-    argv = [*self_command(), "tool", name, "--args", json.dumps(args, default=str)]
+    argv = [*self_command(), "tool", name, "--args", json.dumps(_json_argument(args), default=str)]
     spec = REGISTRY.get(name)
     if spec is not None and not spec.read_only:
         argv += ["--out", str(_ctx().out_dir)]
@@ -3107,10 +3214,10 @@ def _export_inputs(bf: BagFrame, topics: list[str] | None, format: str | None, p
         chosen = chosen_topics(bf, resolved, preset)
     except ValueError as e:
         raise ToolError("invalid_arguments", str(e), hint="Name the topics=[...], or pass another preset.") from e
-    settings = {k: v for k, v in (sync or {}).items() if v is not None}
     try:
-        if unknown := [k for k in settings if k not in ("method", "tolerance_ms", "anchor")]:
+        if unknown := [k for k in (sync or {}) if k not in ("method", "tolerance_ms", "anchor")]:
             raise ValueError(f"sync has no {', '.join(map(repr, unknown))}.")
+        settings = {k: v for k, v in (sync or {}).items() if v is not None}
         method = settings.get("method", resolved["sync_method"])
         check_method(method)
         effective_tolerance_ms(method, settings.get("tolerance_ms"))
@@ -3153,8 +3260,6 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     from resurrector.core.output_folder import read_listing
 
     ctx = _ctx()
-    if topics == []:
-        raise ToolError("invalid_arguments", "topics is empty.", hint="Name the topics, or leave it out for all of them.")
     bf = _open_bag(bag)
     format, chosen, settings = _export_inputs(bf, topics, format, preset, sync)
     if not skip_undecodable:

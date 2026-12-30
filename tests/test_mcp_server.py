@@ -421,6 +421,22 @@ class TestCalls:
             _ok(await c.call_tool("bag_summary", {"bag": str(demo_bag)}))
 
 
+@pytest.mark.parametrize("arg,typed,texts", [
+    ("sync", {"anchor": "/gizmo"}, ['{"anchor": "/gizmo"}']), ("skip_undecodable", False, ["false", "no", "0"]),
+    ("topics", ["/widget", "/gizmo"], ['["/widget", "/gizmo"]'])])
+def test_the_next_call_and_the_log_have_the_arguments_as_read(arg, typed, texts, three_topic_bag, tmp_path, monkeypatch):
+    """The tool got the text as read; the call it suggests next, and the log, got the text itself, so
+    the suggested export was refused again."""
+    monkeypatch.setenv("RESURRECTOR_AGENT_LOG", "1")
+    ctx = tools.make_context(tmp_path / "out")
+    want = tools.call("export", {"bag": str(three_topic_bag), arg: typed}, ctx)["error"]["follow_up"]["health_only"]
+    assert "error" not in tools.call(want["tool"], want["args"], ctx)
+    for text in texts:
+        got = tools.call("export", {"bag": str(three_topic_bag), arg: text}, ctx)["error"]["follow_up"]["health_only"]
+        assert got == want, text
+        assert json.loads((ctx.home / "agent_calls.jsonl").read_text().splitlines()[-1])["args"][arg] == typed
+
+
 # ---------------------------------------------------------------- undecodable topics: the question
 
 

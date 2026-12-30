@@ -4248,21 +4248,12 @@ def _demo_download(
         raise typer.Exit(1)  # its message says why
 
 
-def _unique_tool_keys(pairs: list[tuple[str, object]]) -> dict:
-    """A repeated JSON key would silently replace a setting, even inside sync."""
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Repeated argument {key!r}")
-        result[key] = value
-    return result
-
-
 def _parse_tool_args(raw: list[str], fn=None) -> dict:
-    """``--key value`` pairs into a dict. Values parse as JSON when they can
-    (numbers, true/false, null, lists); a repeated key collects a list.
-    Where ``fn`` takes text, a folder named ``2026`` stays text."""
-    text = _text_params(fn) if fn is not None else set()
+    """``--key value`` pairs into a dict, each value read by ``tools.from_text``
+    as ``fn``'s parameter takes it; a repeated key collects a list."""
+    from resurrector.agent.tools import from_text, param_types
+
+    accepts = param_types(fn) if fn is not None else {}
     out: dict = {}
     i = 0
     while i < len(raw):
@@ -4280,15 +4271,9 @@ def _parse_tool_args(raw: list[str], fn=None) -> dict:
             value = "true"  # a bare flag
             i += 1
         try:
-            parsed = json.loads(value, object_pairs_hook=_unique_tool_keys)
-        except json.JSONDecodeError:
-            parsed = value
-        except (ValueError, RecursionError) as e:
-            raise typer.BadParameter(str(e)) from None
-        # A named contract must be checked. Reading --contract null as
-        # omission let the gate pass without checking any requirements.
-        if key in text and (isinstance(parsed, (int, float)) or (key == "contract" and parsed is None)):
-            parsed = value
+            parsed = from_text(accepts.get(key, ()), value)
+        except ValueError as e:
+            raise typer.BadParameter(f"{key}: {e}") from None
         if key in out:
             prev = out[key]
             out[key] = (prev if isinstance(prev, list) else [prev]) + (parsed if isinstance(parsed, list) else [parsed])
@@ -4322,29 +4307,14 @@ def _tool_args_hint(name: str, fn, raw: list[str]) -> str:
     return f"`{command_line('tool', name, '--describe')}` lists the arguments."
 
 
-def _param_types(fn) -> dict[str, tuple]:
-    """The types each of ``fn``'s parameters takes: ``list[str] | None`` is two."""
-    import types
-    import typing
-
-    return {
-        name: typing.get_args(tp) if typing.get_origin(tp) in (typing.Union, types.UnionType) else (tp,)
-        for name, tp in typing.get_type_hints(fn).items() if name != "return"
-    }
-
-
 def _list_params(fn) -> set[str]:
     """Names of ``fn``'s parameters that take a list (``list[str]``, ``list[str] | None``)."""
     import typing
 
-    return {name for name, options in _param_types(fn).items()
+    from resurrector.agent.tools import param_types
+
+    return {name for name, options in param_types(fn).items()
             if any(t is list or typing.get_origin(t) is list for t in options)}
-
-
-def _text_params(fn) -> set[str]:
-    """Names of ``fn``'s parameters that take text, or a list of it, and no number."""
-    return {name for name, options in _param_types(fn).items()
-            if any(t in (str, list[str]) for t in options) and not {int, float, bool} & set(options)}
 
 
 def _listify(fn, flags: dict) -> dict:
@@ -4420,9 +4390,18 @@ def tool_cmd(
     try:
         if args_json and len(args_json) != 1:
             raise ValueError("Pass --args only once")
-        args = json.loads(args_json[0], object_pairs_hook=_unique_tool_keys) if args_json else {}
+        args = json.loads(args_json[0], object_pairs_hook=agent_tools.unique_keys) if args_json else {}
         if not isinstance(args, dict):
             raise ValueError("not a JSON object")
+        # For integer parameters only, recover the original decimal literal.
+        # json.loads can round e.g. 0.99999999999999999 to offset 1. Keep
+        # numbers in paths, topic lists and nested settings in their JSON types.
+        if spec and any(isinstance(v, float) for v in args.values()):
+            types = agent_tools.param_types(spec.fn)
+            decimal_args = [k for k, v in args.items() if isinstance(v, float) and int in types.get(k, ())]
+            if decimal_args:
+                literals = json.loads(args_json[0], parse_float=str)
+                args.update((k, literals[k]) for k in decimal_args)
     except (ValueError, RecursionError) as e:
         reject(f"--args can't be read: {e}.",
                'Pass one JSON object in single quotes, e.g. --args \'{"bag": "run.mcap"}\'.')

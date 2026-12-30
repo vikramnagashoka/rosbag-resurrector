@@ -266,7 +266,7 @@ def check_tool_cli(words: list[str], where: str) -> str | None:
         else:
             flags.append(w)
             i += 1
-    args.update(cli._listify(fn, cli._parse_tool_args(flags)))
+    args.update(cli._listify(fn, cli._parse_tool_args(flags, fn)))
     params = _params(name)
     hints = typing.get_type_hints(fn)
     import pydantic
