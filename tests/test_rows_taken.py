@@ -98,14 +98,16 @@ def test_exactly_on_the_first_and_the_last_row(tmp_path, format, obs, at, taken)
         export(bag, tmp_path / "out", format)
 
 
-def test_of_two_messages_as_close_to_the_last_row_the_later_is_taken(tmp_path):
-    """/obs stops at 2000 ms, between /cmd's messages of 1980 and 2020 ms."""
+def test_of_two_messages_as_close_to_a_row_the_later_is_taken(tmp_path):
+    """The first row is between /cmd's messages of 980 and 1020 ms, the last one between those of 1980 and 2020 ms."""
     def bag(at):
-        return record(tmp_path / f"{at}.mcap", lambda t: 200 if t == at else 3, cmd=(20, 3000), step=40)
+        return record(tmp_path / f"{at}.mcap", lambda t: 200 if t == at else 3, (1000, 2000), (20, 3000), step=40)
 
-    with pytest.raises(NotAnActionError, match="up to 200"):
-        export(bag(2020), tmp_path / "out", "rlds")
-    export(bag(2060), tmp_path / "out", "rlds")
+    for at in (1020, 2020):
+        with pytest.raises(NotAnActionError, match="up to 200"):
+            export(bag(at), tmp_path / "out", "rlds", sync_anchor="/obs")
+    for at in (980, 2060):
+        export(bag(at), tmp_path / f"out{at}", "rlds", sync_anchor="/obs")
 
 
 def test_a_topic_without_numbers_does_not_end_the_frames(tmp_path):
