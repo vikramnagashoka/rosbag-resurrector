@@ -52,6 +52,7 @@ from resurrector.core.exceptions import (  # noqa: F401
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.rows_taken import Rows
 
 logger = logging.getLogger("resurrector.core.dataset")
 
@@ -358,7 +359,8 @@ class DatasetManager:
             LargeTopicError: ``numpy``: a table would have over
                 ``NUMPY_HARD_CAP`` rows.
             NotAnActionError: One of the ``action_topics`` has data that an
-                action has no place for (also a ``ValueError``).
+                action has no place for, or none has a value where the
+                dataset has rows (also a ``ValueError``).
             ValueError: No bags, an empty list of topics, a negative ``sync_config.tolerance_ms``, an
                 anchor that isn't one of a bag's topics, a rate that
                 isn't above 0 (for LeRobot, a whole number), a time that
@@ -635,8 +637,8 @@ class DatasetManager:
                 # Keep the original version intact. Only the surviving actions
                 # go to the writer, its checks and the dataset card.
                 config = {**config, "action_topics": [t for t in config["action_topics"] if t in topics]}
-            check_actions(episodes, config.get("action_topics"), export_format, config.get("allow_any_action") or False,
-                          (config.get("sync_config") or {}).get("anchor"))
+            check_actions(episodes, config.get("action_topics"), _rows(config, episodes),
+                          config.get("allow_any_action") or False)
 
         synced = config.get("sync_config") is not None
         folders = None if export_format in ("lerobot", "rlds") else bag_folder_names(config["bag_refs"])
@@ -739,6 +741,7 @@ class DatasetManager:
                 fps=int(config.get("downsample_hz") or DEFAULT_FPS),
                 task=task or metadata.get("description") or dataset_name,
                 action_topics=action_topics,
+                allow_any_action=config.get("allow_any_action") or False,
                 robot_type=metadata.get("robot_type") or None,
                 on_bag=on_bag,
             )
@@ -750,7 +753,8 @@ class DatasetManager:
 
             skipped = export_rlds(
                 episodes, output_path, sync=synced, task=task, action_topics=action_topics,
-                metadata=metadata, on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes),
+                allow_any_action=config.get("allow_any_action") or False, metadata=metadata, on_bag=on_bag,
+                sync_boundary=_boundary(sync_cfg, episodes),
                 on_anchor=lambda anchor, bag: used.anchors.update({bag: anchor}), **settings)
             about.update(used.as_listed())
             no_data = {i: why_empty(no_rows(*episodes[i], settings["sync_anchor"] if synced else None), *episodes[i])
@@ -1221,7 +1225,7 @@ def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, 
         bags_without_rows(episodes, anchor if synced else None)
     except EmptyExportError as e:
         raise EmptyExportError(e.topics, e.bag, e.anchor, outcome="the version wasn't made") from None
-    check_actions(episodes, config["action_topics"], config["export_format"], config["allow_any_action"], anchor)
+    check_actions(episodes, config["action_topics"], _rows(config, episodes), config["allow_any_action"])
     if config["export_format"] == "numpy":
         for bf, chosen in episodes:
             check_numpy_cap(bf, [anchor] if anchor and synced and len(chosen) > 1 else chosen, config["downsample_hz"])
@@ -1380,6 +1384,15 @@ def _boundary(sync_cfg: dict[str, Any] | None, episodes: list[tuple["BagFrame", 
     large = any(t.message_count > LARGE_TOPIC_THRESHOLD and t.name in topics
                 for bf, topics in episodes for t in bf._recorded.topics)
     return "null" if large else sync_cfg["boundary"]
+
+
+def _rows(config: dict[str, Any], episodes: list[tuple["BagFrame", list[str]]]) -> "Rows":
+    """The settings of a version that decide the rows of its dataset."""
+    from resurrector.core.rows_taken import Rows
+
+    sync = config.get("sync_config") or {}
+    return Rows(config.get("export_format", "parquet"), config.get("downsample_hz"), sync.get("method", "nearest"),
+                sync.get("tolerance_ms"), sync.get("anchor"), _boundary(config.get("sync_config"), episodes))
 
 
 def bag_folder_names(bag_refs: list[dict[str, Any]]) -> list[str] | None:

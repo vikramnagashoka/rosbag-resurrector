@@ -13,9 +13,11 @@ from a path on the user's machine:
   :mod:`resurrector.ingest.standard_msgs` (``std_msgs/Header``, say).
 - a Python file that calls :func:`~resurrector.ingest.parser.register_decoder`.
 
-Loaded definitions are process-wide, like registered decoders. Paths in
-``RESURRECTOR_DECODERS`` (``os.pathsep``-separated) load the first time a
-type has no other decoder.
+Loaded definitions are process-wide, like registered decoders. Of the paths in
+``RESURRECTOR_DECODERS`` (``os.pathsep``-separated), Python files load before
+the first decoder is chosen, since they can replace any, and ``.msg`` folders,
+which take a search, the first time a type has no other decoder. What the
+program itself loads or registers comes before both, whenever it does so.
 
 ``.msg`` text is data: it goes through the same compiler as embedded
 definitions, which treats it as untrusted. A Python file runs as code, so
@@ -52,7 +54,13 @@ _lock = threading.Lock()
 _msg_files: dict[str, Path] = {}    # "pkg/Type" -> its .msg file
 _loaded: list[Path] = []
 _python_modules = 0
-_env_loaded = False
+# What the variable gave, apart: the above is asked first. Held while it loads,
+# so another thread waits for it instead of reading a bag without it.
+_env_lock = threading.RLock()
+_env_msg_files: dict[str, Path] = {}
+_env_paths: list[Path] = []
+_env_done: set[bool] = set()    # True: its Python files are loaded, False: its other paths
+_env_busy: set[bool] = set()    # the same, of those loading now
 
 
 def load_decoders(path: str | os.PathLike) -> list[str]:
@@ -79,12 +87,19 @@ def load_decoders(path: str | os.PathLike) -> list[str]:
         resurrector.load_decoders("~/ros2_ws/src")
         df = resurrector.BagFrame("run.mcap")["/gizmo"].to_polars()
     """
+    return _load(path, _msg_files, _loaded)
+
+
+def _load(path: str | os.PathLike, files: dict[str, Path], loaded: list[Path]) -> list[str]:
+    """:func:`load_decoders` into ``files``, and the path into ``loaded``."""
     p = user_path(path)
     if not p.exists():
         raise FileNotFoundError(f"No such file or folder: {p}")
     p = p.resolve()
     if p.is_file() and p.suffix == ".py":
-        return _load_python(p)
+        types = _load_python(p)
+        _remember(p, loaded)
+        return types
     if p.is_file() and p.suffix == ".msg":
         name = _type_name(p)
         if name is None:
@@ -102,15 +117,17 @@ def load_decoders(path: str | os.PathLike) -> list[str]:
             f"file that calls register_decoder"
         )
     with _lock:
-        _msg_files.update(found)
-        _remember(p)
+        files.update(found)
+    _remember(p, loaded)
     return sorted(_public_name(n) for n in found)
 
 
 def loaded_paths() -> list[Path]:
-    """Every path :func:`load_decoders` has loaded in this process, in order."""
+    """Every path loaded in this process. Loading them in this order gives
+    another process the same decoders: a later one replaces an earlier one's,
+    so the variable's come first."""
     with _lock:
-        return list(_loaded)
+        return list(dict.fromkeys(reversed([*_env_paths, *_loaded])))[::-1]
 
 
 def load_env_decoders() -> None:
@@ -120,7 +137,15 @@ def load_env_decoders() -> None:
     start so the set of loaded definitions doesn't change halfway through
     a session, which would change what a cached result means.
     """
-    _load_env_paths()
+    load_env_python()
+    _load_env(python=False)
+
+
+def load_env_python() -> None:
+    """Load the Python files in ``RESURRECTOR_DECODERS``, once. Whatever looks
+    up a registered decoder calls this first."""
+    if True not in _env_done:
+        _load_env(python=True)
 
 
 def definitions_fingerprint() -> str:
@@ -133,8 +158,10 @@ def definitions_fingerprint() -> str:
     """
     import hashlib
 
+    load_env_python()
     with _lock:
-        files = sorted({str(p) for p in _msg_files.values()} | {str(p) for p in _loaded if p.is_file()})
+        files = sorted({str(p) for p in (*_env_msg_files.values(), *_msg_files.values())}
+                       | {str(p) for p in (*_env_paths, *_loaded) if p.is_file()})
     h = hashlib.sha256()
     for name in files:
         try:
@@ -157,9 +184,9 @@ def definition_for(msg_type: str, bag_bodies: Callable[[], dict[str, str]]) -> s
     definition failed only because a type it uses was left out. Types found
     nowhere stay missing, and compiling the result says which.
     """
-    _load_env_paths()
+    _load_env(python=False)
     with _lock:
-        files = dict(_msg_files)
+        files = {**_env_msg_files, **_msg_files}
     main = normalize_type_name(msg_type)
     bodies = bag_bodies()
     if main not in files and main not in bodies and main not in STANDARD_TYPES:
@@ -208,18 +235,26 @@ def bodies_from_schemas(schemas) -> dict[str, str]:
     return out
 
 
-def _load_env_paths() -> None:
-    global _env_loaded
-    if _env_loaded:
-        return
-    _env_loaded = True
-    for entry in os.environ.get(ENV_VAR, "").split(os.pathsep):
-        if not entry.strip():
-            continue
+def _load_env(python: bool) -> None:
+    """Load the variable's Python files, or its other paths."""
+    from resurrector.ingest.parser import _BUILTIN_DECODERS, _DECODER_REGISTRY
+
+    with _env_lock:
+        if python in _env_done | _env_busy:  # busy: a decoder file that reads a bag as it loads
+            return
+        _env_busy.add(python)
         try:
-            load_decoders(entry.strip())
-        except (OSError, ValueError) as exc:
-            logger.warning("%s: can't load %s: %s", ENV_VAR, entry, exc)
+            own = {t: fn for t, fn in _DECODER_REGISTRY.items() if fn not in _BUILTIN_DECODERS}
+            for entry in map(str.strip, os.environ.get(ENV_VAR, "").split(os.pathsep)):
+                if entry and entry.endswith(".py") == python:
+                    try:
+                        _load(entry, _env_msg_files, _env_paths)
+                    except (OSError, ValueError) as exc:
+                        logger.warning("%s: can't load %s: %s", ENV_VAR, entry, exc)
+            _DECODER_REGISTRY.update(own)
+            _env_done.add(python)
+        finally:
+            _env_busy.discard(python)
 
 
 def _load_python(p: Path) -> list[str]:
@@ -237,7 +272,7 @@ def _load_python(p: Path) -> list[str]:
     sys.modules[module_name] = module  # dataclasses and pickling look modules up here
     try:
         spec.loader.exec_module(module)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:  # a script's exit would end the command, with success
         sys.modules.pop(module_name, None)
         raise ValueError(f"{p.name} raised {type(exc).__name__} while loading: {exc}") from exc
     added = sorted(t for t, fn in _DECODER_REGISTRY.items() if before.get(t) is not fn)
@@ -246,14 +281,14 @@ def _load_python(p: Path) -> list[str]:
             f"{p.name} ran but registered no decoder. Call "
             f"resurrector.register_decoder('pkg/msg/Type', decode_fn) in it."
         )
-    with _lock:
-        _remember(p)
     return added
 
 
-def _remember(p: Path) -> None:
-    if p not in _loaded:
-        _loaded.append(p)
+def _remember(p: Path, loaded: list[Path]) -> None:
+    with _lock:
+        if p in loaded:
+            loaded.remove(p)  # it replaces what came after it
+        loaded.append(p)
 
 
 def _find_msg_files(root: Path) -> dict[str, Path]:
@@ -300,8 +335,6 @@ def _read_msg(p: Path) -> str | None:
 
 
 def _reset_for_tests() -> None:
-    global _env_loaded
-    with _lock:
-        _msg_files.clear()
-        _loaded.clear()
-        _env_loaded = False
+    with _env_lock, _lock:
+        for kept in (_msg_files, _env_msg_files, _loaded, _env_paths, _env_done):
+            kept.clear()

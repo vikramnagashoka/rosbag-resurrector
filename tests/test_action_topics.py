@@ -653,7 +653,7 @@ def dashboard(bag, out, index, allow, format):
     if r.status_code != 200:
         detail = r.json()["detail"]
         assert r.status_code == 400 and detail["kind"] == "not_an_action"
-        assert detail["why"].endswith('or you want it anyway, choose "Add it anyway".')  # the form's button
+        assert detail["why"].endswith(' it anyway, choose "Add it anyway".')  # the form's button
         raise RuntimeError(detail["message"])
     r = client.post("/api/datasets/ds/versions/1/export", json={"output_dir": str(out)})
     assert r.status_code == 200, r.text

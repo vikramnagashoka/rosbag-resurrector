@@ -293,7 +293,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation. An action topic with data that an action has no
   place for (a camera, a point cloud, a trajectory, a CAN frame), or without a
-  message, is refused with the reason; `--allow-any-action` exports it anyway.
+  message or a value where the dataset has frames or steps, is refused with the
+  reason; `--allow-any-action` exports it anyway.
 - A LeRobot dataset skips a bag with no messages and names it, and names the
   fields with NaN or infinity in them.
 - LeRobot export and splits by time don't take the result of
@@ -361,6 +362,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   use `std_msgs/Header` or the plain `geometry_msgs` types: Resurrector has
   those definitions. For any other type, the message names the package to
   add.
+- A Python decoder file in `RESURRECTOR_DECODERS` decodes every type it
+  registers, before the bag's own definition, in all commands, Python and the
+  dashboard. What `--decoders` names comes before the variable.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. `scan` indexes one

@@ -718,6 +718,7 @@ _REPORTED = {
     "Topic '%s' has no messages": "skipped_topics",
     "Topic %s has no messages": "skipped_topics",
     "Topic %s has no numeric fields": "skipped_topics",
+    "Topic %s has no numbers in the dataset's frames": "skipped_topics",
     "%s Skipping that bag.": "skipped_topics",
     "CDR parse error": "decode_failures",
     "%d messages of type": "decode_failures",

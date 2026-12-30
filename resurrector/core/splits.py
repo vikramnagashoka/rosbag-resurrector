@@ -152,7 +152,7 @@ def split_export(
         TopicNotFoundError: A topic isn't in the bag (raised before
             anything is written).
         NotAnActionError: An action topic has data that an action has no
-            place for (raised before anything is written).
+            place for, or none has a value in a split's rows (raised before anything is written).
         EarlierExportError: ``output`` holds an export of another
             recording, a file in the way, or an export that was split
             differently or not at all (a ``FileExistsError``; raised before
@@ -179,9 +179,9 @@ def split_export(
         check_one_bag(bag_frame, "A split by time", "Split each bag by itself" + (
             "." if format in ("lerobot", "rlds") else ', or all of them at random (strategy="random").'))
     windows = _time_windows(bag_frame, split) if strategy == "time" else []
-    topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for _, part in windows],
+    topics = check_export(bag_frame, topics, format, downsample_hz, parts=windows,
                           sync=sync, anchor=sync_anchor, action_topics=action_topics,
-                          allow_any_action=allow_any_action)
+                          allow_any_action=allow_any_action, sync_method=sync_method, sync_tolerance_ms=sync_tolerance_ms)
     aligned = {"sync": sync, "sync_method": sync_method, "sync_tolerance_ms": sync_tolerance_ms,
                "sync_anchor": sync_anchor}
     synced = sync and format != "lerobot" and len(topics) > 1
@@ -206,7 +206,8 @@ def split_export(
         if strategy == "time":
             manifest, skipped = _split_export_time(
                 bag_frame, topics, folder, split, windows, format=format, name=output.name, **aligned,
-                downsample_hz=downsample_hz, task=task, action_topics=action_topics, about=about, used=used,
+                downsample_hz=downsample_hz, task=task, action_topics=action_topics, allow_any_action=allow_any_action,
+                about=about, used=used,
             )
         else:
             manifest, skipped = _split_export_random(

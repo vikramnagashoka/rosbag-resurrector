@@ -842,30 +842,74 @@ _ACTION_CHECK_CHILD = """
 import json, resource, sys
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.export import check_actions
+from resurrector.core.rows_taken import Rows
 
 def peak_bytes():
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return ru if sys.platform == "darwin" else ru * 1024
 
-bag = BagFrame(sys.argv[1])
-next(bag["/joint_states"].iter_chunks(10))  # load the decoder
+path, topic, format, hz = sys.argv[1:]
+bag = BagFrame(path)
+next(bag[topic].iter_chunks(10))  # load the decoder
 before = peak_bytes()
-check_actions([(bag, bag.topic_names)], ["/joint_states"], "lerobot")
-print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag["/joint_states"]._find_left_out(False).complete}))
+check_actions([(bag, bag.topic_names)], [topic], Rows(format, float(hz) or None, anchor="/obs"))
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag[topic]._find_left_out(False).complete}))
 """
+
+
+def _action_check(bags, topic, format, hz):
+    got = {}
+    for label, bag in bags.items():
+        proc = subprocess.run([sys.executable, "-c", _ACTION_CHECK_CHILD, str(bag), topic, format, str(hz)],
+                              capture_output=True, text=True, timeout=600)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["4x"]["whole"] and got["16x"]["whole"], got
+    assert got["16x"]["delta_mb"] < 60 and got["16x"]["delta_mb"] - got["4x"]["delta_mb"] < 20, got
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
 def test_action_topic_check_bounded(joint_state_bags):
     """The check of an action topic reads it to the end when a list in it can
     change length. Would catch: the rows kept."""
-    got = {}
-    for label, bag in joint_state_bags.items():
-        proc = subprocess.run([sys.executable, "-c", _ACTION_CHECK_CHILD, str(bag)], capture_output=True, text=True, timeout=600)
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert got["4x"]["whole"] and got["16x"]["whole"], got
-    assert got["16x"]["delta_mb"] < 60 and got["16x"]["delta_mb"] - got["4x"]["delta_mb"] < 20, got
+    _action_check(joint_state_bags, "/joint_states", "lerobot", 0)
+
+
+@pytest.fixture(scope="session")
+def changing_command_bags(tmp_path_factory):
+    """/cmd with 7 numbers and then 6, 200K and 800K messages, and /obs with a tenth as many."""
+    from mcap.reader import make_reader
+    from mcap.writer import Writer
+
+    from tests.fixtures.typed_bag import write_typed_bag
+
+    root = tmp_path_factory.mktemp("oom_commands")
+    one = write_typed_bag(root / "one.mcap", {"/obs": ("m/msg/Obs", "float64 x\n"), "/cmd": ("m/msg/Cmd", "float64[] q\n")},
+                          [(0, "/obs", {"x": 1.0}), (1, "/cmd", {"q": [1.0] * 7}), (2, "/cmd", {"q": [1.0] * 6})])
+    with open(one, "rb") as f:
+        (obs, obs_schema), (seven, cmd_schema), (six, _) = [(m.data, s) for s, _, m in make_reader(f).iter_messages()]
+    bags = {}
+    for label, n in (("4x", 200_000), ("16x", 800_000)):
+        bags[label] = root / f"{label}.mcap"
+        with open(bags[label], "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2", library="resurrector-tests")
+            of = {topic: w.register_channel(topic, "cdr", w.register_schema(s.name, s.encoding, s.data))
+                  for topic, s in (("/obs", obs_schema), ("/cmd", cmd_schema))}
+            for i in range(n):
+                if i % 10 == 0:
+                    w.add_message(of["/obs"], log_time=i * 10**6, publish_time=i * 10**6, data=obs)
+                w.add_message(of["/cmd"], log_time=i * 10**6, publish_time=i * 10**6, data=seven if i < n * 0.9 else six)
+            w.finish()
+    yield bags
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("format, hz", [("lerobot", 30), ("rlds", 0), ("rlds", 30)])
+def test_check_of_a_changing_action_bounded(changing_command_bags, format, hz):
+    """A command that changes length is checked over the messages that the
+    dataset's rows take. Would catch: their times, or the anchor's, kept."""
+    _action_check(changing_command_bags, "/cmd", format, hz)
 
 
 @pytest.fixture(scope="session")

@@ -50,7 +50,7 @@ import re
 import shutil
 import sys
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
@@ -63,6 +63,7 @@ from resurrector.core.capabilities import load_extra
 from resurrector.core.invocation import command_prefix, quote_arg
 from resurrector.core.part import naming, part_logger
 from resurrector.core.paths import user_path
+from resurrector.core.rows_taken import Rows, between
 from resurrector.core.streaming import quietly
 from resurrector.ingest.images import to_display, to_png, value_range
 from resurrector.ingest.parser import described, parse_bag
@@ -857,7 +858,8 @@ class Exporter:
                 ``overwrite`` is False (a ``FileExistsError``). Raised
                 before anything is written.
             NotAnActionError: One of the ``action_topics`` has data that an
-                action has no place for (also a ``ValueError``). Raised
+                action has no place for, or none has a value where the
+                dataset has rows (also a ``ValueError``). Raised
                 before anything is written.
             EpisodeTooLargeError: ``rlds``: the bag's rows don't fit in one
                 2 GB record. Nothing is written.
@@ -901,7 +903,8 @@ class Exporter:
 
         topics = check_export(bag_frame, topics, format, settings["downsample_hz"], sync=settings["sync"],
                               anchor=settings.get("sync_anchor"), action_topics=settings.get("action_topics"),
-                              allow_any_action=allow_any_action)
+                              allow_any_action=allow_any_action, sync_method=settings.get("sync_method", "nearest"),
+                              sync_tolerance_ms=settings.get("sync_tolerance_ms"))
         output_path = user_path(output_dir)
         about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
         if format not in ("lerobot", "rlds"):  # each file is one table, whatever is beside it
@@ -912,7 +915,7 @@ class Exporter:
             about=about, alone=format == "lerobot",
         ) as folder:
             empty = self._write(bag_frame, topics, format, folder, name=output_path.name, about=about, used=used,
-                                **settings)
+                                allow_any_action=allow_any_action, **settings)
             if used:
                 about.update(used.as_listed())
             about["skipped_topics"] = skipped_topics(empty)
@@ -932,6 +935,7 @@ class Exporter:
         downsample_hz: float | None = None,
         task: str | None = None,
         action_topics: Sequence[str] = (),
+        allow_any_action: bool = False,
         sync_tolerance_ms: float | None = None,
         sync_anchor: str | None = None,
         sync_boundary: str = "null",
@@ -958,7 +962,7 @@ class Exporter:
                 [(bag_frame, topics)], folder, name=name,
                 fps=check_fps(downsample_hz or DEFAULT_FPS),
                 task=task or bag_frame.path.stem,
-                action_topics=action_topics, split=part,
+                action_topics=action_topics, allow_any_action=allow_any_action, split=part,
             )
             if unfinished is None:
                 writer.write()
@@ -980,7 +984,8 @@ class Exporter:
             export_rlds(
                 [(bag_frame, topics)], folder, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
                 sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor, sync_boundary=sync_boundary,
-                task=task, action_topics=action_topics, split=split, on_anchor=on_anchor, unfinished=unfinished,
+                task=task, action_topics=action_topics, allow_any_action=allow_any_action, split=split,
+                on_anchor=on_anchor, unfinished=unfinished,
             )
             return topics_without_messages(bag_frame, topics)
         if sync:
@@ -1349,13 +1354,14 @@ def check_format(format: str) -> None:
 
 def check_export(
     bag_frame, topics: Sequence[str] | None, format: str, downsample_hz: float | None,
-    parts: Sequence | None = None, sync: bool = False, anchor: str | None = None,
+    parts: Sequence[tuple[str, "BagFrame"]] = (), sync: bool = False, anchor: str | None = None,
     action_topics: Sequence[str] | None = (), allow_any_action: bool = False,
+    sync_method: str = "nearest", sync_tolerance_ms: float | None = None,
 ) -> list[str]:
     """Raise what an export would fail on, before anything is written.
     Returns the topics to export: each once, every one if ``topics`` is None,
     and the ``action_topics`` where the format has actions.
-    ``parts`` are the slices of the bag that each get files of their own.
+    ``parts`` are the slices of the bag that each get files of their own, with their names.
     ``anchor`` is the topic whose messages are the rows of a synced table."""
     check_format(format)
     if format == "lerobot":
@@ -1371,13 +1377,15 @@ def check_export(
     topics = with_action_topics(list(dict.fromkeys(topics)), action_topics, format, sync)
     check_anchor(bag_frame, anchor, topics, format, sync)
     check_topics(bag_frame, topics)
-    check_actions([(bag_frame, topics)], action_topics, format, allow_any_action, anchor)
     if downsample_hz is not None:
         check_rate(downsample_hz, "The downsample rate")
         if format == "lerobot":
             check_fps(downsample_hz, called("downsample_hz"))
+    slices = [part for _, part in parts] or [bag_frame]
+    check_actions([(part, topics) for part in slices], action_topics, Rows(
+        format, downsample_hz, sync_method, sync_tolerance_ms, anchor), allow_any_action, [name for name, _ in parts])
     if format == "numpy":
-        for part in parts or [bag_frame]:
+        for part in slices:
             check_numpy_cap(part, [anchor] if anchor and sync and len(topics) > 1 else topics, downsample_hz)
     return topics
 
@@ -1428,7 +1436,7 @@ def bags_without_rows(
                            next((e.anchor for e in empty.values() if e.anchor), None))
 
 
-def shared_anchor(parts: Sequence[tuple["BagFrame", Sequence[str]]], what: str) -> str | None:
+def shared_anchor(parts: Sequence[tuple["BagFrame", Sequence[str]]], what: str = "") -> str | None:
     """The anchor for the synced tables of one dataset, a table for each of
     ``parts``: ``(bag or slice of one, topics)``. Each row is a message on it
     and its columns come first, with their own types, so tables with different
@@ -1436,12 +1444,12 @@ def shared_anchor(parts: Sequence[tuple["BagFrame", Sequence[str]]], what: str) 
 
     Of the topics with messages in every part that has any, the one with the
     most in all of them. None when there is no such topic, with a warning
-    that calls the parts ``what``: then each table has its own.
+    that calls the parts ``what`` if that is given: then each table has its own.
     """
     counts = [n for bag, topics in parts if len(topics) > 1
               and (n := {t: c for t in topics if (c := bag[t].message_count)})]
     shared = [t for t in (counts[0] if counts else ()) if all(t in n for n in counts)]
-    if counts and not shared:
+    if counts and not shared and what:
         in_all = set.intersection(*(set(topics) for _, topics in parts if len(topics) > 1))
         logger.warning("No topic has messages in every %s, so each is synced to its own topic with the most messages, "
                        "and their rows and columns differ. To sync all to one topic, %s.", what,
@@ -1494,16 +1502,21 @@ def with_action_topics(
 
 
 def check_actions(
-    bags: Sequence[tuple["BagFrame", Sequence[str]]], action_topics: Sequence[str] | None, format: str,
-    allow_any_action: bool = False, anchor: str | None = None,
+    bags: Sequence[tuple["BagFrame", Sequence[str]]], action_topics: Sequence[str] | None, rows: Rows,
+    allow_any_action: bool = False, splits: Sequence[str] = (),
 ) -> None:
     """Raise :class:`NotAnActionError` for an action topic of a LeRobot or
     RLDS dataset with data that an action has no place for: pixels, points,
     the list of points of a trajectory, the bytes of a CAN frame. The action
     would be what is beside it, such as a picture's height and width, or
     nothing, and a training run on it doesn't fail. Also when no action topic
-    has a message. ``bags`` are ``(bag, topics)`` pairs, and one without a
-    row to export (:func:`why_no_rows`) isn't looked at: the export says so.
+    has a message, or a value, where the dataset has rows. ``bags`` are
+    ``(bag, topics)`` pairs, and one without a row to export
+    (:func:`why_no_rows`) isn't looked at: the export says so. ``splits``
+    are their names, for slices of one bag that each get a dataset.
+
+    Only the messages from the first to the last that ``rows`` take count
+    (:mod:`resurrector.core.rows_taken`): the others aren't exported.
 
     Which field is the command can't be known. So a topic that has it as
     numbers, beside a list that is left out, is one of these too. Text
@@ -1513,30 +1526,35 @@ def check_actions(
 
     if not isinstance(allow_any_action, bool):
         raise ValueError(f"{called('allow_any_action')} is True or False, got {allow_any_action!r}")
-    if allow_any_action or format not in ("lerobot", "rlds") or not action_topics:
+    if allow_any_action or rows.format not in ("lerobot", "rlds") or not action_topics:
         return
     topics = list(dict.fromkeys(action_topics))
     parts_of = [getattr(bag, "_bag_frames", [bag]) for bag, _ in bags]  # of concatenated bags
     names = short_names(bag.path for parts in parts_of for bag in parts)
-    anchor = anchor if format == "rlds" else None  # LeRobot has a grid of its own
-    each = [one for (bag, chosen), parts in zip(bags, parts_of) if not why_no_rows(bag, chosen, anchor) for one in parts]
-    silent = not any(bag[t].message_count for bag in each for t in topics if t in bag)
+    if rows.format == "lerobot":
+        rows = rows.with_anchor(None)  # it has a grid of its own
+    elif rows.anchor is None and len(bags) > 1:
+        rows = rows.with_anchor(shared_anchor(bags))
+    per_bag = [(name or names[os.fspath(one.path)], one,
+                {t: _action_in_rows(one, bag, chosen, topics, t, rows) for t in topics if t in one})
+               for (bag, chosen), parts, name in itertools.zip_longest(bags, parts_of, splits)
+               if not why_no_rows(bag, chosen, rows.anchor) for one in parts]
+    silent = not any(action.messages for _, _, found in per_bag for action in found.values())
     said: dict[str, dict[tuple, tuple[str, str, list[str]]]] = {t: {} for t in topics}  # alike: (text, shorter, bags)
     something_left = False
-    per_bag = [(bag, {t: _action_of(bag[t], format) for t in topics if t in bag}) for bag in each]
-    if silent:  # each episode has the columns of all of them
-        columns = {t: next((p[t][1] for _, p in per_bag if t in p and p[t][1]), []) for t in topics}
-        per_bag = [(bag, {t: (lacks, left or columns[t]) for t, (lacks, left) in p.items()}) for bag, p in per_bag]
-    for bag, parts in per_bag:
-        some_action = any(left is None or left for _, left in parts.values())
-        for topic, (lacks, left) in parts.items():
-            valued = bool(bag[topic].message_count)
-            if lacks is None or not valued and not silent:  # some bag has it: the export says so
+    columns = {t: next((found[t].left for _, _, found in per_bag if t in found and found[t].left), []) for t in topics}
+    for name, bag, found in per_bag:
+        # Without a value anywhere, each episode has the columns of all of them.
+        left_of = {t: action.left or columns[t] if silent else action.left for t, action in found.items()}
+        some_action = any(left is None or left for left in left_of.values())
+        for topic, action in found.items():
+            lacks, left = action.lacks, left_of[topic]
+            if lacks is None or not action.messages and not silent:  # some bag has it: the export says so
                 continue
-            something_left |= valued and bool(left)
+            something_left |= action.valued and bool(left)
             if left:
                 then = (f"{'of it ' if len(topics) > 1 else ''}the action would have only {some(left, 6)}"
-                        f"{'' if valued else ', without a value'}")
+                        f"{'' if action.valued else ', without a value'}")
             else:
                 then = "it would add nothing to the action" if some_action else "there would be no action"
             text, shorter = (f"{_lacks_text(lacks, sizes)}, and {then}." for sizes in (True, False))
@@ -1544,21 +1562,36 @@ def check_actions(
             _, _, where = said[topic].setdefault((kind, shorter), (text, shorter, []))
             if text != said[topic][kind, shorter][0]:  # as many bytes in one bag, and more in the next
                 said[topic][kind, shorter] = (shorter, shorter, where)
-            if names[os.fspath(bag.path)] not in where:
-                where.append(names[os.fspath(bag.path)])
+            if name not in where:
+                where.append(name)
     wrong = {}
+    several = len(names) > 1
     for topic, alike in said.items():
-        lines = [f"{topic} ({kind}) isn't taken as the action{f' in {some(where, 3)}' if len(names) > 1 else ''}: {text}"
+        lines = [f"{topic} ({kind}) isn't taken as the action"
+                 f"{f' in {some(where, 3)}' if several or len(where) < len(splits) else ''}: {text}"
                  for (kind, _), (text, _, where) in alike.items()]
         if len(lines) > 3:
             lines[3:] = [f"Nor in {sum(len(w) for _, _, w in list(alike.values())[3:])} more bags."]
         if lines:
             wrong[topic] = " ".join(lines)
     if wrong:
-        option = called("allow_any_action")
-        if not option.startswith("--"):
-            option = option.replace("allow_any_action", "allow_any_action=True")
-        raise NotAnActionError(wrong, option, nothing_left=not something_left)
+        raise not_an_action(wrong, nothing_left=not something_left)
+
+
+def no_action_value(bags: Sequence[tuple["BagFrame", Sequence[str]]], action_topics: Sequence[str], row: str) -> NotAnActionError:
+    """The error for a dataset whose rows, each called a ``row``, turn out to
+    have no value of any action. :func:`check_actions` sees the time they
+    cover, and the messages with one can all lie between two of them."""
+    kinds = {t: bag[t].message_type for t in action_topics for bag, _ in reversed(bags) if t in bag}
+    return not_an_action({t: f"{t} ({kind}) isn't taken as the action: no {row} has a value of it." for t, kind in kinds.items()})
+
+
+def not_an_action(wrong: Mapping[str, str], nothing_left: bool = True) -> NotAnActionError:
+    """The error for the action topics in ``wrong``, naming the option that takes them."""
+    option = called("allow_any_action")
+    if not option.startswith("--"):
+        option = option.replace("allow_any_action", "allow_any_action=True")
+    return NotAnActionError(wrong, option, nothing_left=nothing_left)
 
 
 # Numbers that are no action by themselves.
@@ -1566,10 +1599,45 @@ _NO_COMMAND = re.compile(r"(^|[._])(stamp|timestamp)([._](s|secs?|seconds|ms|mse
                          r"|^time(\.(secs?|nanosec|nsecs?))?$|(^|\.)layout\.data_offset$")
 
 
-def _action_of(view, format: str) -> tuple["dict[str, str] | str | None", list[str] | None]:
-    """What an action of ``view`` would lack (``{field: what it holds}``, or
-    a sentence; None when it has its data), and the columns it would have.
-    Both None when the topic can't be read: the export says why.
+@dataclass
+class _Action:
+    """What an action topic gives a dataset."""
+
+    lacks: "dict[str, str] | str | None" = None  # {field: what it holds} or a sentence; None when it has its data
+    left: list[str] | None = None  # the columns it would have; None when it can't be read: the export says why
+    messages: bool = True  # whether it has any
+    valued: bool = True  # whether one of them has a value for these columns
+    alike: bool = False  # whether each message has what the others have
+
+
+def _action_in_rows(bag, whole, topics: Sequence[str], action_topics: Sequence[str], topic: str, rows: Rows) -> _Action:
+    """:func:`_action_of` for the messages of ``bag`` that the dataset's rows
+    take. ``whole`` is ``bag``, or the concatenated bags that it is one of."""
+    action = _action_of(bag[topic], rows.format)
+    if action.left is None or not action.messages:
+        return action
+    try:
+        taken = rows.taken(whole, topics, action_topics, topic, action.alike)
+    except (DecodeFailedError, UnreadableBagError):  # of another topic: the export says so
+        return action
+    if taken is None:
+        return action
+    inside = _action_of(between(bag, *taken)[topic], rows.format)
+    lerobot = rows.format == "lerobot"
+    if inside.left is None or lerobot and not inside.messages:  # the frames wait for a topic, unless it has no number
+        return action
+    if not inside.messages:
+        n = bag[topic].message_count
+        return _Action(f"no row takes {'its message' if n == 1 else f'any of its {n:,} messages'} ({rows.reach})",
+                       action.left, messages=False, valued=False)
+    inside.left = inside.left if lerobot else action.left  # a synced table has the columns of the whole topic
+    if inside.lacks is not None and (action.lacks is None or isinstance(inside.lacks, str) and inside.lacks != action.lacks):
+        inside.lacks, inside.valued = f"it has no data where the dataset has {'frames' if lerobot else 'rows'}", False
+    return inside
+
+
+def _action_of(view, format: str) -> _Action:
+    """What ``view``, a topic or a range of it, gives an action.
 
     Reads the topic's first messages, or all when a list in it can change
     length: one that is empty at first is still the command."""
@@ -1577,34 +1645,37 @@ def _action_of(view, format: str) -> tuple["dict[str, str] | str | None", list[s
     from resurrector.core.sync import columns_elsewhere
 
     if view.undecodable_reason:
-        return None, None
+        return _Action(messages=bool(view.message_count))
     schema: dict[str, Any] = {}
-    all_of_it = False
+    all_of_it, alike = False, True
     try:
         if not view.message_count:  # a synced table has the columns of a topic that is silent in the range
             schema = columns_elsewhere(view) or {} if format == "rlds" else {}
-            return "it has no messages in the exported range", [c for c in schema if c != "timestamp_ns"]
+            return _Action("it has no messages in the exported range", [c for c in schema if c != "timestamp_ns"],
+                           messages=False, valued=False)
         for chunk in quietly(view.iter_chunks(1000)):
+            alike = alike and (not schema or schema.keys() == chunk.schema.keys()) and not any(chunk.null_count().row(0))
             schema |= {c: dtype for c, dtype in chunk.schema.items() if schema.get(c, pl.Null) == pl.Null}
             all_of_it = all_of_it or view._find_left_out(scan=False).may_change()
             if not all_of_it and len(schema) > 1:
                 break
         left_out = view._find_left_out(scan=True)
     except (DecodeFailedError, UnreadableBagError):
-        return None, None
+        return _Action()
     numbers, text = numeric_columns(pl.Schema(schema)), other_columns(pl.Schema(schema))
     left = numbers if format == "lerobot" else [c for c in schema if c != "timestamp_ns"]
     alone = described(view).alone
     if alone and format == "lerobot" and gives_pictures(view):
-        return "its pictures would be an observation", left
+        return _Action("its pictures would be an observation", left)
     lists = {name: what for name, what in text.items() if what != "text" and format == "lerobot"}  # of a decoder of one's own
     if lacks := _not_decoded(view) if alone else {**lists, **left_out.data()}:
-        return lacks, left
+        return _Action(lacks, left)
     if any(not _NO_COMMAND.search(c) for c in numbers) or text and format == "rlds":
-        return None, left
+        return _Action(None, left, alike=alike)
     if lacks := {**text, **{name: what for name, what in left_out.for_all().items() if not name.endswith("layout.dim")}}:
-        return lacks, left
-    return "it has no data but a time stamp" if any(not c.endswith("data_offset") for c in left) else "it has no data", left
+        return _Action(lacks, left)
+    stamped = any(not c.endswith("data_offset") for c in left)
+    return _Action("it has no data but a time stamp" if stamped else "it has no data", left)
 
 
 def _lacks_text(lacks: "dict[str, str] | str", sizes: bool) -> str:

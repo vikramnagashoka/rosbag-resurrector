@@ -372,7 +372,8 @@ class EpisodeTooLargeError(ResurrectorError, ValueError):
 class NotAnActionError(ResurrectorError, ValueError):
     """An action topic of a LeRobot or RLDS dataset with data that an action
     has no place for (pixels, points, a trajectory), so that the action would
-    be what else is in the message, or nothing.
+    be what else is in the message, or nothing. Also one without a message, or
+    a value, where the dataset has rows.
 
     ``topics`` is ``{topic: what's wrong with it}`` and ``why`` all of that,
     without the way out. ``nothing_left`` is whether none of them has

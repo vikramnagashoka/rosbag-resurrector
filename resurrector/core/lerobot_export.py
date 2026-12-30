@@ -459,18 +459,18 @@ def frames_on_grid(view: "TopicView", grid: np.ndarray) -> Iterator[np.ndarray]:
 
 
 @dataclass
-class _Span:
+class TopicSpan:
     """When a topic has messages, and what it gives a frame."""
 
     topic: str
     first: int
     last: int
     count: int
-    useful: bool  # has a camera image or a numeric field
-    left_out: dict[str, str]  # its :func:`other_columns`, unless it isn't useful
+    useful: bool = True  # has a camera image or a numeric field
+    left_out: dict[str, str] = field(default_factory=dict)  # its :func:`other_columns`, unless it isn't useful
 
 
-def _span(view: "TopicView", pictures: bool) -> _Span | None:
+def _span(view: "TopicView", pictures: bool) -> TopicSpan | None:
     """The span of ``view``, a camera if ``pictures``, or None if it has no messages."""
     from resurrector.core.export import topic_chunks
 
@@ -495,7 +495,7 @@ def _span(view: "TopicView", pictures: bool) -> _Span | None:
         first = lo if first is None else min(first, lo)
         last = hi if last is None else max(last, hi)
         count += n
-    return None if first is None else _Span(view.name, first, last, count, useful, left_out)
+    return None if first is None else TopicSpan(view.name, first, last, count, useful, left_out)
 
 
 # An episode that covers less of the topics' time than this gets a warning
@@ -503,15 +503,21 @@ def _span(view: "TopicView", pictures: bool) -> _Span | None:
 _SHORT_EPISODE = 0.9
 
 
-def _grid_bounds(bf: "BagFrame", spans: Sequence[_Span]) -> tuple[int, int]:
-    """The time range in which every topic has a value: from the last one's
-    first message to the first one's last message. A topic with one message
-    (a map, a robot description, a goal) holds from then on, so it doesn't
-    end the episode. Messages start with ``where``, and count time from the
-    recording's start, also for a split or a slice of it."""
+def episode_ends(spans: Sequence[TopicSpan]) -> tuple[TopicSpan, TopicSpan]:
+    """The topics that start and end the time in which every topic has a
+    value: from the last one's first message to the first one's last message.
+    A topic with one message (a map, a robot description, a goal) holds from
+    then on, so it doesn't end the episode."""
     late = max(spans, key=lambda s: s.first)
     ending = [s for s in spans if s.count > 1]
-    early = min(ending, key=lambda s: s.last) if ending else max(spans, key=lambda s: s.last)
+    return late, min(ending, key=lambda s: s.last) if ending else max(spans, key=lambda s: s.last)
+
+
+def _grid_bounds(bf: "BagFrame", spans: Sequence[TopicSpan]) -> tuple[int, int]:
+    """The time range between the :func:`episode_ends`. Messages start with
+    ``where``, and count time from the recording's start, also for a split or
+    a slice of it."""
+    late, early = episode_ends(spans)
     start, end = late.first, early.last
 
     def at(ns: int) -> str:
@@ -596,12 +602,12 @@ class _Episode:
     labels: dict[str, str] = field(default_factory=dict)      # see _labels
     rounded: list[str] = field(default_factory=list)          # fields float32 has too few digits for
     no_numbers: dict[str, str] = field(default_factory=dict)  # {topic left out though it has messages: why}
-    left_out: dict[str, dict[str, str]] = field(default_factory=dict)  # by topic, see _Span
+    left_out: dict[str, dict[str, str]] = field(default_factory=dict)  # by topic, see TopicSpan
 
 
 def _resample_topics(
     bf: "BagFrame", topics: Sequence[str], grid: np.ndarray, labels: dict[str, str] | None = None,
-    rounded: list[str] | None = None,
+    rounded: list[str] | None = None, no_numbers: dict[str, str] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Every numeric field of each topic on ``grid``, as float32 columns.
 
@@ -612,8 +618,8 @@ def _resample_topics(
     holds the field's previous value or, before its first value, its
     first value, with a warning naming the frames filled that way: NaN
     would make LeRobot's statistics for the field NaN. Fields with no
-    value at any frame are dropped. Those :func:`_float32_rounds` are added
-    to ``rounded``.
+    value at any frame are dropped, and a topic without any other is added to
+    ``no_numbers``. Those :func:`_float32_rounds` are added to ``rounded``.
     """
     from resurrector.core.sync import views_of
 
@@ -633,7 +639,9 @@ def _resample_topics(
         df = asof_on_grid(_all(), grid, None).drop("timestamp_ns")
         cols = [c for c in df.columns if df[c].null_count() < df.height]
         if not cols:
-            logger.warning("Topic %s has no numeric fields; skipped for LeRobot", topic)
+            logger.warning("Topic %s has no numbers in the dataset's frames, so it is not in the dataset", topic)
+            if no_numbers is not None:
+                no_numbers[topic] = "no numbers in the dataset's frames"
             continue
         df = df.select(cols)
         late = {c: int(df[c].is_not_null().arg_true()[0]) for c in cols}
@@ -772,10 +780,10 @@ def _plan_episode(
     grid = build_grid(*_grid_bounds(bf, list(spans.values())), fps)
 
     rounded: list[str] = []
-    state, state_names = _resample_topics(bf, state_topics, grid, labels, rounded)
+    state, state_names = _resample_topics(bf, state_topics, grid, labels, rounded, no_numbers)
     action, action_names = (None, [])
     if act_topics:
-        action, action_names = _resample_topics(bf, act_topics, grid, labels, rounded)
+        action, action_names = _resample_topics(bf, act_topics, grid, labels, rounded, no_numbers)
     if state.shape[1] == 0 and not image_views:
         raise ValueError(
             f"{here()}Only the action topics ({', '.join(act_topics)}) have numbers to export, and a LeRobot dataset needs "
@@ -964,8 +972,8 @@ def export_lerobot(
         TopicNotFoundError: A bag lacks one of ``topics`` or
             ``action_topics``.
         NotAnActionError: One of the ``action_topics`` has data that an
-            action has no place for (a ``ValueError``). Raised before
-            anything is encoded.
+            action has no place for, or none has a value in a frame (a
+            ``ValueError``). Raised before anything is encoded.
         EmptyExportError: No bag has any messages on the selected topics
             (a ``ValueError``).
         EpisodeMismatchError: The bags don't have the same fields and image
@@ -977,6 +985,7 @@ def export_lerobot(
     from resurrector.core.export import (
         LEROBOT_BAGS,
         check_actions,
+        check_fps,
         check_one_bag,
         check_topics,
         export_about,
@@ -986,6 +995,7 @@ def export_lerobot(
         with_action_topics,
     )
     from resurrector.core.output_folder import output_folder
+    from resurrector.core.rows_taken import Rows
     from resurrector.core.topic_names import each_clash_once
 
     import_lerobot_dataset()
@@ -1001,7 +1011,7 @@ def export_lerobot(
     chosen = list(dict.fromkeys(t for _, names in episodes for t in names))
     for bf, wanted in episodes:
         check_topics(bf, wanted)
-    check_actions(episodes, action_topics, "lerobot", allow_any_action)
+    check_actions(episodes, action_topics, Rows("lerobot", check_fps(fps)), allow_any_action)
     about = export_about("lerobot", chosen, bags)
     with each_clash_once(), output_folder(
         root, export_names(chosen, "lerobot", True), overwrite=overwrite, about=about, alone=True,
@@ -1009,7 +1019,7 @@ def export_lerobot(
         result = write_lerobot(
             episodes, folder, name=root.name,
             fps=fps, task=task, action_topics=action_topics,
-            repo_id=repo_id, robot_type=robot_type, use_videos=use_videos,
+            repo_id=repo_id, robot_type=robot_type, use_videos=use_videos, allow_any_action=allow_any_action,
         )
         result.list_in(about)
         about["fields_left_out"] = left_out_of(episodes, "lerobot", about)
@@ -1056,8 +1066,9 @@ class LeRobotWriter:
         robot_type: str | None = None,
         use_videos: bool = True,
         split: str = "",
+        allow_any_action: bool = False,
     ):
-        from resurrector.core.export import check_fps, episode_names
+        from resurrector.core.export import check_fps, episode_names, no_action_value
 
         import_lerobot_dataset()
         self.root, self.name, self.fps, self.task, self.split = root, name, check_fps(fps), task, split
@@ -1124,6 +1135,10 @@ class LeRobotWriter:
             )
         self.camera_keys = _camera_keys(list(self.shapes))
         first = self.plans[0]
+        # The error for an action without a number in any frame, of this split and the others.
+        self._no_action = None if allow_any_action or not action_topics or any(
+            ep.action is not None and not np.isnan(ep.action).all() for ep in self.plans
+        ) else no_action_value(episodes, action_topics, "frame")
         self.result = LeRobotExportResult(
             path=root,
             episodes=len(self.plans),
@@ -1144,6 +1159,9 @@ class LeRobotWriter:
         """Give the splits of one export the same fields in the same order.
         :class:`EpisodeMismatchError` if they don't have the same ones."""
         first = splits[0]
+        if not all(w._no_action for w in splits):  # noqa: SLF001
+            for w in splits:
+                w._no_action = None  # noqa: SLF001
         _check_same_features([(w.split, w.contents[0][1]) for w in splits], splits=True)
         names = first.result.state_names, first.result.action_names
         for writer in splits[1:]:
@@ -1151,6 +1169,8 @@ class LeRobotWriter:
             writer.result.state_names, writer.result.action_names = names
 
     def write(self, on_bag: Callable[[int, int, str], None] | None = None) -> None:
+        if self._no_action:
+            raise self._no_action
         self.root.rmdir()  # LeRobot creates its own
         dataset = None
         first = self.plans[0]

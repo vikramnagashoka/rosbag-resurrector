@@ -35,7 +35,7 @@ from resurrector.core.topic_names import comma_note, topic_list
 from resurrector.core.units import FOREVER_NS, ms_to_ns, read_limit, sec_to_ns, whole_number
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
-    _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
+    _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking, registered_decoder,
 )
 from resurrector.ingest.health_check import (
     MISSING_FILE_ADVICE, BagHealthReport, HealthChecker, HealthConfig, HealthIssue, Severity,
@@ -273,7 +273,7 @@ class TopicView:
     def _left_out_key(self) -> tuple:
         st = self._bag_path.stat()
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, self._topic_name,
-                self._start_time_ns, self._end_time_ns, _DECODER_REGISTRY.get(self.message_type))
+                self._start_time_ns, self._end_time_ns, registered_decoder(self.message_type))
 
     def _find_left_out(self, scan: bool) -> LeftOut:
         key = self._left_out_key()
@@ -1322,7 +1322,8 @@ class BagFrame:
                 written.
             NotAnActionError: One of the ``action_topics`` has data that an
                 action has no place for: a camera, a point cloud, a
-                trajectory, bytes, or only text in ``lerobot`` (also a
+                trajectory, bytes, or only text in ``lerobot``; or none has
+                a value where the dataset has rows (also a
                 ``ValueError``); nothing is written.
             EpisodeTooLargeError: ``rlds`` of more data than one 2 GB
                 record holds; nothing is written.

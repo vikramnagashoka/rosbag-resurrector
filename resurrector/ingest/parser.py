@@ -1136,7 +1136,8 @@ def register_decoder(msg_type: str, decoder: DecoderFn) -> None:
             Raise any exception to indicate parse failure — the parser
             catches it and surfaces a ``_parse_error`` placeholder.
 
-    Re-registration is allowed and replaces the existing decoder.
+    Re-registration is allowed and replaces the existing decoder. One in
+    a file that ``RESURRECTOR_DECODERS`` names never replaces yours.
 
     Example::
 
@@ -1157,6 +1158,14 @@ def register_decoder(msg_type: str, decoder: DecoderFn) -> None:
     _DECODER_REGISTRY[msg_type] = decoder
 
 
+def registered_decoder(msg_type: str) -> DecoderFn | None:
+    """The registered decoder for ``msg_type``, the user's own before a
+    built-in one, or None. Every lookup goes through here: it loads the
+    Python files in ``RESURRECTOR_DECODERS`` first."""
+    custom_decoders.load_env_python()
+    return _DECODER_REGISTRY.get(msg_type)
+
+
 def unregister_decoder(msg_type: str) -> bool:
     """Remove a registered decoder. Returns True if one was present.
 
@@ -1165,11 +1174,13 @@ def unregister_decoder(msg_type: str) -> bool:
     bag embeds, or comes back as ``_unparsed`` placeholders if it has
     none, until another decoder is registered.
     """
+    custom_decoders.load_env_python()  # or it would come back when a bag is read
     return _DECODER_REGISTRY.pop(msg_type, None) is not None
 
 
 def list_decoders() -> list[str]:
     """Return all message types with a registered decoder, sorted."""
+    custom_decoders.load_env_python()
     return sorted(_DECODER_REGISTRY.keys())
 
 
@@ -1183,7 +1194,7 @@ def _parse_cdr_message(msg_type: str, data: bytes) -> dict[str, Any]:
     caught here and surfaced in the returned dict rather than
     propagating up — so one bad message doesn't abort a whole bag scan.
     """
-    return _decode_with(_DECODER_REGISTRY.get(msg_type), msg_type, data)
+    return _decode_with(registered_decoder(msg_type), msg_type, data)
 
 
 def _channel_ids(summary, topics: Iterable[str] | None) -> list[int] | None:
@@ -1250,7 +1261,7 @@ def _choose_decoder(
     """
     if isinstance(channel, _LostChannel):
         return None, None, channel.lost
-    decoder = _DECODER_REGISTRY.get(msg_type)
+    decoder = registered_decoder(msg_type)
     not_cdr = _not_cdr(channel, schema)
     if not_cdr is not None:
         own = decoder is not None and decoder not in _BUILTIN_DECODERS
@@ -1585,7 +1596,7 @@ def described(view) -> Described:
     message in which it gives anything."""
     if view.message_type not in _METADATA_ONLY:
         return Described(False, False)
-    if _DECODER_REGISTRY.get(view.message_type) in _METADATA_DECODERS:
+    if registered_decoder(view.message_type) in _METADATA_DECODERS:
         return Described(True, True)
     with peeking(), closing(view.iter_messages()) as messages:
         fields = next((set(m.data) for m in messages if m.data and "_parse_error" not in m.data), set())
