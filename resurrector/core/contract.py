@@ -557,7 +557,7 @@ def load_contract(path: str | Path) -> Contract:
     """Read a contract file (.yaml/.yml, else JSON).
 
     Raises:
-        ContractError: not UTF-8, not valid JSON/YAML, an unknown key, a
+        ContractError: not UTF-8, invalid JSON/YAML, a repeated or unknown key, a
             value of the wrong type, or a contract that requires nothing.
     """
     path = user_path(path)
@@ -565,18 +565,48 @@ def load_contract(path: str | Path) -> Contract:
         text = path.read_text(encoding="utf-8-sig")  # -sig: PowerShell 5 writes a BOM
     except UnicodeDecodeError as e:
         raise ContractError(f"not UTF-8 text ({e.reason} at byte {e.start})", path=path) from None
+
+    def duplicate(key: str, where: str | None = None) -> ContractError:
+        return ContractError(f"duplicate key {key!r}. Specify each key only once.", where, path)
+
     if _is_yaml(path):
         try:
             import yaml
         except ImportError as e:
             raise _no_yaml("Reading") from e
+
+        class ContractLoader(yaml.SafeLoader):
+            def compose_mapping_node(self, anchor):
+                # Check explicit keys before PyYAML expands << merges. A single
+                # local override of an inherited default is valid.
+                node = super().compose_mapping_node(anchor)
+                seen = set()
+                for key, _ in node.value:
+                    if isinstance(key, yaml.ScalarNode):
+                        # SafeLoader rewrites !!value keys to strings when it
+                        # flattens the mapping, so they can replace plain keys.
+                        tag = "tag:yaml.org,2002:str" if key.tag == "tag:yaml.org,2002:value" else key.tag
+                        identity = (tag, key.value)
+                        if identity in seen:
+                            raise duplicate(key.value, f"line {key.start_mark.line + 1}")
+                        seen.add(identity)
+                return node
+
         try:
-            data = yaml.safe_load(text)
+            data = yaml.load(text, Loader=ContractLoader)
         except yaml.YAMLError as e:
             raise ContractError(f"not valid YAML: {' '.join(str(e).split())}", path=path) from None
     else:
+        def unique_mapping(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise duplicate(key)
+                result[key] = value
+            return result
+
         try:
-            data = json.loads(text)
+            data = json.loads(text, object_pairs_hook=unique_mapping)
         except json.JSONDecodeError as e:
             raise ContractError(f"not valid JSON: {e.msg} at line {e.lineno} column {e.colno}",
                                 path=path) from None

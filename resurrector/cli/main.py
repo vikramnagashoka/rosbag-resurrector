@@ -4393,6 +4393,15 @@ def tool_cmd(
         args = json.loads(args_json[0], object_pairs_hook=agent_tools.unique_keys) if args_json else {}
         if not isinstance(args, dict):
             raise ValueError("not a JSON object")
+        # For integer parameters only, recover the original decimal literal.
+        # json.loads can round e.g. 0.99999999999999999 to offset 1. Keep
+        # numbers in paths, topic lists and nested settings in their JSON types.
+        if spec and any(isinstance(v, float) for v in args.values()):
+            types = agent_tools.param_types(spec.fn)
+            decimal_args = [k for k, v in args.items() if isinstance(v, float) and int in types.get(k, ())]
+            if decimal_args:
+                literals = json.loads(args_json[0], parse_float=str)
+                args.update((k, literals[k]) for k in decimal_args)
     except (ValueError, RecursionError) as e:
         reject(f"--args can't be read: {e}.",
                'Pass one JSON object in single quotes, e.g. --args \'{"bag": "run.mcap"}\'.')
