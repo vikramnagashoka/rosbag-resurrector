@@ -7,13 +7,15 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 from httpx import AsyncClient, ASGITransport
 
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
-from resurrector.bridge.server import create_bridge_app
+from resurrector.bridge.buffer import Outgoing
+from resurrector.bridge.server import BridgeServer, create_bridge_app
 
 
 @pytest.fixture
@@ -38,6 +40,30 @@ def client(bridge_app):
     return AsyncClient(transport=transport, base_url="http://test")
 
 
+def _sent_so_far(ws):
+    """Drain a quiet playback connection, including notices after the last batch.
+
+    A command reply can overtake queued data. Send a test marker through the
+    same FIFO as the data, then another after the sender has finished that
+    batch (it sends filter errors and topic notes after the data).
+    """
+    command = BridgeServer._client_command
+
+    async def marked(server, client, cmd):
+        if cmd == {"type": "test_marker"}:
+            client.queue.put(Outgoing("/test_marker", 0, '{"type":"test_marker"}'))
+            return None
+        return await command(server, client, cmd)
+
+    got = []
+    with patch.object(BridgeServer, "_client_command", marked):
+        for _ in range(2):
+            ws.send_json({"type": "test_marker"})
+            while (message := ws.receive_json()).get("type") != "test_marker":
+                got.append(message)
+    return got
+
+
 def _play_through(client, topics):
     """The JSON messages a client subscribed to ``topics`` gets of the whole bag."""
     messages, notes = [], []
@@ -49,13 +75,10 @@ def _play_through(client, topics):
         while (status := client.get("/api/status").json())["state"] != "stopped" or status["progress"] < 1:
             assert time.monotonic() < give_up, status
             time.sleep(0.02)
-        time.sleep(0.2)
-        ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})  # answers an error
-        while True:
-            message = ws.receive_json()
-            if message.get("type") == "error":
-                return messages, notes
+        for message in _sent_so_far(ws):
+            assert message.get("type") != "error", message
             (notes if "type" in message else messages).append(message)
+    return messages, notes
 
 
 class TestWhatAClientGets:
@@ -190,9 +213,7 @@ class TestWhatAClientGets:
                 ws.send_json({"type": "playback_control", "action": "play"})
                 while client.get("/api/status").json()["progress"] < 1:
                     time.sleep(0.02)
-                time.sleep(0.2)
-                ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})
-                while (message := ws.receive_json()).get("kind") != "playback_control":
+                for message in _sent_so_far(ws):
                     (errors if message.get("type") == "error" else notes if "type" in message else messages).append(message)
         assert messages == []
         [error] = errors
