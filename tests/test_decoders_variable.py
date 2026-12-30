@@ -383,6 +383,23 @@ def test_a_decoder_file_that_reads_a_bag_in_threads_has_an_end(bags, tmp_path, m
     """The threads wait for the file, and it for them. Would catch: a command that never ends, and says nothing."""
     bag, topic, msg_type = bags["the bag"]
     monkeypatch.setattr(custom_decoders, "_WAIT_SEC", 0.3)
+    waits, lock = [], custom_decoders._env_lock
+
+    class Counted:
+        def acquire(self, timeout):
+            waits.append(timeout)
+            return lock.acquire(timeout=timeout)
+
+        def release(self):
+            lock.release()
+
+        def __enter__(self):
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    monkeypatch.setattr(custom_decoders, "_env_lock", Counted())
     pool = decoder(tmp_path / "pool.py", msg_type, before=POOL.format(bag=str(bag), topic=topic))
     variable(monkeypatch, pool)
     got = []
@@ -390,7 +407,8 @@ def test_a_decoder_file_that_reads_a_bag_in_threads_has_an_end(bags, tmp_path, m
     started = time.monotonic()
     thread.start()
     thread.join(20)
-    assert got == [["x"]] and time.monotonic() - started < 10  # only the first of the 6 waits
+    assert got == [["x"]] and time.monotonic() - started < 10
+    assert waits.count(0.3) <= 3  # the command's own and, at most, the first of each of the 2 threads: not all 6 reads
     [said] = caplog.messages
     assert "can't load" in said and "pool.py" in said and "in threads of its own never is" in said
     variable(monkeypatch)

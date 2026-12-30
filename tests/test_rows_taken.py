@@ -15,6 +15,7 @@ import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 
+from resurrector.agent import tools
 from resurrector.core import rows_taken
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.concatenated import concatenate_bags
@@ -548,3 +549,13 @@ def test_an_observation_without_a_number_in_the_frames_is_listed(tmp_path, caplo
     skipped = {(s["topic"], s["reason"]) for s in read_listing(tmp_path / "out")["skipped_topics"]}
     assert ("/cmd", "no numbers in the dataset's frames") in skipped
     assert "Topic /cmd has no numbers in the dataset's frames, so it is not in the dataset" in caplog.text
+
+
+def test_an_agent_reads_once_that_a_topic_was_left_out(anywhere, fake_lerobot, monkeypatch):  # noqa: F811
+    """Would catch: the same thing in skipped_topics and again as a note."""
+    monkeypatch.setattr("resurrector.core.export.dependency_error", lambda format: None)  # with LeRobot or without
+    bag = record(anywhere / "b.mcap", lambda t: 0 if t <= 2000 else 3)
+    result = tools.call("export", {"bag": str(bag), "topics": ["/obs", "/cmd"], "format": "lerobot"},
+                        tools.make_context(anywhere / "out"))
+    assert [t["topic"] for t in result["skipped_topics"]] == ["/cmd"], result
+    assert not [n for n in result.get("notes", []) if "/cmd" in n]
