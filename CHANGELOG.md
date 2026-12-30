@@ -6,19 +6,30 @@ Each release has a **What's New** one-liner summary followed by feature lists gr
 
 ---
 
-## [Unreleased]
+## [0.10.0] — 2026-12-29
 
-**What's new in 0.10.0** — Automate recording checks with 13 agent tools
-and five installable skills, then export aligned sensor data with lower
-peak memory use.
+### What's new
+
+Use 13 tools and five installable skills to check ROS recordings, locate an
+incident, retrieve the nearest camera frame and export synchronized data.
+
+Run `resurrector tool --list` to discover the tools. To add just the triage
+workflow to a Codex project, run
+`resurrector agent install --for codex --skill triage --skills-only`.
+
+**Upgrading from 0.9.0?** Rescan your recordings to refresh health scores.
+Recheck rate thresholds for topics that start late or stop early. Explicit
+sync tolerances now apply to every method. Use a fresh export folder when
+you want to keep the previous files. See the upgrade notes below for details.
 
 ### Performance
 
-Syncing topics of over 1M messages takes about a fifth of the memory, at
-the same speed. Four 1 kHz topics of 1.05M messages each, MacBook Air M5,
-Python 3.12, memory added by the call:
+In a benchmark with four 1 kHz topics of 1.05 million messages each,
+streaming synchronization used about a fifth of the memory it used in
+0.9.0. The table shows the memory added by each call on a MacBook Air M5
+with Python 3.12.
 
-| | v0.9.0 | Now |
+| Operation | v0.9.0 | v0.10.0 |
 |---|---|---|
 | `iter_synchronize` | 730 MB | 130 MB |
 | `export(sync=True)`, Parquet | 810 MB | 160 MB |
@@ -37,10 +48,14 @@ Python 3.12, memory added by the call:
 
 ### Coding agents
 
-Bag tools for Claude Code, Codex, Cursor and VS Code Copilot. Each
-result stays under 24 KB of JSON, and memory stops growing once a topic
-fills a chunk of 50,000 messages. One IMU topic in a 100 s and an 800 s
-synthetic bag (100K and 800K messages), MacBook Air M5, Python 3.12:
+Claude Code, Codex, Cursor and VS Code Copilot can use the same bag tools.
+Each JSON result has a default budget of 24 KiB. MCP framing, image
+attachments and saved files are separate.
+
+The measurements below compare 100 s and 800 s synthetic bags with IMU
+and joint state data on a MacBook Air M5 with Python 3.12. The sync test
+forces streaming. By default, sync loads the input topics into memory
+unless at least one has more than 1 million messages.
 
 | Tool | Peak memory, 100 s to 800 s bag | Result size |
 |---|---|---|
@@ -77,7 +92,7 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   `result.json` with every list in full beside its table.
 - Results carry `notes`: what was rounded, left out or guessed, in a
   sentence each. `find_bags` lists the bags it can't read and why.
-- `RESURRECTOR_AGENT_MAX_BYTES` changes the 24 KB. The least is 2,048.
+- Set `RESURRECTOR_AGENT_MAX_BYTES` to change the budget. The minimum is 2,048 bytes.
 - `resurrector mcp` serves them over stdio, or streamable HTTP on
   127.0.0.1 with `--http`. Hosts that support it ask you what to do
   about a topic with no message definition; long calls report progress
@@ -97,6 +112,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   for optional arguments. This can select all topics or skip a contract.
   Pass topic and field names as nonempty lists and use whole numbers for
   offsets. A decoder retry preserves an unlimited sync tolerance.
+- **Automated quality checks.** A successful `run_qc` call can return
+  `passed: false`. Verify the contract path and require `passed: true`
+  before accepting a recording.
 - **Recording contracts.** JSON and YAML files with repeated keys now
   fail to load, including repeated topics and rate limits. Combine the
   requirements into a single rule per topic before running CI.
@@ -551,6 +569,13 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   `/scene/markers` takes `max_points`. Clouds and markers come with their
   own `t_sec` and the `transforms` of that time. Exports take `sync_method`, and
   `/api/bridge/start` takes `topics` and `loop`.
+
+### Test counts
+
+- Python 3.14 on macOS ran 10,528 passing tests with 136 skips. Separate
+  environments covered 124 of those skips and the 59 memory checks.
+- The dashboard passed 548 unit tests and 252 browser tests. One browser
+  screenshot check was skipped.
 
 ## [0.9.0] — 2026-11-25
 
