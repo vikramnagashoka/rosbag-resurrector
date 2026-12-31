@@ -776,6 +776,7 @@ TWO_DAYS = {  # rows of /a on Monday, on Tuesday, both at 100 Hz, then /b on Tue
     "before, then NaN": (1000, 10, scalars([DAY - 1, *every(0.01, DAY, DAY + 0.1)], [1] + [NAN] * 10), "nearest", 1,
                          "No row has a value of /b: the messages nearest to some rows have none, and the others are in a recording without a message of it."),
     "few on Monday": (10, 500, scalars([DAY + 2]), "nearest", 20, "Only 5 of 510 rows have a value of /b: it has 1 message, " + "and tolerance_ms is 20 ms. Raise it to match more."),
+    "two on Tuesday": (10, 1500, scalars([DAY + 2, DAY + 4]), "nearest", 20, "Only 10 of 1,510 rows have a value of /b: it has 2 messages, and tolerance_ms is 20 ms. Raise it to match more."),
     "one for 50 rows of its own": (2000, 600, scalars([DAY, *every(0.4, DAY + 0.104, DAY + 6)]), "nearest", 1,
                                    "Only 1 of 2,600 rows has a value of /b: the nearest message is 4 ms or more from 599 of the others, and tolerance_ms is 1 ms. Raise it to match more."),
 }
