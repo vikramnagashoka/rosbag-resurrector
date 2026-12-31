@@ -716,7 +716,7 @@ def test_few_rows_of_joined_bags(tmp_path, caplog, monkeypatch, engine, fields):
     df = concatenate_bags(paths).sync(BOTH, tolerance_ms=10, anchor="/a", engine=engine)
     assert (df.height, df["b__data"].is_not_nan().sum()) == (1200, 4)
     assert [m for m in caplog.messages if "rows" in m] == [
-        "Only 4 of 1,200 rows have a value of /b: it has 20 messages, " + RAISE.format(10) + "."]  # held, all rows of the other bag would have one
+        "Only 4 of 1,200 rows have a value of /b: the nearest message is 11 ms or more from 596 of the others, " + RAISE.format(10) + "."]  # held, all rows of the other bag would have one
 
 
 @pytest.mark.parametrize("engine", ["eager", "streaming"])
@@ -748,7 +748,7 @@ def test_a_topic_of_joined_bags_is_away_from_the_rows_by_time(tmp_path, caplog, 
     caplog.clear()
     just_off = write(tmp_path / "just_off.mcap", {"/a": scalars(every(0.01, 5, 7)), "/b": scalars([5, *every(0.01, 5.014, 7)])})
     concatenate_bags([just_off, next_day]).sync(BOTH, tolerance_ms=1, anchor="/a", engine=engine)
-    assert caplog.messages == ["Only 1 of 300 rows has a value of /b: the nearest message is 4 ms or more from the others, and tolerance_ms is 1 ms. "
+    assert caplog.messages == ["Only 1 of 300 rows has a value of /b: the nearest message is 4 ms or more from 199 of the others, and tolerance_ms is 1 ms. "
                                "Raise it to match more."]
 
 
@@ -767,6 +767,49 @@ def test_rows_of_a_day_without_the_topic(tmp_path, caplog, engine, method, b, sa
     concatenate_bags([monday, tuesday]).sync(BOTH, method, 1, "/a", engine=engine)
     [said] = [m for m in caplog.messages if "too few" not in m] or [says]
     assert said.startswith(says) and ("Raise it" in said) == (b == [0.004] and method != "interpolate")
+
+
+DAY = 86400
+TWO_DAYS = {  # rows of /a on Monday, on Tuesday, both at 100 Hz, then /b on Tuesday, the method and limit, and what is said
+    "most NaN": (2000, 1000, scalars(every(0.01, DAY, DAY + 10), [1] * 5 + [NAN] * 995), "nearest", 1,
+                 "Only 5 of 3,000 rows have a value of /b: the messages nearest to 995 of the others have none."),
+    "before, then NaN": (1000, 10, scalars([DAY - 1, *every(0.01, DAY, DAY + 0.1)], [1] + [NAN] * 10), "nearest", 1,
+                         "No row has a value of /b: the messages nearest to some rows have none, and the others are in a recording without a message of it."),
+    "few on Monday": (10, 500, scalars([DAY + 2]), "nearest", 20, "Only 5 of 510 rows have a value of /b: it has 1 message, " + "and tolerance_ms is 20 ms. Raise it to match more."),
+    "one for 50 rows of its own": (2000, 600, scalars([DAY, *every(0.4, DAY + 0.104, DAY + 6)]), "nearest", 1,
+                                   "Only 1 of 2,600 rows has a value of /b: the nearest message is 4 ms or more from 599 of the others, and tolerance_ms is 1 ms. Raise it to match more."),
+}
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("case", TWO_DAYS)
+def test_rows_of_a_day_without_the_topic_are_counted_apart(tmp_path, caplog, case, engine):
+    """Would catch: "86380.01 s or more from 2,000 of the others. Raise it", or a few such rows as the reason for all of them."""
+    monday, tuesday, b, method, tolerance, says = TWO_DAYS[case]
+    bags = [write(tmp_path / "monday.mcap", {"/a": scalars(every(0.01, 0, monday / 100))}),
+            write(tmp_path / "tuesday.mcap", {"/a": scalars(every(0.01, DAY, DAY + tuesday / 100)), "/b": b})]
+    df = concatenate_bags(bags).sync(BOTH, method, tolerance, "/a", engine=engine)
+    assert df.height == monday + tuesday and caplog.messages == [says]
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_rows_between_two_other_days(tmp_path, caplog, engine):
+    """Would catch: "no row is between two of its messages" of a table with rows of the day between."""
+    days = [{"/b": scalars([1])}, {"/a": scalars([DAY])}, {"/a": scalars([2 * DAY + 5]), "/b": scalars([2 * DAY + 1, 2 * DAY + 2])}]
+    paths = [write(tmp_path / f"{i}.mcap", {**day, "/c": scalars([i * DAY + 1])}) for i, day in enumerate(days)]
+    concatenate_bags(paths).sync([*BOTH, "/c"], "interpolate", 2000, "/a", engine=engine)
+    assert "No row has a value of /b: no row is between two of its messages in its own recording." in caplog.messages
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_rows_with_a_value_of_the_other_trial_are_not_without_one(tmp_path, caplog, engine):
+    """Would catch: "5,000 of the others", with the 20 that have a value of the other trial."""
+    long = write(tmp_path / "1.mcap", {"/a": scalars(every(0.01, 0, 50))})
+    short = write(tmp_path / "2.mcap", {name: scalars(every(0.01, 0, 0.2)) for name in BOTH})
+    df = concatenate_bags([long, short]).sync(BOTH, "nearest", 1, "/a", engine=engine)
+    assert (df.height, df["b__data"].is_not_nan().sum()) == (5020, 40)
+    assert caplog.messages[0] == "Only 40 of 5,020 rows have a value of /b: the others are in a recording without a message of it."
+    assert caplog.messages[1].startswith("Rows of one bag have values of another: /b in 20 rows.")
 
 
 @pytest.mark.parametrize("engine", ["eager", "streaming"])
@@ -805,6 +848,38 @@ def test_a_field_left_out_is_the_reason_where_it_has_the_values(tmp_path, caplog
 
 
 LATE = "its fields that start later aren't in the table"
+
+
+@pytest.mark.parametrize("n, says", [(5, "Only 5 of 1,000 rows have"), (0, "No row has")])
+@pytest.mark.parametrize("late_from", [100, 900, 1000])
+def test_a_field_left_out_of_the_anchor(tmp_path, caplog, monkeypatch, n, says, late_from):
+    """Would catch: "the others have none" of 900 messages of the anchor that have one in the field that was left out."""
+    for name in "SCHEMA_ROWS", "_MIN_READ_CHUNK":
+        monkeypatch.setattr(sync_module, name, 32)
+    b = [(t, {"p": [1.0 if i < n else NAN], "q": [2.0] if i >= late_from else []}) for i, t in enumerate(every(0.01, 0, 10))]
+    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, 10)), "/b": ("t/msg/L", "float64[] p\nfloat64[] q\n", b)})), BOTH)
+    chunks = list(iter_synchronize(views, anchor="/b", engine="streaming", chunk_size=64))
+    why = LATE if late_from == 100 else f"the rows are its messages, and {'the others' if n else 'they'} have none"
+    assert caplog.messages[late_from < 1000:] == [f"{says} a value of /b: {why}."] and not any("\0" in c for k in chunks for c in k.columns)
+
+
+@pytest.mark.parametrize("method, rows, says", [
+    # each second message has it, at 2.01, 2.03, ...
+    ("interpolate", every(0.02, 2.005, 9), "the messages around the rows have no field with a value on both sides"),
+    ("nearest", every(0.02, 2.013, 9), LATE),
+    ("sample_and_hold", every(0.02, 12, 15), "its last message comes 2.01 s before the first row"),
+    ("nearest, q is NaN", every(0.02, 2.013, 9), "the messages nearest to the rows have none"),
+])
+def test_a_field_left_out_that_gives_no_row_a_value_is_no_reason(tmp_path, caplog, monkeypatch, method, rows, says):
+    """Would catch: "aren't in the table" where the row would have no value with the field either, and "has none either"
+    of a message that has one in it."""
+    for name in "SCHEMA_ROWS", "_MIN_READ_CHUNK":
+        monkeypatch.setattr(sync_module, name, 32)
+    b = [(t, {"p": [NAN], "q": [NAN if "NaN" in method else 2.0] if i >= 100 and i % 2 else []}) for i, t in enumerate(every(0.01, 0, 10))]
+    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(rows), "/b": ("t/msg/L", "float64[] p\nfloat64[] q\n", b)})), BOTH)
+    list(iter_synchronize(views, method.split(",")[0], anchor="/a", engine="streaming", chunk_size=64))
+    [left_out, said] = caplog.messages
+    assert "q.0" in left_out and said == f"No row has a value of /b: {says}."
 
 
 def test_what_waits_to_be_counted_is_small(monkeypatch):

@@ -799,7 +799,7 @@ class _Shown:
         # in a late column only, or is over the limit, and for how many of those there is one before. The least that one is over it, and whether all of
         # those are from before the first or after the last.
         self.bare = self.bare_late = self.over = self.over_later = 0
-        self.alone = 0  # those in a recording without a message of it
+        self.alone = 0  # those in a recording without a message of it, which aren't in the counts above
         self.nearest: tuple[int, bool] | None = None
         self.apart = bags is not None and bool(bags.apart.any())  # some rows are of another recording than some messages
         self.ends = "first", "last"  # what the rows at the ends of the table's time are called
@@ -825,11 +825,11 @@ class _Shown:
     def look(self, rows: pl.DataFrame, columns: list[str], at: int, own: np.ndarray | None, bags: _Bags | None) -> None:
         """Take note of some more rows of the finished table, from its row
         ``at`` on. ``own`` are the numbers of their bags."""
-        if self.is_anchor:
-            return
         times = rows["timestamp_ns"]
         if self.far in rows.columns:
             far = rows[self.far].fill_null(_NONE).to_numpy()
+            if bags:
+                far = np.where(self.has_some[own], far, _NONE)
             self.bare += int((far < 0).sum())
             self.bare_late += int((far == -2).sum())
             far = np.where(far < 0, _NONE, far)
@@ -840,6 +840,8 @@ class _Shown:
                 at_least = times.to_numpy()[far == least]
                 outside = bool(((at_least < self.all.first) | (at_least > self.all.last)).all())
                 self.nearest = min(self.nearest or (_NONE, True), (least, outside))
+        if self.is_anchor:
+            return
         if not bags:
             if self.can_hold and (times.min() < self.all.first or times.max() > self.all.last):
                 self.all.look(times.filter(rows.select(has_value(rows.schema, columns).alias("v"))["v"]))
@@ -874,7 +876,7 @@ class _Shown:
 
     def _have_none(self, method: str, rows: str) -> str:
         """That the messages at ``rows`` have no value, as far as the table can tell."""
-        return "its fields that start later aren't in the table" if self.bare_late * 2 > self.bare else _BARE[method].format(rows)
+        return _LEFT_OUT if self.bare_late * 2 > self.bare else _BARE[method].format(rows)
 
     def why_few(
         self, valued: int, without: int, messages: int, method: str, tolerance_ns: int | None, first: int, last: int, hz: float | None, in_table: bool,
@@ -890,15 +892,16 @@ class _Shown:
             return (f"most of those that have one aren't among the rows kept at {hz:g} Hz. "
                     f"Raise the rate ({called('downsample_hz')}) to get more")
         if self.is_anchor:
-            return "the rows are its messages, and the others have none"
-        if self.alone and valued * 100 >= valued + without - self.alone:  # in its own recordings it isn't rare
-            return f"{others(self.alone)} are in a recording without a message of it"
-        no_message = without - self.bare - self.over  # before the row, or on both sides of it
+            return _LEFT_OUT if self.bare_late * 2 > self.bare else "the rows are its messages, and the others have none"
+        ours = without - self.alone
+        if self.alone > ours and valued * 100 >= valued + ours:  # in its own recordings it isn't rare
+            return f"{others(self.alone)} are {_ALONE}"
+        no_message = ours - self.bare - self.over  # before the row, or on both sides of it
         if self.bare >= max(self.over, no_message):
             return self._have_none(method, others(self.bare))
         within, span = min(self.all.last, last) - max(self.all.first, first), _away(last - first)
         # With a message for one row in 50 or more, and a value in under one in 100, most of them match no row.
-        many = messages * 50 > without
+        many = messages * 50 > ours
         if text := self._outside(first, last):
             pass
         elif method == "sample_and_hold" and no_message > self.over:
@@ -935,18 +938,19 @@ class _Shown:
             return (f"those that have one aren't among the rows kept at {hz:g} Hz. "
                     f"Raise the rate ({called('downsample_hz')}){limit} to get some")
         if self.is_anchor:
-            return "the rows are its messages, and they have none"
+            return _LEFT_OUT if self.bare_late * 2 > self.bare else "the rows are its messages, and they have none"
         limit = "" if far is None else f", and {called('tolerance_ms')} is {_ms(tolerance_ns)} ms"
         if text := self._outside(first, last):
             # One that is sent once, at the start, is no closer to the other rows.
             holds = ". With sample_and_hold and no limit, every row has its value" if limit and method == "nearest" and self.all.last < first and not self.apart else ""
             return f"{text}{limit or (', and has none either' if self.bare and not self.bare_late else '')}{holds}"
         if self.alone == rows:
-            return "the rows are in a recording without a message of it"
+            return f"the rows are {_ALONE}"
         missed = limit and f"{_MISSED['nearest' if outside else method].format(_away(far))}{limit}. Raise it to match them"
         if self.bare:
-            return f"{self._have_none(method, 'some rows')}, and for others {missed}" if missed else self._have_none(method, "the rows")
-        return missed or "no row is between two of its messages"
+            rest = f", and for others {missed}" if missed else f", and the others are {_ALONE}" if self.alone else ""
+            return self._have_none(method, "some rows" if rest else "the rows") + rest
+        return missed or "no row is between two of its messages" + (" in its own recording" if self.alone else "")
 
 
 # What the least distance over the limit is of. By method, and "nearest" for a held edge too.
@@ -957,6 +961,8 @@ _MISSED = {"nearest": "the nearest message is {} from a row",
 _FAR_ONES = {"nearest": "the nearest message is {} or more from {}",
              "sample_and_hold": "the last message before is {} old or older for {}",
              "interpolate": "the messages on both sides are {} apart or more for {}"}
+_LEFT_OUT = "its fields that start later aren't in the table"
+_ALONE = "in a recording without a message of it"
 _BARE = {"nearest": "the messages nearest to {} have none",
          "sample_and_hold": "the last messages before {} have none",
          "interpolate": "the messages around {} have no field with a value on both sides"}
@@ -1422,7 +1428,8 @@ def _streamed(
     schema, as_float = _streaming_schema(
         anchor, {name: s for name, (s, _) in sources.items()}, names, method,
     )
-    schema.update((its.far, pl.Int64()) for its in shown.values() if not its.is_anchor)
+    drops = late_columns == "drop"
+    schema.update((its.far, pl.Int64()) for its in shown.values() if drops or not its.is_anchor)
 
     def rows_of(name: str, chunks: Iterator[pl.DataFrame], order: str = out_of_order) -> Iterator[tuple[int, dict]]:
         topic_schema = sources[name][0]
@@ -1444,7 +1451,7 @@ def _streamed(
                     col for col in topic_schema
                     if schema.get(f"{prefix}__{col}") == pl.Float64
                 },
-                add_column=add_column if late_columns == "add" else None,
+                add_column=None if drops else add_column,
                 left_out=topics[name].late,
             )
         return _rows_from_chunks(
@@ -1459,12 +1466,18 @@ def _streamed(
         """The rows of ``run``, which is in time order. (Iterators that yield
         (timestamp_ns, row_dict), so that each output row is one of the
         anchor's with the others' merged onto it.)"""
+        if drops:
+            run = map(noted, run)
         if method == "nearest":
             return _streaming_nearest(run, others, topics, tolerance_ns=tolerance_ns)
         if method == "sample_and_hold":
             return _streaming_sample_and_hold(run, others, topics, tolerance_ns=tolerance_ns)
         return _streaming_interpolate(
             run, others, topics, tolerance_ns=tolerance_ns, boundary=boundary, bags=bags, anchor=anchor)
+
+    def noted(sample: tuple[int, dict]) -> tuple[int, dict]:
+        topics[anchor].note(sample[1], sample[1])
+        return sample
 
     others = [name for name in topic_views if name != anchor]
 
