@@ -468,6 +468,23 @@ def test_a_table_with_late_columns_is_that_of_all_its_rows(fmt, tmp_path, nan_ga
 
 
 @pytest.mark.parametrize("fmt", TABLE_FORMATS)
+@pytest.mark.parametrize("late", [False, True])
+def test_a_column_that_failed_is_empty_from_there_on(fmt, tmp_path, late):
+    """Would catch: NaN, as if the messages had no value, in the rows of a column that couldn't be written."""
+    nan, bad = float("nan"), ["text"] if fmt == "parquet" else [[1]]
+    chunks = [
+        pl.DataFrame({"t": [0, 1], "b__x": [1.5, nan]}), pl.DataFrame({"t": [2], "b__x": bad}),
+        pl.DataFrame({"t": [3, 4], "b__x": [2.5, None], **({"b__y": [1.0, None]} if late else {})}, schema_overrides={"b__x": pl.Float64}),
+    ]
+    with pytest.raises(ExportError) as e:
+        _WRITERS[fmt](iter(chunks), tmp_path, "t", ("b__x", "b__y"))
+    assert [f.column for f in e.value.failures] == ["b__x"]
+    path = tmp_path / f"t.{fmt}"
+    found = pl.read_parquet(path) if fmt == "parquet" else pl.read_csv(path)
+    assert_frame_equal(found, pl.DataFrame({"t": range(5), "b__x": [1.5, nan, None, None, None], **({"b__y": [nan, nan, nan, 1.0, nan]} if late else {})}))
+
+
+@pytest.mark.parametrize("fmt", TABLE_FORMATS)
 def test_new_column_in_a_zero_row_chunk_is_in_the_file(fmt, tmp_path):
     """Would catch: a split without the column that the other splits have, when it has none of the rows of
     the chunk where the column starts."""

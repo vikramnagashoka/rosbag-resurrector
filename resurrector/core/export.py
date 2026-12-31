@@ -2101,13 +2101,11 @@ def synced_chunks(
     if why_no_rows(bag_frame, topics, anchor):
         return iter(())
     views = sync_module.views_of(bag_frame, topics)
-    chunks, streaming_anchor = sync_module.start_sync(
+    chunks = sync_module.start_sync(
         views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor, boundary=boundary,
         chunk_size=sync_module.SYNC_CHUNK_SIZE,
-        late_columns="add", on_anchor=on_anchor, downsample_hz=downsample_hz, said=said, says_left_out=True,
+        late_columns="add", on_anchor=on_anchor, gaps=gaps, downsample_hz=downsample_hz, said=said, says_left_out=True,
     )
-    if gaps is not None:
-        gaps.anchor = streaming_anchor
     return _then_warn(chunks, views.values())
 
 

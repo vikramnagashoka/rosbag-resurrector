@@ -414,6 +414,42 @@ def test_sync_memory_follows_a_small_chunk_size(tolerance_ms):
     assert result["delta_mb"] < 300, f"small-chunk sync peak RSS delta {result['delta_mb']:.1f} MB > 300 MB"
 
 
+_SYNC_HELD_TEXT_CHILD = """
+import json, resource, sys
+import polars as pl
+from resurrector.core.sync import start_sync
+
+class View:
+    message_type, undecodable_reason = "t/msg/X", None
+    def __init__(self, name, columns): self.name, self.columns, self.message_count = name, columns, len(columns["timestamp_ns"])
+    def iter_chunks(self, chunk_size=50_000): yield pl.DataFrame(self.columns)
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+rows, hz, size = 10_000, float(sys.argv[1]) or None, int(sys.argv[2])
+views = {"/a": View("/a", {"timestamp_ns": [i * 10_000_000 for i in range(rows)], "n": range(rows)}),
+         "/b": View("/b", {"timestamp_ns": [0], "data": ["x" * 100_000]})}
+before, got = peak_bytes(), 0
+for c in start_sync(views, method="sample_and_hold", anchor="/a", engine="streaming", downsample_hz=hz, chunk_size=size): got += c["b__data"].count()
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "rows": got}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("hz, rows", [(0, 10_000), (10, 1_000)])
+def test_sync_with_a_long_text_in_each_row_bounded(hz, rows):
+    """A robot description of 100 KB, held in each row, read 100 rows (10 MB)
+    at a time. Would catch: 5,000 rows of it held to be counted together, 500 MB."""
+    proc = subprocess.run([sys.executable, "-c", _SYNC_HELD_TEXT_CHILD, str(hz), "100"],
+                          capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["rows"] == rows
+    assert got["delta_mb"] < 150, got
+
+
 def test_parquet_export_bounded(large_bag):
     """Streaming parquet export should stay bounded."""
     # The export's first call imports pyarrow.parquet, which is ~20 MB of
