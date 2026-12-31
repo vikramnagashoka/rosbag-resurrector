@@ -817,10 +817,12 @@ class _Shown:
         with ``values`` is, over the limit, or -1 where that has no value
         either, -2 when it has one in a late column. The rate decides after
         this which rows are left."""
-        if not any(v is not None and v == v for k, v in values.items() if k != "timestamp_ns" and "\0" not in k):
-            row[self.far] = -2 if values.get(self.in_late) else -1
-        elif over_ns is not None:
-            row[self.far] = over_ns
+        for k, v in values.items():  # for each row: a loop takes half the time of any()
+            if v is not None and v == v and k != "timestamp_ns" and "\0" not in k:
+                if over_ns is not None:
+                    row[self.far] = over_ns
+                return
+        row[self.far] = -2 if values.get(self.in_late) else -1
 
     def look(self, rows: pl.DataFrame, columns: list[str], at: int, own: np.ndarray | None, bags: _Bags | None) -> None:
         """Take note of some more rows of the finished table, from its row
