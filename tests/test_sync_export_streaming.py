@@ -395,12 +395,13 @@ def test_synced_export_keeps_a_field_that_starts_late(late_bag, tmp_path, late_s
 
 
 @pytest.mark.parametrize("anchor", LATE_TOPICS)
-@pytest.mark.parametrize("hz", [None, 50.0])
+@pytest.mark.parametrize("hz", [None, 50, 95, 85, 70, 60, 45, 35])
 @pytest.mark.parametrize("fmt", ["parquet", "csv"])
 def test_a_synced_table_with_a_late_field_is_the_eager_engines(late_bag, tmp_path, late_setup, fmt, hz, anchor):
     """Would catch: the export stopping at a field that starts late, or null
     in place of NaN in the rows before it (a number is only null in the
-    anchor's own columns)."""
+    anchor's own columns), or in the last of them, where a rate takes that
+    row with the chunk that has the field."""
     from polars.testing import assert_frame_equal
 
     bf = BagFrame(late_bag)
@@ -411,7 +412,7 @@ def test_a_synced_table_with_a_late_field_is_the_eager_engines(late_bag, tmp_pat
     path = tmp_path / f"synced.{fmt}"
     got = pl.read_parquet(path) if fmt == "parquet" else pl.read_csv(path, schema_overrides=want.schema)
     assert got.columns == [c for c in want.columns if c != VEL] + [VEL]
-    before = (LATE_FROM + 1) // 2 if hz else LATE_FROM
+    before = (want["timestamp_ns"] < BASE_TIME_NS + LATE_FROM * 10_000_000).sum()
     assert got[VEL].is_null().sum() == (before if anchor == LATE_TOPICS[1] else 0) and got[VEL].is_finite().sum() == got.height - before > 0
     assert_frame_equal(got.select(want.columns), want)
 

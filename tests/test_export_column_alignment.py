@@ -483,12 +483,15 @@ def test_new_column_in_a_zero_row_chunk_is_in_the_file(fmt, tmp_path):
 
 @pytest.mark.parametrize("fmt", TABLE_FORMATS)
 @pytest.mark.parametrize("later", ["number", "text", "none"])
-def test_a_gap_before_the_type_is_known(fmt, tmp_path, later):
+@pytest.mark.parametrize("starts", ["with the first chunk", "later"])
+def test_a_gap_before_the_type_is_known(fmt, tmp_path, later, starts):
     """Would catch: a column of a synced table with empty fields, and then NaN, for the same thing."""
     values = {"number": [0.5, float("nan")], "text": ["t,\n\"", None], "none": [None, None]}[later]
     chunks = [pl.DataFrame({"timestamp_ns": [0], "s": ['a\n"b']}), pl.DataFrame({"timestamp_ns": [1], "b__x": [None], "s": ["c"]}),
               pl.DataFrame({"b__x": [None, None], "s": [None, "\n"], "timestamp_ns": [2, 3]}, schema_overrides={"s": pl.String}),
               pl.DataFrame({"timestamp_ns": [4, 5], "s": ["", "e"], "b__x": values}), pl.DataFrame({"timestamp_ns": [6], "s": ["f"], "b__x": [None]})]
+    if starts != "later":
+        chunks[0] = chunks[0].with_columns(b__x=None).select("timestamp_ns", "s", "b__x")
     path = _WRITERS[fmt](iter(chunks), tmp_path, "t", ("b__x",)).path
     assert [p.name for p in tmp_path.iterdir()] == [f"t.{fmt}"]
     gap = float("nan") if later == "number" else None

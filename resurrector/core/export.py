@@ -2633,20 +2633,30 @@ class ParquetFile:
                         f"(its type comes from the rows before)"
                     ), FAILURE_TYPE_CHANGE, in_file=True))
                 column = cast
-            arrays.append(column if column is not None else pa.nulls(table.num_rows, spec.type))
+            column = column if column is not None else pa.nulls(table.num_rows, spec.type)
+            arrays.append(column if spec.name in self._failed() else self._with_gaps(column, spec))
         return pa.Table.from_arrays(arrays, schema=self._schema)
+
+    def _with_gaps(self, column, spec):
+        """NaN for null, where that is how the column has no value."""
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        gaps = column.null_count and pa.types.is_float64(spec.type) and spec.name in self._nan_gaps
+        return pc.fill_null(column, float("nan")) if gaps else column
 
     def _put_together(self) -> None:
         """Write the parts to one file with the columns of the last, a row
         group in memory at a time."""
         import pyarrow as pa
-        import pyarrow.compute as pc
         import pyarrow.parquet as pq
 
         def whole(rows, spec):
-            column = rows.column(spec.name).cast(spec.type) if spec.name in rows.column_names else pa.nulls(rows.num_rows, spec.type)
-            is_nan = pa.types.is_float64(spec.type) and spec.name in self._nan_gaps
-            return pc.fill_null(column, float("nan")) if is_nan else column
+            if spec.name not in rows.column_names:
+                return self._with_gaps(pa.nulls(rows.num_rows, spec.type), spec)
+            column = rows.column(spec.name)
+            # One that had its type by then has its gaps, and is null where it failed.
+            return column if column.type.equals(spec.type) else self._with_gaps(column.cast(spec.type), spec)
 
         file = _name_beside(self.path)
         with pq.ParquetWriter(str(file), self._schema) as writer:
@@ -2703,8 +2713,8 @@ def _lossless_cast(column, target):
 def _stream_csv(chunks: Iterable, output_path: Path, name: str, nan_gaps: Container[str] = ()) -> ExportResult:
     """Stream chunks to one CSV file with the columns of all of them, in the
     order they first appear. A null is an empty field. So is a column in the
-    rows of a chunk that lacks it. For a Float64 one of ``nan_gaps`` both are
-    ``NaN`` in the rows before its first number."""
+    rows of a chunk that lacks it. Both are ``NaN`` for a Float64 one of
+    ``nan_gaps``."""
     path = output_path / f"{name}.csv"
     rows = 0
     columns: dict[str, Any] = {}  # and their types, Null until there is another
@@ -2721,11 +2731,14 @@ def _stream_csv(chunks: Iterable, output_path: Path, name: str, nan_gaps: Contai
 
     def filler(col: str, chunk: pl.DataFrame) -> pl.Expr | None:
         """What a chunk has in place of the column, if not its own values."""
-        if col not in chunk.columns or col in failures:
-            return pl.lit(None).alias(col)
-        if chunk.schema[col] == pl.Null and col in nan_gaps:
+        dtype = chunk.schema.get(col, pl.Null)
+        if col in failures or col not in nan_gaps:
+            return pl.lit(None).alias(col) if col in failures or col not in chunk.columns else None
+        if columns[col] == pl.Null:
             return pl.lit(marks.setdefault(col, f"\0{uuid.uuid4().hex}\0")).alias(col)
-        return None
+        if columns[col] == pl.Float64 and dtype in (pl.Null, pl.Float64):  # null, too, in a row that a lower rate carried here
+            return (pl.lit(None) if dtype == pl.Null else pl.col(col)).fill_null(float("nan")).alias(col)
+        return None if col in chunk.columns else pl.lit(None).alias(col)
 
     with open(path, "wb") as f:
         for chunk in chunks:

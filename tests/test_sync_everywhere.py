@@ -562,12 +562,18 @@ FEW = {
     "one, edges held": (scalars([5]), "interpolate", 30, "hold", 7, "it has 1 message, " + RAISE.format(30)),
     "one text": (("t/msg/S", "string data\n", [(0.5, {"data": "x"})]), "nearest", 20, "null", 5, "it has 1 message, " + RAISE_OR_HOLD.format(20)),
     "a burst": (scalars(every(0.001, 1, 1.02)), "nearest", 10, "null", 4,
-                "it has 20 messages, in 19 ms of the table's 9.99 s, " + RAISE_OR_HOLD.format(10)),
+                "it has 20 messages, in 19 ms of the table's 9.99 s, " + RAISE.format(10)),
     "a burst, and more later": (scalars([*every(0.001, 1, 1.02), *every(0.01, 12, 22)]), "nearest", 10, "null", 4,
-                                "the nearest message is 11 ms or more from the others, " + RAISE_OR_HOLD.format(10)),
+                                "the nearest message is 11 ms or more from the others, " + RAISE.format(10)),
     "some before, a burst": (scalars([*every(0.01, -9, 0), 0.5]), "nearest", 1, "null", 1,
-                             "it has 901 messages, some of them outside the table's 9.99 s, " + RAISE_OR_HOLD.format(1)),
-    "all of them just off": (scalars([0, *every(0.01, 0.014, 10)]), "nearest", 0, "null", 1, "the nearest message is 4 ms or more from the others, " + RAISE_OR_HOLD.format(0)),
+                             "it has 901 messages, some of them outside the table's 9.99 s, " + RAISE.format(1)),
+    "all of them just off": (scalars([0, *every(0.01, 0.014, 10)]), "nearest", 0, "null", 1, "the nearest message is 4 ms or more from the others, " + RAISE.format(0)),
+    "one for ten rows, just off": (scalars([0, *every(0.1, 0.104, 10)]), "nearest", 1, "null", 1,
+                                   "the nearest message is 4 ms or more from the others, " + RAISE.format(1)),
+    "just off, then a NaN": (scalars([0, *(x for t in every(0.01, 0, 10) for x in (t + 0.003, t + 0.006))], [1] + [1, NAN] * 1000), "nearest", 1, "null", 1,
+                             "the nearest message is 3 ms or more from the others, " + RAISE.format(1)),
+    "at the end, held": (scalars([9.93]), "sample_and_hold", None, "null", 7, "its first message comes 9.93 s after the first row. "
+                         "6 rows are after the last message of /b and show its value, up to 0.060 s old"),
     "all of them just off, held": (scalars([0, *every(0.01, 0.014, 10)]), "sample_and_hold", 1, "null", 1,
                                    "the last message before is 6 ms old or older for the others, " + RAISE.format(1)),
     "all of them just off, interpolated": (scalars([0, *every(0.01, 0.014, 10)]), "interpolate", 1, "null", 1,
@@ -587,6 +593,10 @@ FEW = {
                              "it has 4 messages, in 9.00 s of the table's 9.99 s, " + RAISE.format(40)),
     "one, then a NaN": (scalars([1, 9.5], [1, NAN]), "nearest", 20, "null", 5,
                         "it has 2 messages, in 8.50 s of the table's 9.99 s, " + RAISE.format(20)),
+    "two, then a NaN": (scalars([0.5, 6, 9.5], [1, 1, NAN]), "nearest", 10, "null", 6,
+                        "it has 3 messages, in 9.00 s of the table's 9.99 s, " + RAISE.format(10)),
+    "NaN, just off, none": (scalars([*every(0.01, 0.004, 5.5), 5.51], [NAN] * 275 + [1] * 276), "interpolate", 1, "null", 1,
+                            "it has 551 messages, in 5.51 s of the table's 9.99 s, " + RAISE.format(1)),
     "half NaN, held": (scalars([0, 0.05], [1, NAN]), "sample_and_hold", None, "null", 5, "the last messages before the others have none"),
     "a third NaN, interpolated": (scalars([0, 0.05, 5, 9.99], [1, 1, NAN, 1]), "interpolate", None, "null", 7,
                                   "the messages around the others have no field with a value on both sides"),
@@ -616,6 +626,15 @@ def test_a_topic_that_few_rows_have_a_value_of_is_said(tmp_path, caplog, monkeyp
         assert sync(tolerance=20 if tolerance in (0, 1) else 2 * (tolerance or 50)) > n
     if "sample_and_hold" in why:
         assert sync("sample_and_hold", None) > 500
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("rows", [100, 101])
+def test_one_row_in_a_small_table(tmp_path, caplog, rows, engine):
+    """Would catch: a limit that is off by one where 1% is one row."""
+    BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, rows / 100 - 0.005)), "/b": scalars([0.5])})).sync(
+        BOTH, tolerance_ms=1, anchor="/a", engine=engine)
+    assert [m.split(":")[0] for m in caplog.messages] == ["Only 1 of 101 rows has a value of /b"] * (rows == 101)
 
 
 @pytest.mark.parametrize("engine", ["eager", "streaming"])
@@ -672,6 +691,50 @@ def test_a_topic_of_joined_bags_is_away_from_the_rows_by_time(tmp_path, caplog, 
     caplog.clear()
     joined.sync(BOTH, "nearest", 0, anchor="/a", engine=engine)
     assert [m for m in caplog.messages if "sample_and_hold" in m] == []
+    caplog.clear()
+    first = write(tmp_path / "first.mcap", {"/a": scalars(every(0.01, 5, 6)), "/b": scalars([0])})
+    next_day = write(tmp_path / "next.mcap", {"/a": scalars(every(0.01, day, day + 1))})
+    concatenate_bags([first, next_day]).sync(BOTH, "nearest", anchor="/a", engine=engine)
+    assert caplog.messages == ["No row has a value of /b: its last message comes 5.00 s before the first row, and tolerance_ms is 50 ms."]
+    caplog.clear()
+    much_later = write(tmp_path / "much_later.mcap", {"/a": scalars(every(0.01, day, day + 1)), "/b": scalars([day + 3])})
+    concatenate_bags([much_later, first], mode="index").sync(["/a", "/b"], "sample_and_hold", 50, anchor="/a", engine=engine)
+    assert caplog.messages[-1] == "No row has a value of /b: the last message before a row is 5.00 s old or older, and tolerance_ms is 50 ms. Raise it to match them."
+    caplog.clear()
+    only_later = write(tmp_path / "only_later.mcap", {"/a": scalars(every(0.01, 5, 6))})
+    concatenate_bags([much_later, only_later], mode="index").sync(BOTH, anchor="/a", engine=engine)
+    assert caplog.messages == ["No row has a value of /b: its first message comes 2.01 s after the latest row, and tolerance_ms is 50 ms."]
+    caplog.clear()
+    just_off = write(tmp_path / "just_off.mcap", {"/a": scalars(every(0.01, 5, 6)), "/b": scalars([5, *every(0.01, 5.014, 6)])})
+    concatenate_bags([just_off, next_day]).sync(BOTH, tolerance_ms=1, anchor="/a", engine=engine)
+    assert caplog.messages == ["Only 1 of 200 rows has a value of /b: the nearest message is 4 ms or more from the others, and tolerance_ms is 1 ms. "
+                               "Raise it to match more."]
+
+
+@pytest.mark.parametrize("n, says", [(5, "Only 5 of 1,000 rows have"), (0, "No row has")])
+def test_a_field_left_out_is_no_message_without_a_value(tmp_path, caplog, monkeypatch, n, says):
+    """Would catch: "the messages nearest to the rows have none" of messages whose field iter_synchronize left out."""
+    for name in "SCHEMA_ROWS", "_MIN_READ_CHUNK":
+        monkeypatch.setattr(sync_module, name, 32)
+    b = [(t, {"p": [1.0 if i < n else NAN], "q": [2.0] if i >= 100 else []}) for i, t in enumerate(every(0.01, 0, 10))]
+    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, 10)), "/b": ("t/msg/L", "float64[] p\nfloat64[] q\n", b)})), BOTH)
+    chunks = list(iter_synchronize(views, anchor="/a", engine="streaming", chunk_size=64))
+    [left_out, *said] = caplog.messages
+    assert "q.0" in left_out and all("b__q.0" not in c.columns for c in chunks)
+    assert said == ([f"{says} a value of /b: its fields that start later aren't in the table."])
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("hz", [None, 50])
+def test_small_chunks_are_counted_together(tmp_path, monkeypatch, engine, hz):
+    """Would catch: twice the time for chunks of 100 rows, from a count of each."""
+    looks = []
+    look = sync_module.RowsWithValues.look
+    monkeypatch.setattr(sync_module.RowsWithValues, "look", lambda self, rows: looks.append(rows.height) or look(self, rows))
+    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.001, 0, 12)), "/b": scalars([5])})), BOTH)
+    chunks = list(start_sync(views, anchor="/a", engine=engine, chunk_size=10, downsample_hz=hz)[0])
+    assert max(c.height for c in chunks) <= 11
+    assert looks == [5000, 5000, 2000] if hz is None else len(looks) == 4 and sum(looks) == 12600
 
 
 @pytest.mark.parametrize("engine", ["eager", "streaming"])

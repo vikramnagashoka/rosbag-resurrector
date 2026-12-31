@@ -846,18 +846,23 @@ class _Shown:
             for part in set(its_own.tolist()) - {-1}:
                 self.parts[part].look(times.filter(pl.Series(its_own == part)))
 
-    def warn_held(self, topic: str) -> None:
-        parts = self.parts.values() or [self.all]
+    def held(self, topic: str) -> dict[str, str]:
+        """What there is to say of the rows that show its value from after it
+        stopped, and from before it started, and what to call those rows."""
+        parts, found = self.parts.values() or [self.all], {}
         for ends, where, how in (([(p.after, p.old_ns) for p in parts if p.old_ns > p.usual_ns], "after the last", "old"),
                                  ([(p.before, p.early_ns) for p in parts if p.early_ns > p.usual_ns], "before the first", "early")):
             if ends:
                 one = (rows := sum(n for n, _ in ends)) == 1
-                log.warning(
-                    "%s %s message of %s%s and %s its value, up to %s s %s. Set %s to leave %s empty.",
-                    f"{rows:,} row is" if one else f"{rows:,} rows are", where, topic,
-                    (" in its recording" if one else " in their recording") if self.parts else "", "shows" if one else "show",
-                    sec_text(max(ns for _, ns in ends) / 1e9), how, called("tolerance_ms"), "it" if one else "them",
-                )
+                recording = (" in its recording" if one else " in their recording") if self.parts else ""
+                text = (f"{rows:,} {'row is' if one else 'rows are'} {where} message of {topic}{recording} and "
+                        f"{'shows' if one else 'show'} its value, up to {sec_text(max(ns for _, ns in ends) / 1e9)} s {how}")
+                found[text] = "it" if one else "them"
+        return found
+
+    def _have_none(self, method: str, rows: str) -> str:
+        """That the messages at ``rows`` have no value, as far as the table can tell."""
+        return "its fields that start later aren't in the table" if self.late else _BARE[method].format(rows)
 
     def why_few(
         self, without: int, messages: int, method: str, tolerance_ns: int | None, first: int, last: int, hz: float | None, in_table: bool,
@@ -876,13 +881,15 @@ class _Shown:
             return "the rows are its messages, and the others have none"
         no_message = without - self.bare - self.over  # before the row, or on both sides of it
         if self.bare >= max(self.over, no_message):
-            return _BARE[method].format(others(self.bare))
+            return self._have_none(method, others(self.bare))
         within, span = min(self.all.last, last) - max(self.all.first, first), _away(last - first)
+        # With a message for one row in 50 or more, and a value in under one in 100, most of them match no row.
+        many = messages * 50 > without
         if text := self._outside(first, last):
             pass
         elif method == "sample_and_hold" and no_message > self.over:
             text = f"its first message comes {_away(self.all.first - first)} after the {self.ends[0]} row"
-        elif messages * 2 > without and self.over > no_message and (self.parts or within * 2 > last - first):  # not that they are few
+        elif many and self.over > no_message and (self.parts or within * 2 > last - first):
             text = _FAR_ONES[method].format(_away(self.nearest[0]), others(self.over))
         else:
             text = "it has 1 message" if messages == 1 else f"it has {messages:,} messages"
@@ -891,8 +898,9 @@ class _Shown:
                 text += f", in {_away(self.all.last - self.all.first)} of the table's {span}" if inside else f", some of them outside the table's {span}"
         if not self.over:
             return text
-        # Of one that is sent once, at the start, no limit in reason matches most rows.
-        holds = method == "nearest" and self.over_later * 2 > without and not self.bare and not self.apart
+        # Of one that is sent once, at the start, no limit in reason matches most rows. With many messages, one without a
+        # value can be the last before each row, and the nearest to none.
+        holds = method == "nearest" and self.over_later * 2 > without and not self.bare and not self.apart and not many
         held = ", or use sample_and_hold and no limit," if holds else ""
         return f"{text}, and {called('tolerance_ms')} is {_ms(tolerance_ns)} ms. Raise it{held} to match more"
 
@@ -918,10 +926,10 @@ class _Shown:
         if text := self._outside(first, last):
             # One that is sent once, at the start, is no closer to the other rows.
             holds = ". With sample_and_hold and no limit, every row has its value" if limit and method == "nearest" and self.all.last < first and not self.apart else ""
-            return f"{text}{limit or (', and has none either' if self.bare else '')}{holds}"
+            return f"{text}{limit or (', and has none either' if self.bare and not self.late else '')}{holds}"
         missed = limit and f"{_MISSED['nearest' if outside else method].format(_away(far))}{limit}. Raise it to match them"
         if self.bare:
-            return f"{_BARE[method].format('some rows')}, and for others {missed}" if missed else _BARE[method].format("the rows")
+            return f"{self._have_none(method, 'some rows')}, and for others {missed}" if missed else self._have_none(method, "the rows")
         return missed or "no row is between two of its messages"
 
 
@@ -954,6 +962,21 @@ def _away(ns: int) -> str:
     return f"{ns / 1e9:.2f} s" if ns >= 10**9 else f"{_ms(ns)} ms"
 
 
+def _looked_at(chunks: Iterable[pl.DataFrame], look: Callable[[pl.DataFrame], None]) -> Iterator[pl.DataFrame]:
+    """``chunks`` as they come. ``look`` gets small ones together, as it takes
+    as long for one row as for a thousand."""
+    held, rows = [], 0
+    for chunk in chunks:
+        held.append(chunk)
+        rows += chunk.height
+        if rows >= 5_000 or rows * chunk.width >= 1_000_000:
+            look(concat_chunks(held))
+            held, rows = [], 0
+        yield chunk
+    if held:
+        look(concat_chunks(held))
+
+
 def _then_say(
     chunks: Iterator[pl.DataFrame], shown: dict[str, _Shown], topic_views: dict[str, "TopicView"], names: dict[str, str],
     bags: _Bags | None, *, method: str, tolerance_ns: int | None, boundary: str, downsample_hz: float | None,
@@ -971,14 +994,11 @@ def _then_say(
     kept = RowsWithValues(names)
     table = RowsWithValues(names) if downsample_hz else kept
 
-    def whole() -> Iterator[pl.DataFrame]:
-        for chunk in chunks:
-            table.look(chunk)
-            yield chunk
-
     rows, first, last = 0, _NONE, -_NONE
     top = bottom = 0  # the times of the first row and the last, which joined bags can have in another order
-    for chunk in iter_downsample_temporal(whole(), downsample_hz) if downsample_hz else chunks:
+
+    def look(chunk: pl.DataFrame) -> None:
+        nonlocal rows, first, last, top, bottom
         kept.look(chunk)
         times = chunk["timestamp_ns"]
         first, last = min(first, times.min()), max(last, times.max())
@@ -987,18 +1007,25 @@ def _then_say(
         for its, columns in columns_of(tuple(chunk.columns)):
             its.look(chunk, columns, rows, own, bags)
         rows += chunk.height
+
+    if downsample_hz:
+        chunks = iter_downsample_temporal(_looked_at(chunks, table.look), downsample_hz)
+    for chunk in _looked_at(chunks, look):
         yield chunk.drop([c for c in chunk.columns if "\0" in c])
     for topic, its in shown.items() if rows else ():
         its.ends = "first" if top == first else "earliest", "last" if bottom == last else "latest"
-        its.warn_held(topic)
+        held = its.held(topic)
         # One message is said to be too few to interpolate. That is why, unless a row is at its time.
         alone = method == "interpolate" and boundary != "hold" and its.all.messages == 1 and not its.is_anchor
         args = method, tolerance_ns, first, last, downsample_hz
         if kept.of.get(topic):
-            if kept.few(topic) and not alone:
+            if not kept.few(topic) or alone:
+                for text, them in held.items():
+                    log.warning("%s. Set %s to leave %s empty.", text, called("tolerance_ms"), them)
+            else:
                 without, messages = kept.total - kept.of[topic], topic_views[topic].message_count
                 lost = not table.few(topic) and kept.of[topic] * 2 < table.of[topic]
-                log.warning("Only %s: %s.", kept.text(topic), its.why_few(without, messages, *args, lost))
+                log.warning("Only %s: %s.", kept.text(topic), ". ".join([its.why_few(without, messages, *args, lost), *held]))
         elif topic in table.of and topic not in said and (table.of[topic] or its.bare or not alone):
             log.warning("No row has a value of %s: %s.", topic, its.why_empty(*args, table.of[topic] > 0))
     if rows:
