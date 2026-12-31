@@ -73,14 +73,14 @@ def test_advice_follows_kind_and_format(suffix, kind):
     type change no format would take."""
     out = Path("/data/out") / f"t{suffix}"
     fmt = SUFFIXES[suffix]
-    err = ExportError([ExportColumnFailure("c", "TypeError", "why", kind)], out, *(["rlds"] if fmt == "rlds" else []))
+    kept = fmt in ("parquet", "csv") and kind == FAILURE_TYPE_CHANGE
+    err = ExportError([ExportColumnFailure("c", "TypeError", "why", kind, in_file=kept)], out, *(["rlds"] if fmt == "rlds" else []))
     text = str(err)
     assert err.format == fmt
     wants_parquet = kind == FAILURE_UNSTORABLE and fmt != "parquet"
-    assert err.suggests_parquet is wants_parquet
+    assert err.suggests_parquet is wants_parquet and err.suggested_formats == ["parquet"] * wants_parquet
     assert (PARQUET_ADVICE in text) is wants_parquet
     assert text.count("Parquet") == (1 if wants_parquet else 0)
-    kept = fmt in ("parquet", "csv") and kind == FAILURE_TYPE_CHANGE
     assert (KEPT.format("empty" if fmt == "csv" else "null") in text) is kept
     # An RLDS export is a folder, not a file.
     assert (NOT_IN_FILE.replace("file", "dataset" if fmt == "rlds" else "file") in text) is (not kept)
@@ -93,8 +93,8 @@ def test_mixed_failures_say_which_columns_are_in_the_file(suffix, gone):
     """One column that isn't in the file, and two that are up to a row."""
     err = ExportError([
         ExportColumnFailure("x", "TypeError", "a list", FAILURE_UNSTORABLE),
-        ExportColumnFailure("v", "TypeError", "lossy", FAILURE_TYPE_CHANGE),
-        ExportColumnFailure("w", "TypeError", "lossy", FAILURE_TYPE_CHANGE),
+        ExportColumnFailure("v", "TypeError", "lossy", FAILURE_TYPE_CHANGE, in_file=True),
+        ExportColumnFailure("w", "TypeError", "lossy", FAILURE_TYPE_CHANGE, in_file=True),
     ], Path(f"/out/t.{suffix}"))
     flat = _flat(str(err))
     assert (

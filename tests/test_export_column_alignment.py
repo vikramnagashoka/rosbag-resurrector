@@ -468,8 +468,9 @@ def test_a_table_with_late_columns_is_that_of_all_its_rows(fmt, tmp_path, nan_ga
 
 
 @pytest.mark.parametrize("fmt", TABLE_FORMATS)
-def test_new_column_in_a_zero_row_chunk_is_left_out(fmt, tmp_path):
-    """It carries no values, so nothing is lost by leaving it out."""
+def test_new_column_in_a_zero_row_chunk_is_in_the_file(fmt, tmp_path):
+    """Would catch: a split without the column that the other splits have, when it has none of the rows of
+    the chunk where the column starts."""
     chunks = [
         pl.DataFrame({"timestamp_ns": [1]}),
         pl.DataFrame(schema={"timestamp_ns": pl.Int64, "x": pl.Float64}),
@@ -477,7 +478,41 @@ def test_new_column_in_a_zero_row_chunk_is_left_out(fmt, tmp_path):
     ]
     cols, failures = _write(fmt, chunks, tmp_path)
     assert failures == []
-    assert cols == {"timestamp_ns": [1, 2]}
+    assert cols == {"timestamp_ns": [1, 2], "x": [None, None]}
+
+
+@pytest.mark.parametrize("fmt", TABLE_FORMATS)
+@pytest.mark.parametrize("later", ["number", "text", "none"])
+def test_a_gap_before_the_type_is_known(fmt, tmp_path, later):
+    """Would catch: a column of a synced table with empty fields, and then NaN, for the same thing."""
+    values = {"number": [0.5, float("nan")], "text": ["t,\n\"", None], "none": [None, None]}[later]
+    chunks = [pl.DataFrame({"timestamp_ns": [0], "s": ['a\n"b']}), pl.DataFrame({"timestamp_ns": [1], "b__x": [None], "s": ["c"]}),
+              pl.DataFrame({"b__x": [None, None], "s": [None, "\n"], "timestamp_ns": [2, 3]}, schema_overrides={"s": pl.String}),
+              pl.DataFrame({"timestamp_ns": [4, 5], "s": ["", "e"], "b__x": values}), pl.DataFrame({"timestamp_ns": [6], "s": ["f"], "b__x": [None]})]
+    path = _WRITERS[fmt](iter(chunks), tmp_path, "t", ("b__x",)).path
+    assert [p.name for p in tmp_path.iterdir()] == [f"t.{fmt}"]
+    gap = float("nan") if later == "number" else None
+    want = pl.DataFrame({"timestamp_ns": range(7), "s": ['a\n"b', "c", None, "\n", "", "e", "f"], "b__x": [gap] * 4 + values + [gap]})
+    if fmt == "csv":
+        whole = tmp_path / "whole.csv"
+        want.write_csv(whole)
+        assert path.read_bytes() == whole.read_bytes()
+    else:
+        assert_frame_equal(pl.read_parquet(path)[:6], want[:6])
+
+
+@pytest.mark.parametrize("first, kind", [(None, "unstorable"), (1.5, "type_change")])
+def test_a_csv_column_that_turns_into_a_list(tmp_path, first, kind):
+    """Would catch: values after the ones that were lost, which the message says are not there, or Parquet not
+    advised where it would keep them all."""
+    from datetime import timedelta
+
+    chunks = [pl.DataFrame({"timestamp_ns": [i], "x": [x]}) for i, x in enumerate((first, timedelta(seconds=1), first))]
+    cols, [failure] = _write("csv", chunks, tmp_path)
+    assert cols["x"] == [first, None, None] and (failure.kind, failure.in_file) == (kind, True)
+    text = str(ExportError([failure], tmp_path / "t.csv"))
+    assert "in that file, but empty from the row named above on" in text and ("To keep a column" in text) == (first is None)
+    assert _write("parquet", chunks[:2], tmp_path)[1] == [] or first
 
 
 @pytest.mark.parametrize("fmt", ALL_FORMATS)

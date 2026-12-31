@@ -792,6 +792,8 @@ class _Shown:
         # those are from before the first or after the last.
         self.bare = self.over = self.over_later = 0
         self.nearest: tuple[int, bool] | None = None
+        self.apart = bags is not None and bool(bags.apart.any())  # some rows are of another recording than some messages
+        self.ends = "first", "last"  # what the rows at the ends of the table's time are called
         self.late: set[str] = set()  # columns left out because they started late, which is said then
         self.of_another = 0  # rows of one recording with a value of another
         self.such_as: tuple[int, int, int] | None = None  # the first: its place in the table, its bag and the value's
@@ -861,9 +863,12 @@ class _Shown:
         self, without: int, messages: int, method: str, tolerance_ns: int | None, first: int, last: int, hz: float | None, in_table: bool,
     ) -> str:
         """Why the ``without`` rows without a value of it are over 99% of the
-        table's, which go from ``first`` to ``last``: what most of them have in
-        common. ``messages`` is how many it has, and ``in_table`` whether more
-        rows had one before the rate was lowered to ``hz``."""
+        table's, which go from ``first`` to ``last``: what the most of them have
+        in common. ``messages`` is how many it has, and ``in_table`` whether
+        most of the rows with one were lost with the lower rate, ``hz``."""
+        def others(n: int) -> str:
+            return "the others" if n == without else f"{n:,} of the others"
+
         if in_table:
             return (f"most of those that have one aren't among the rows kept at {hz:g} Hz. "
                     f"Raise the rate ({called('downsample_hz')}) to get more")
@@ -871,27 +876,33 @@ class _Shown:
             return "the rows are its messages, and the others have none"
         no_message = without - self.bare - self.over  # before the row, or on both sides of it
         if self.bare >= max(self.over, no_message):
-            return _BARE[method].format("the others" if self.bare == without else "most of the others")
-        text = self._outside(first, last)
-        if not text and method == "sample_and_hold" and no_message > self.over:
-            text = f"its first message comes {_away(self.all.first - first)} after the first row"
-        elif not text:
+            return _BARE[method].format(others(self.bare))
+        within, span = min(self.all.last, last) - max(self.all.first, first), _away(last - first)
+        if text := self._outside(first, last):
+            pass
+        elif method == "sample_and_hold" and no_message > self.over:
+            text = f"its first message comes {_away(self.all.first - first)} after the {self.ends[0]} row"
+        elif messages * 2 > without and self.over > no_message and (self.parts or within * 2 > last - first):  # not that they are few
+            text = _FAR_ONES[method].format(_away(self.nearest[0]), others(self.over))
+        else:
             text = "it has 1 message" if messages == 1 else f"it has {messages:,} messages"
             if messages > 1 and not self.parts:
                 inside = first <= self.all.first and self.all.last <= last
-                text += f", in {_away(self.all.last - self.all.first)} of" if inside else ", some of them outside"
-                text += f" the table's {_away(last - first)}"
+                text += f", in {_away(self.all.last - self.all.first)} of the table's {span}" if inside else f", some of them outside the table's {span}"
         if not self.over:
             return text
         # Of one that is sent once, at the start, no limit in reason matches most rows.
-        held = ", or use sample_and_hold," if method == "nearest" and self.over_later * 2 > without and not self.bare else ""
+        holds = method == "nearest" and self.over_later * 2 > without and not self.bare and not self.apart
+        held = ", or use sample_and_hold and no limit," if holds else ""
         return f"{text}, and {called('tolerance_ms')} is {_ms(tolerance_ns)} ms. Raise it{held} to match more"
 
     def _outside(self, first: int, last: int) -> str:
         """How far its messages are from the table, when all are before or after it."""
         if self.all.first > last:
-            return f"its first message comes {_away(self.all.first - last)} after the last row"
-        return f"its last message comes {_away(first - self.all.last)} before the first row" if self.all.last < first else ""
+            return f"its first message comes {_away(self.all.first - last)} after the {self.ends[1]} row"
+        if self.all.last < first:
+            return f"its last message comes {_away(first - self.all.last)} before the {self.ends[0]} row"
+        return ""
 
     def why_empty(self, method: str, tolerance_ns: int | None, first: int, last: int, hz: float | None, in_table: bool) -> str:
         """Why none of the table's rows, from ``first`` to ``last``, has a
@@ -906,7 +917,7 @@ class _Shown:
         limit = "" if far is None else f", and {called('tolerance_ms')} is {_ms(tolerance_ns)} ms"
         if text := self._outside(first, last):
             # One that is sent once, at the start, is no closer to the other rows.
-            holds = ". With sample_and_hold and no limit, every row has its value" if limit and method == "nearest" and self.all.last < first else ""
+            holds = ". With sample_and_hold and no limit, every row has its value" if limit and method == "nearest" and self.all.last < first and not self.apart else ""
             return f"{text}{limit or (', and has none either' if self.bare else '')}{holds}"
         missed = limit and f"{_MISSED['nearest' if outside else method].format(_away(far))}{limit}. Raise it to match them"
         if self.bare:
@@ -918,6 +929,10 @@ class _Shown:
 _MISSED = {"nearest": "the nearest message is {} from a row",
            "sample_and_hold": "the last message before a row is {} old or older",
            "interpolate": "the messages on both sides of a row are {} apart or more"}
+# The same where some rows do have a value.
+_FAR_ONES = {"nearest": "the nearest message is {} or more from {}",
+             "sample_and_hold": "the last message before is {} old or older for {}",
+             "interpolate": "the messages on both sides are {} apart or more for {}"}
 _BARE = {"nearest": "the messages nearest to {} have none",
          "sample_and_hold": "the last messages before {} have none",
          "interpolate": "the messages around {} have no field with a value on both sides"}
@@ -962,15 +977,19 @@ def _then_say(
             yield chunk
 
     rows, first, last = 0, _NONE, -_NONE
+    top = bottom = 0  # the times of the first row and the last, which joined bags can have in another order
     for chunk in iter_downsample_temporal(whole(), downsample_hz) if downsample_hz else chunks:
         kept.look(chunk)
-        first, last = min(first, chunk["timestamp_ns"].min()), max(last, chunk["timestamp_ns"].max())
+        times = chunk["timestamp_ns"]
+        first, last = min(first, times.min()), max(last, times.max())
+        top, bottom = top if rows else times[0], times[-1]
         own = chunk[next(its.bag for its in shown.values() if its.is_anchor)].to_numpy() if bags else None
         for its, columns in columns_of(tuple(chunk.columns)):
             its.look(chunk, columns, rows, own, bags)
         rows += chunk.height
         yield chunk.drop([c for c in chunk.columns if "\0" in c])
     for topic, its in shown.items() if rows else ():
+        its.ends = "first" if top == first else "earliest", "last" if bottom == last else "latest"
         its.warn_held(topic)
         # One message is said to be too few to interpolate. That is why, unless a row is at its time.
         alone = method == "interpolate" and boundary != "hold" and its.all.messages == 1 and not its.is_anchor
@@ -978,7 +997,8 @@ def _then_say(
         if kept.of.get(topic):
             if kept.few(topic) and not alone:
                 without, messages = kept.total - kept.of[topic], topic_views[topic].message_count
-                log.warning("Only %s: %s.", kept.text(topic), its.why_few(without, messages, *args, not table.few(topic)))
+                lost = not table.few(topic) and kept.of[topic] * 2 < table.of[topic]
+                log.warning("Only %s: %s.", kept.text(topic), its.why_few(without, messages, *args, lost))
         elif topic in table.of and topic not in said and (table.of[topic] or its.bare or not alone):
             log.warning("No row has a value of %s: %s.", topic, its.why_empty(*args, table.of[topic] > 0))
     if rows:

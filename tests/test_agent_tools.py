@@ -331,25 +331,28 @@ class TestFramesSyncExport:
                                               "anchor": "/imu/data", "method": method}, ctx))
             assert r["match_rate"] == {"imu_data": 1.0, "joint_states": rate}, method
 
+    @pytest.mark.parametrize("width", [1, 9])
     @pytest.mark.parametrize("start", [None, 0.2, 0.7])
     @pytest.mark.parametrize("anchor", ["/a", "/b"])
-    def test_sync_has_a_field_that_starts_late(self, ctx, tmp_path, late_sync, anchor, start):
+    def test_sync_has_a_field_that_starts_late(self, ctx, tmp_path, late_sync, anchor, start, width):
         """Would catch: a field that starts late missing from the Parquet file, null in place of NaN before it,
         or a count of columns without it."""
         import polars as pl
         from polars.testing import assert_frame_equal
         from resurrector import BagFrame
 
-        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70, width=9)
+        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70, width=width)
         r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": anchor, "start": start}, ctx))
         bf = BagFrame(bag)
         want = (bf.time_slice(start, bf.duration_sec) if start else bf).sync(["/a", "/b"], anchor=anchor, engine="eager")
         got = pl.read_parquet(r["path"])
-        assert "b__velocity.8" in got.columns and got["b__velocity.0"].is_finite().sum() == 30
+        assert f"b__velocity.{width - 1}" in got.columns and got["b__velocity.0"].is_finite().sum() == 30
         assert_frame_equal(got.select(want.columns), want)
         assert r["rows"] == want.height and r["columns_total"] == len(want.columns) == len(got.columns)
-        assert r["preview_note"] == (f"The preview has the first {len(r['preview'][0])} of {len(want.columns)} columns; "
-                                     f"the file has them all.")
+        shown = len(r["preview"][0])
+        assert shown == min(12, len(want.columns) - (0 if start == 0.7 else width))
+        assert r.get("preview_note") == (f"The preview has the first {shown} of {len(want.columns)} columns; the file has them all."
+                                         if shown < len(want.columns) else None)
         assert r["match_rate"] == {"a": 1.0, "b": 1.0} and "notes" not in r, r.get("notes")
 
     def test_sync_tolerance_limits_hold_and_interpolate_when_passed(self, ctx, tmp_path):

@@ -20,6 +20,7 @@ from resurrector import concatenate_bags
 from resurrector.agent import tools
 from resurrector.cli.main import app as cli
 from resurrector.core import concatenated
+from resurrector.core import sync as sync_module
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.dataset import BagRef, DatasetManager, SyncConfig
 from resurrector.core.exceptions import AnchorNotSyncedError, LargeTopicError, SyncSchemaDriftError
@@ -551,18 +552,26 @@ def test_rows_that_were_dropped_give_no_reason(tmp_path, caplog, engine):
 
 MOSTLY_NAN = scalars(every(0.01, 0, 10), [1] * 5 + [NAN] * 995)
 RAISE = "and tolerance_ms is {} ms. Raise it to match more"
-RAISE_OR_HOLD = "and tolerance_ms is {} ms. Raise it, or use sample_and_hold, to match more"
+RAISE_OR_HOLD = "and tolerance_ms is {} ms. Raise it, or use sample_and_hold and no limit, to match more"
 FEW = {
     # /b, method, tolerance, boundary: how many of the 1,000 rows of /a, at 100 Hz from 0 to 9.99 s, have a value of it, and why
     "one, nearest": (scalars([0.5]), "nearest", 20, "null", 5, "it has 1 message, " + RAISE_OR_HOLD.format(20)),
     "one, at the end": (scalars([9]), "nearest", 20, "null", 5, "it has 1 message, " + RAISE.format(20)),
     "one, held": (scalars([5]), "sample_and_hold", 50, "null", 6, "its first message comes 5.00 s after the first row, " + RAISE.format(50)),
+    "one, held, most rows after it": (scalars([1]), "sample_and_hold", 50, "null", 6, "it has 1 message, " + RAISE.format(50)),
     "one, edges held": (scalars([5]), "interpolate", 30, "hold", 7, "it has 1 message, " + RAISE.format(30)),
     "one text": (("t/msg/S", "string data\n", [(0.5, {"data": "x"})]), "nearest", 20, "null", 5, "it has 1 message, " + RAISE_OR_HOLD.format(20)),
     "a burst": (scalars(every(0.001, 1, 1.02)), "nearest", 10, "null", 4,
                 "it has 20 messages, in 19 ms of the table's 9.99 s, " + RAISE_OR_HOLD.format(10)),
     "a burst, and more later": (scalars([*every(0.001, 1, 1.02), *every(0.01, 12, 22)]), "nearest", 10, "null", 4,
-                                "it has 1,020 messages, some of them outside the table's 9.99 s, " + RAISE_OR_HOLD.format(10)),
+                                "the nearest message is 11 ms or more from the others, " + RAISE_OR_HOLD.format(10)),
+    "some before, a burst": (scalars([*every(0.01, -9, 0), 0.5]), "nearest", 1, "null", 1,
+                             "it has 901 messages, some of them outside the table's 9.99 s, " + RAISE_OR_HOLD.format(1)),
+    "all of them just off": (scalars([0, *every(0.01, 0.014, 10)]), "nearest", 0, "null", 1, "the nearest message is 4 ms or more from the others, " + RAISE_OR_HOLD.format(0)),
+    "all of them just off, held": (scalars([0, *every(0.01, 0.014, 10)]), "sample_and_hold", 1, "null", 1,
+                                   "the last message before is 6 ms old or older for the others, " + RAISE.format(1)),
+    "all of them just off, interpolated": (scalars([0, *every(0.01, 0.014, 10)]), "interpolate", 1, "null", 1,
+                                           "the messages on both sides are 10 ms apart or more for the others, " + RAISE.format(1)),
     "a burst, interpolated": (scalars(every(0.001, 1, 1.02)), "interpolate", None, "null", 2, "it has 20 messages, in 19 ms of the table's 9.99 s"),
     "starts at the end, held": (scalars([9.95, 9.97]), "sample_and_hold", None, "null", 5, "its first message comes 9.95 s after the first row"),
     "from before": (scalars([-3, -0.02]), "nearest", None, "null", 4, "its last message comes 20 ms before the first row, " + RAISE_OR_HOLD.format(50)),
@@ -573,20 +582,26 @@ FEW = {
     "most NaN, interpolated": (MOSTLY_NAN, "interpolate", None, "null", 5,
                                "the messages around the others have no field with a value on both sides"),
     "most NaN, some far": (scalars([*every(0.01, 0, 6), 9.99], [1] * 5 + [NAN] * 595 + [1]), "nearest", 25, "null", 8,
-                           "the messages nearest to most of the others have none"),
+                           "the messages nearest to 794 of the others have none"),
     "NaN, then late, held": (scalars([0, *every(1, 7, 10)], [1, NAN, NAN, NAN]), "sample_and_hold", 40, "null", 5,
                              "it has 4 messages, in 9.00 s of the table's 9.99 s, " + RAISE.format(40)),
+    "one, then a NaN": (scalars([1, 9.5], [1, NAN]), "nearest", 20, "null", 5,
+                        "it has 2 messages, in 8.50 s of the table's 9.99 s, " + RAISE.format(20)),
     "half NaN, held": (scalars([0, 0.05], [1, NAN]), "sample_and_hold", None, "null", 5, "the last messages before the others have none"),
     "a third NaN, interpolated": (scalars([0, 0.05, 5, 9.99], [1, 1, NAN, 1]), "interpolate", None, "null", 7,
                                   "the messages around the others have no field with a value on both sides"),
 }
 
 
-@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("engine", ["eager", "streaming", "streaming, 50 at a time"])
 @pytest.mark.parametrize("case", FEW)
-def test_a_topic_that_few_rows_have_a_value_of_is_said(tmp_path, caplog, case, engine):
+def test_a_topic_that_few_rows_have_a_value_of_is_said(tmp_path, caplog, monkeypatch, case, engine):
     """Would catch: 5 of 1,000 rows with a value of /b, and not a word about it, a reason that isn't the one,
-    or advice that gives no more of them."""
+    how many messages were read said as how many there are, or advice that gives no more of them."""
+    if engine.endswith("time"):
+        for name in "SCHEMA_ROWS", "_MIN_READ_CHUNK":
+            monkeypatch.setattr(sync_module, name, 50)
+        engine = "streaming"
     b, method, tolerance, boundary, n, why = FEW[case]
     views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, 10)), "/b": b})), BOTH)
 
@@ -596,9 +611,9 @@ def test_a_topic_that_few_rows_have_a_value_of_is_said(tmp_path, caplog, case, e
         return (df["b__data"].is_not_null() if case == "one text" else df["b__data"].is_not_nan()).sum()
 
     assert sync() == n
-    assert caplog.messages == [f"Only {n} of 1,000 rows have a value of /b: {why}."]
+    assert caplog.messages == [f"Only {n} of 1,000 rows {'has' if n == 1 else 'have'} a value of /b: {why}."]
     if "Raise it" in why:
-        assert sync(tolerance=2 * (tolerance or 50)) > n
+        assert sync(tolerance=20 if tolerance in (0, 1) else 2 * (tolerance or 50)) > n
     if "sample_and_hold" in why:
         assert sync("sample_and_hold", None) > 500
 
@@ -641,7 +656,22 @@ def test_few_rows_of_joined_bags(tmp_path, caplog, monkeypatch, engine, fields):
     df = concatenate_bags(paths).sync(BOTH, tolerance_ms=10, anchor="/a", engine=engine)
     assert (df.height, df["b__data"].is_not_nan().sum()) == (1200, 4)
     assert [m for m in caplog.messages if "rows" in m] == [
-        "Only 4 of 1,200 rows have a value of /b: it has 20 messages, " + RAISE_OR_HOLD.format(10) + "."]
+        "Only 4 of 1,200 rows have a value of /b: it has 20 messages, " + RAISE.format(10) + "."]  # held, all rows of the other bag would have one
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_a_topic_of_joined_bags_is_away_from_the_rows_by_time(tmp_path, caplog, engine):
+    """Would catch: "after the first row" of a table whose first row isn't its earliest, and sample_and_hold advised
+    where the rows of a day later would have a value of it."""
+    day = 86400
+    late, early = (write(tmp_path / f"{i}.mcap", {"/a": scalars(every(0.01, t, t + 6)), **({"/b": scalars([day + 5.97])} if t else {})})
+                   for i, t in enumerate((day, 0)))
+    joined = concatenate_bags([late, early], mode="index")
+    joined.sync(BOTH, "sample_and_hold", anchor="/a", engine=engine)
+    assert "Only 3 of 1,200 rows have a value of /b: its first message comes 86405.97 s after the earliest row." in caplog.messages
+    caplog.clear()
+    joined.sync(BOTH, "nearest", 0, anchor="/a", engine=engine)
+    assert [m for m in caplog.messages if "sample_and_hold" in m] == []
 
 
 @pytest.mark.parametrize("engine", ["eager", "streaming"])
@@ -661,13 +691,26 @@ def test_few_rows_at_a_lower_rate(tmp_path, caplog, engine):
         "Raise the rate (downsample_hz) to get more."]
 
 
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_few_rows_at_a_rate_that_keeps_most_of_them(tmp_path, caplog, engine):
+    """1% of all the rows have a value, and 98 of the 100 that do are kept. Would catch: "most of those that have one
+    aren't among the rows kept"."""
+    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, 100)), "/b": scalars([*every(0.01, 0.5, 1.485), 1.5])})), BOTH)
+    chunks, _ = start_sync(views, tolerance_ms=1, anchor="/a", engine=engine, downsample_hz=99)
+    df = pl.concat(chunks)
+    n = df["b__data"].is_not_nan().sum()
+    assert n == 98 and df.height == 9900
+    assert caplog.messages == [f"Only {n} of {df.height:,} rows have a value of /b: it has 100 messages, in 1.00 s of the table's "
+                               f"{(df['timestamp_ns'][-1] - df['timestamp_ns'][0]) / 1e9:.2f} s, " + RAISE_OR_HOLD.format(1) + "."]
+
+
 NONE_OR_FEW = {
     # /a, /b: what is said of the synced table, and of 5 rows a second of it
     "none": (every(0.1, 0, 2), AFTER_ALL, "No row has a value of /b: its first message comes 3.10 s after the last row, and {} is 50 ms.",
              "No row has a value of /b: its first message comes 3.20 s after the last row, and {} is 50 ms."),
     "few": (every(0.01, 0, 21), scalars([5]), "Only 11 of 2,100 rows have a value of /b: it has 1 message, and {} is 50 ms. "
-            "Raise it, or use sample_and_hold, to match more.", "Only 1 of 105 rows has a value of /b: it has 1 message, "
-            "and {} is 50 ms. Raise it, or use sample_and_hold, to match more."),
+            "Raise it, or use sample_and_hold and no limit, to match more.", "Only 1 of 105 rows has a value of /b: it has 1 message, "
+            "and {} is 50 ms. Raise it, or use sample_and_hold and no limit, to match more."),
 }
 
 
@@ -762,13 +805,13 @@ def test_a_split_where_few_rows_have_a_value_is_named(tmp_path, caplog, strategy
     BagFrame(bag).export(BOTH, output=str(tmp_path / "x"), sync=True, sync_anchor="/a", sync_tolerance_ms=1, split=HALVES, split_strategy=strategy)
     has = {s: (df["b__data"].is_not_nan().sum(), df.height) for s, df in zip(HALVES, tables(tmp_path / "x", HALVES))}
     few = {s: f"Split '{s}': Only {k} of {rows} rows {'has' if k == 1 else 'have'} a value of /b" for s, (k, rows) in has.items() if 0 < k * 100 < rows}
-    said = [m.split(":", 2) for m in caplog.messages]
+    said = [m.split(". In all")[0].split(":", 2) for m in caplog.messages]
     if strategy == "random" and n == 3:
         assert [m.split(":")[0] for m in caplog.messages] == ["Only 4 of 1,000 rows have a value of /b"]
     else:
         assert [":".join(m[:2]) for m in said] == list(few.values()) and len(few) == {("random", 20): 0, ("time", 3): 2}.get((strategy, n), 1), (has, said)
         if strategy == "random" and few:
-            assert said[0][2] == " most of those that have one are in the other splits."
+            assert caplog.messages[0].endswith("rows have a value of /b. In all the splits together, 13 of 1,000 do.")
 
 
 @pytest.mark.parametrize("format", ["parquet", "hdf5"])

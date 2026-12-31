@@ -50,6 +50,7 @@ import platform
 import re
 import shutil
 import sys
+import uuid
 import zipfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -543,12 +544,14 @@ class ExportColumnFailure:
 
     ``kind`` is one of the ``FAILURE_*`` constants (see
     :class:`ExportError` for what each means per format); ``"other"``
-    when nothing more specific applies.
+    when nothing more specific applies. ``in_file``: the column is in the
+    file without its later values.
     """
     column: str
     error_type: str
     message: str
     kind: str = FAILURE_OTHER
+    in_file: bool = False
 
 
 class _ColumnError(Exception):
@@ -583,8 +586,8 @@ class ExportError(ResurrectorError):
       null need a filler its dtype doesn't have (``timestamp_ns``,
       datetimes).
     - CSV: ``unstorable``, as there. ``type_change``: a later chunk's
-      values can't be text in a CSV file; it stays in the file, empty from
-      that chunk on.
+      values can't be text in a CSV file. A column that the file has by then
+      stays in it, empty from that chunk on (``in_file``).
     - Parquet: ``type_change``: it stays in the file, null from the failing
       chunk on.
     - RLDS: ``type_change`` (text in one place, numbers in another) and
@@ -644,14 +647,9 @@ class ExportError(ResurrectorError):
         ...), from its suffix; None if the suffix isn't an export's."""
         return self._format or _FORMAT_BY_SUFFIX.get(Path(self.output).suffix)
 
-    def _kept(self, failure: ExportColumnFailure) -> bool:
-        """True if the failed column is still in the file, without some
-        of its values."""
-        return self.format in ("parquet", "csv") and failure.kind == FAILURE_TYPE_CHANGE
-
     def _file_sentence(self) -> str:
-        kept = [f.column for f in self.failures if self._kept(f)]
-        absent = [f.column for f in self.failures if not self._kept(f)]
+        kept = [f.column for f in self.failures if f.in_file]
+        absent = [f.column for f in self.failures if not f.in_file]
         if not kept:
             where = "dataset" if self.format == "rlds" else "file"
             return f"These columns are not in that {where}; every other column is complete."
@@ -671,6 +669,11 @@ class ExportError(ResurrectorError):
             "To keep a column this format can't store, export to "
             "Parquet, which stores every column type."
         ] if self.suggests_parquet else []
+
+    @property
+    def suggested_formats(self) -> list[str]:
+        """The formats the message suggests: Parquet, or none."""
+        return ["parquet"] if self.suggests_parquet else []
 
     @property
     def suggests_parquet(self) -> bool:
@@ -2568,7 +2571,7 @@ class ParquetFile:
         table = to_arrow(chunk)
         self._negative.update(c for c in chunk.columns if below_0(chunk[c]))
         self._inexact.update(c for c, dtype in chunk.schema.items() if dtype.is_integer() and _beyond_float64_exact(chunk[c]))
-        new = [c for c in chunk.columns if c not in self._types] if chunk.height or not self._parts else []
+        new = [c for c in chunk.columns if c not in self._types]
         wider = self._wider(chunk, table)
         if new or wider or not self._parts:
             schema = self._schema or pa.schema([])
@@ -2628,7 +2631,7 @@ class ParquetFile:
                         f"{column.type} values from row {self.rows} on can't be "
                         f"stored losslessly as the file's {spec.type} column "
                         f"(its type comes from the rows before)"
-                    ), FAILURE_TYPE_CHANGE))
+                    ), FAILURE_TYPE_CHANGE, in_file=True))
                 column = cast
             arrays.append(column if column is not None else pa.nulls(table.num_rows, spec.type))
         return pa.Table.from_arrays(arrays, schema=self._schema)
@@ -2700,42 +2703,57 @@ def _lossless_cast(column, target):
 def _stream_csv(chunks: Iterable, output_path: Path, name: str, nan_gaps: Container[str] = ()) -> ExportResult:
     """Stream chunks to one CSV file with the columns of all of them, in the
     order they first appear. A null is an empty field. So is a column in the
-    rows of a chunk that lacks it, or ``NaN`` before the first chunk with it
-    if it is a Float64 one of ``nan_gaps``."""
+    rows of a chunk that lacks it. For a Float64 one of ``nan_gaps`` both are
+    ``NaN`` in the rows before its first number."""
     path = output_path / f"{name}.csv"
     rows = 0
-    columns: dict[str, Any] = {}  # and their types where they first appear
+    columns: dict[str, Any] = {}  # and their types, Null until there is another
     failures: dict[str, ExportColumnFailure] = {}
     start = 0  # of the rows
     shorter: list[tuple[int, int]] = []  # where rows with fewer fields end, and how many they have
+    marks: dict[str, str] = {}  # stand for no value in a column of ``nan_gaps`` whose type isn't known yet
 
     def header() -> bytes:
         return pl.DataFrame(schema=dict.fromkeys(columns, pl.String)).write_csv().encode()
 
+    def gap(col: str) -> bytes:
+        return b"NaN" if columns[col] == pl.Float64 and col in nan_gaps else b""
+
+    def filler(col: str, chunk: pl.DataFrame) -> pl.Expr | None:
+        """What a chunk has in place of the column, if not its own values."""
+        if col not in chunk.columns or col in failures:
+            return pl.lit(None).alias(col)
+        if chunk.schema[col] == pl.Null and col in nan_gaps:
+            return pl.lit(marks.setdefault(col, f"\0{uuid.uuid4().hex}\0")).alias(col)
+        return None
+
     with open(path, "wb") as f:
         for chunk in chunks:
             for col, dtype in chunk.schema.items():
+                was = columns.get(col, pl.Null)
                 if col not in failures and _is_never_csv(dtype):
                     failures[col] = ExportColumnFailure(
                         col, "TypeError", f"{dtype} values from row {rows} on can't be written to a CSV file, which holds numbers and text",
-                        FAILURE_TYPE_CHANGE if col in columns else FAILURE_UNSTORABLE)
+                        FAILURE_UNSTORABLE if was == pl.Null else FAILURE_TYPE_CHANGE, in_file=col in columns)
+                elif col in columns and was == pl.Null:
+                    columns[col] = dtype
             new = {c: dtype for c, dtype in chunk.schema.items() if c not in columns and c not in failures}
-            if new and (chunk.height or not columns):
+            if new or not start:
                 had = len(columns)
                 columns |= new
-                if had:
+                if start:
                     shorter.append((f.tell(), had))
                 else:
                     start = f.write(header())
-            chunk = chunk.with_columns(
-                pl.lit(None).alias(c) for c in columns if c not in chunk.columns or c in failures).select(list(columns))
+            fillers = [filler(c, chunk) for c in columns]
             text = io.BytesIO()
-            chunk.write_csv(text, include_header=False)
+            chunk.with_columns(e for e in fillers if e is not None).select(list(columns)).write_csv(text, include_header=False)
             f.write(text.getbuffer())
             rows += chunk.height
-    if shorter:
-        gaps = [b",NaN" if dtype == pl.Float64 and c in nan_gaps else b"," for c, dtype in columns.items()]
-        _lengthen_csv_rows(path, header(), start, [(end, b"".join(gaps[had:])) for end, had in shorter])
+    if shorter or marks:
+        gaps = [b"," + gap(c) for c in columns]
+        _write_csv_again(path, header(), start, [(end, b"".join(gaps[had:])) for end, had in shorter],
+                         {mark.encode(): gap(c) for c, mark in marks.items()})
     logger.info("Streamed %d rows to %s", rows, path)
     if failures:
         raise ExportError(list(failures.values()), path)
@@ -2747,10 +2765,15 @@ def _is_never_csv(dtype) -> bool:
     return dtype.is_nested() or dtype in (pl.Binary, pl.Duration, pl.Object)
 
 
-def _lengthen_csv_rows(path: Path, header: bytes, start: int, shorter: list[tuple[int, bytes]]) -> None:
-    """Give a CSV file another header, and its rows, which begin at ``start``,
-    the fields they lack: up to each place in ``shorter``, those beside it. A
-    line in memory at a time."""
+def _write_csv_again(path: Path, header: bytes, start: int, shorter: list[tuple[int, bytes]], marks: Mapping[bytes, bytes]) -> None:
+    """Give a CSV file another header, its rows, which begin at ``start``, the
+    fields they lack (up to each place in ``shorter``, those beside it), and
+    each of ``marks`` what it stands for. A line in memory at a time."""
+    def filled(line: bytes) -> bytes:
+        for mark, value in marks.items():
+            line = line.replace(mark, value)
+        return line
+
     file = _name_beside(path)
     with open(path, "rb") as had, open(file, "wb") as f:
         f.write(header)
@@ -2761,8 +2784,11 @@ def _lengthen_csv_rows(path: Path, header: bytes, start: int, shorter: list[tupl
                 line = had.readline()
                 start += len(line)
                 quoted ^= line.count(b'"') % 2 == 1  # a field in quotes can go on in the next line
-                f.write(line if quoted else line[:-1] + fields + b"\n")
-        shutil.copyfileobj(had, f)
+                f.write(filled(line if quoted else line[:-1] + fields + b"\n"))
+        if marks:
+            f.writelines(map(filled, had))
+        else:
+            shutil.copyfileobj(had, f)
     os.replace(file, path)
 
 

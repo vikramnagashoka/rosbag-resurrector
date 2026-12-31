@@ -398,8 +398,8 @@ def _split_export_random(
                         logger.warning("Split '%s': No row has a value of %s: those that have one are in the other splits.",
                                        split_names[idx], topic)
                     elif mine.few(topic) and not table.few(topic):
-                        logger.warning("Split '%s': Only %s: most of those that have one are in the other splits.",
-                                       split_names[idx], mine.text(topic))
+                        logger.warning("Split '%s': Only %s. In all the splits together, %s of %s do.",
+                                       split_names[idx], mine.text(topic), f"{table.of[topic]:,}", f"{table.total:,}")
 
             chunks = nonempty_chunks(rows_for_split())
             if chunks is None:

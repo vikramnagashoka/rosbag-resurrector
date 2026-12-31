@@ -138,6 +138,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   Without `-o` at a terminal, a second recording goes to
   `./export-<bag name>`. The folder holds a hidden
   `.resurrector-export.json` that lists what was written.
+- **`ExportError`**: no column fails for appearing late, so
+  `FAILURE_LATE_COLUMN` and `ExportColumnFailure.array_storable` are gone.
+  `ExportColumnFailure.in_file` says whether the file has the column, without
+  its later values.
 - **`publish`** stops when the folder has a `README.md` you wrote, or a card
   you edited, where the dataset card goes. Rename it, and it is uploaded
   beside the card. A `README.md` that 0.9.0 wrote is kept as
