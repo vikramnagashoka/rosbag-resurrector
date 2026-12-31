@@ -515,6 +515,46 @@ def test_numpy_export_under_cap_bounded(large_bag):
     assert delta_mb < 200, f"numpy export RSS delta {delta_mb:.1f} MB > 200 MB"
 
 
+_LATE_COLUMNS_CHILD = """
+import json, resource, sys
+from pathlib import Path
+import numpy as np
+import polars as pl
+from resurrector.core.export import _stream_csv, _stream_parquet
+
+out, fmt = Path(sys.argv[1]), sys.argv[2]
+chunk, chunks, late, columns = 20_000, 100, 90, 10
+values = np.random.default_rng(0).random((columns, chunk))
+
+def table():
+    for i in range(chunks):
+        yield pl.DataFrame({f"{c}": values[c] for c in range(columns)} | ({"late": values[0]} if i >= late else {}))
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+before = peak_bytes()
+(_stream_parquet if fmt == "parquet" else _stream_csv)(table(), out, "t")
+delta_mb = (peak_bytes() - before) / 2**20
+read = (pl.scan_parquet if fmt == "parquet" else pl.scan_csv)(out / f"t.{fmt}")
+print(json.dumps({"delta_mb": delta_mb, "rows": read.select(pl.len(), pl.col("late").count().alias("late")).collect().row(0)}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("fmt", ["parquet", "csv"])
+def test_file_with_a_late_column_is_written_again_bounded(tmp_path, fmt):
+    """A column that starts after 1.8M of 2M rows: those rows are written
+    again with it, a piece at a time. Would catch: them read back whole."""
+    proc = subprocess.run([sys.executable, "-c", _LATE_COLUMNS_CHILD, str(tmp_path), fmt],
+                          capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["rows"] == [2_000_000, 200_000]
+    assert got["delta_mb"] < 100, got
+
+
 _NPZ_TEXT_CHILD = """
 import json, resource, sys
 from pathlib import Path

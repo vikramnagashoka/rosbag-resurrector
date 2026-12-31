@@ -205,7 +205,7 @@ class TestExportHintsNameThisInstall:
         assert r.status_code == 200, r.text
         err = ExportError([ExportColumnFailure("data", "TypeError", "a list", kind=FAILURE_UNSTORABLE)],
                           tmp_path / "out" / "imu_data.h5")
-        assert err.suggested_formats == ["parquet"]
+        assert err.suggests_parquet
 
         def refuse(self, *args, **kwargs):
             raise err

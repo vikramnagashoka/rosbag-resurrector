@@ -1218,7 +1218,8 @@ class BagFrame:
             from eager, are in the :mod:`resurrector.core.sync` docstring.
             A topic with no messages in the range is named in a warning;
             its columns stay, without values, when the bag has messages
-            of it elsewhere. So is one that no row has a value of, with why.
+            of it elsewhere. So is one that no row has a value of, or
+            under 1% of them, with why.
 
         Raises:
             SyncOutOfOrderError, SyncBufferExceededError,

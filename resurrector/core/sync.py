@@ -60,9 +60,9 @@ What counts as a match, both engines (``tolerance_ms=None`` is 50 ms for
 Without a limit, a topic's last value goes on filling rows after the topic
 stopped (and its first one, rows before it started). A warning names the topic,
 how many rows, and how old the value gets. Not for a latched topic (``/map``),
-whose value does hold. Another names a topic that no row has a value of, and why:
-how far its messages are from the rows, that they have no value, or that the
-rows ``downsample_hz`` keeps aren't those with one.
+whose value does hold. Another names a topic that no row has a value of, or
+under 1% of them, and why: how far its messages are from the rows, that they are
+few or have no value, or that the rows ``downsample_hz`` keeps aren't those with one.
 
 Joined bags (``concatenate_bags``) match by time across the bags, in whatever
 order they were joined, and the rows come in the order the bags are read. When
@@ -324,17 +324,9 @@ def whole_table_chunks(
     )
     if streaming_anchor is None:
         return chunks, lambda df: df
-    names = safe_names(topic_views, quiet=True)
-
-    def completed(df: pl.DataFrame) -> pl.DataFrame:
-        # A late field's gaps are null so far; in every other topic's numbers
-        # than the anchor's a gap is NaN.
-        return df.with_columns(
-            pl.col(c).fill_null(float("nan")) for c, dtype in df.schema.items()
-            if dtype == pl.Float64 and topic_of_column(c, names) != streaming_anchor
-        )
-
-    return chunks, completed
+    gaps = NanGaps(topic_views, streaming_anchor)
+    return chunks, lambda df: df.with_columns(  # null so far, in the rows before a late field
+        pl.col(c).fill_null(float("nan")) for c, dtype in df.schema.items() if dtype == pl.Float64 and c in gaps)
 
 
 def iter_synchronize(
@@ -381,7 +373,7 @@ def iter_synchronize(
               - ``"drop"`` (default): leave it out, with a warning, so
                 every chunk has the same schema.
               - ``"add"``: later chunks gain it, after the other columns,
-                null (NaN is not filled in) where it has no value. A column
+                with NaN or null where it has no value. A column
                 whose later values don't fit its dtype gets a wider one from
                 there on: Float64 where ints turn to floats. For writers that
                 can add a column or report it.
@@ -710,19 +702,41 @@ def by_topic(columns: Iterable[str], names: dict[str, str]) -> dict[str, list[st
     return found
 
 
-class TopicsWithValues:
-    """Which topics of a synced table have a value in the rows looked at so
-    far (``found``). ``names`` is what :func:`safe_names` gave the topics."""
+class NanGaps:
+    """The columns of a synced table of ``topics`` that have NaN, and not
+    null, where a row has no value, those of Float64: every topic's but the
+    anchor's."""
+
+    def __init__(self, topics: Iterable[str], anchor: str | None = None):
+        self._names, self.anchor = safe_names(topics, quiet=True), anchor
+
+    def __contains__(self, column: str) -> bool:
+        return topic_of_column(column, self._names) not in (self.anchor, None)
+
+
+class RowsWithValues:
+    """How many of the rows of a synced table looked at so far (``total``)
+    have a value of each topic with a column (``of``). ``names`` is what
+    :func:`safe_names` gave the topics."""
 
     def __init__(self, names: dict[str, str]):
-        self._columns = functools.lru_cache(2)(functools.partial(by_topic, names=names))
-        self.found: set[str] = set()
+        self._columns = functools.lru_cache(2)(lambda columns: by_topic((c for c in columns if "\0" not in c), names))
+        self.total, self.of = 0, {}
 
     def look(self, rows: pl.DataFrame) -> None:
-        left = {t: cols for t, cols in self._columns(tuple(rows.columns)).items() if t not in self.found}
-        if left and rows.height:
-            any_in = rows.select(has_value(rows.schema, cols).any().alias(t) for t, cols in left.items())
-            self.found.update(t for t, yes in any_in.row(0, named=True).items() if yes)
+        self.total += rows.height
+        if columns := self._columns(tuple(rows.columns)):
+            counts = rows.select(has_value(rows.schema, cols).sum().alias(t) for t, cols in columns.items())
+            for topic, n in counts.row(0, named=True).items():
+                self.of[topic] = self.of.get(topic, 0) + n
+
+    def few(self, topic: str) -> bool:
+        """Whether some rows have a value of it, but under 1%: its columns look empty."""
+        return 0 < self.of.get(topic, 0) * 100 < self.total
+
+    def text(self, topic: str) -> str:
+        n = self.of[topic]
+        return f"{n:,} of {self.total:,} rows {'has' if n == 1 else 'have'} a value of {topic}"
 
 
 # Hidden columns, as BAG is: what a row misses of a topic (see _Shown.note).
@@ -773,13 +787,11 @@ class _Shown:
             was = self.parts.get(of, _Part())
             self.parts[of] = _Part(was.messages + n, min(was.first, first), max(was.last, last))
         self.far, self.bag = f"{name}__{_FAR}", f"{name}__{BAG}"
-        # A row has a value of it, None while the table has no column of it, and one of those left at a lower rate has.
-        self.in_table: bool | None = None
-        self.in_rows = False
-        # Of the rows left, for which it has none: the least that a message with one is over the limit, and whether all
-        # of those are from before the first or after the last. And whether the message for one of them has none.
+        # Of the rows left at a lower rate, those without a value of it: for how many the message has none (bare), or is
+        # over the limit, and for how many of those there is one before. The least that one is over it, and whether all of
+        # those are from before the first or after the last.
+        self.bare = self.over = self.over_later = 0
         self.nearest: tuple[int, bool] | None = None
-        self.bare = False
         self.late: set[str] = set()  # columns left out because they started late, which is said then
         self.of_another = 0  # rows of one recording with a value of another
         self.such_as: tuple[int, int, int] | None = None  # the first: its place in the table, its bag and the value's
@@ -790,39 +802,38 @@ class _Shown:
         its.messages, its.first, its.last = max(its.messages, messages), min(its.first, times.min()), max(its.last, times.max())
 
     def note(self, row: dict, values: dict, over_ns: int | None = None) -> None:
-        """Put beside a row what it misses of the topic, until one of the rows
-        left has a value of it: how far its message with ``values`` is, over
-        the limit, or -1 where that has no value either. The rate decides
-        after this which rows are left."""
-        if not self.in_rows:
-            if not any(v is not None and v == v for k, v in values.items() if k != "timestamp_ns" and "\0" not in k):
-                row[self.far] = -1
-            elif over_ns is not None:
-                row[self.far] = over_ns
+        """Put beside a row what it misses of the topic: how far its message
+        with ``values`` is, over the limit, or -1 where that has no value
+        either. The rate decides after this which rows are left."""
+        if not any(v is not None and v == v for k, v in values.items() if k != "timestamp_ns" and "\0" not in k):
+            row[self.far] = -1
+        elif over_ns is not None:
+            row[self.far] = over_ns
 
     def look(self, rows: pl.DataFrame, columns: list[str], at: int, own: np.ndarray | None, bags: _Bags | None) -> None:
         """Take note of some more rows of the finished table, from its row
         ``at`` on. ``own`` are the numbers of their bags."""
-        valued = rows.select(has_value(rows.schema, columns).alias("v"))["v"] if not self.in_rows or bags else None
-        if not self.in_rows:
-            self.in_rows = valued.any()
-            if self.far in rows.columns:
-                far = rows[self.far].fill_null(_NONE).to_numpy()
-                self.bare = self.bare or bool((far < 0).any())
-                far = np.where(far < 0, _NONE, far)
-                if (least := int(far.min())) != _NONE:
-                    times = rows["timestamp_ns"].to_numpy()[far == least]
-                    outside = bool(((times < self.all.first) | (times > self.all.last)).all())
-                    self.nearest = min(self.nearest or (_NONE, True), (least, outside))
         if self.is_anchor:
             return
         times = rows["timestamp_ns"]
+        if self.far in rows.columns:
+            far = rows[self.far].fill_null(_NONE).to_numpy()
+            self.bare += int((far < 0).sum())
+            far = np.where(far < 0, _NONE, far)
+            if (least := int(far.min())) != _NONE:
+                over = times.to_numpy()[far != _NONE]
+                self.over += len(over)
+                self.over_later += int((over >= self.all.first).sum())
+                at_least = times.to_numpy()[far == least]
+                outside = bool(((at_least < self.all.first) | (at_least > self.all.last)).all())
+                self.nearest = min(self.nearest or (_NONE, True), (least, outside))
         if not bags:
             if self.can_hold and (times.min() < self.all.first or times.max() > self.all.last):
                 self.all.look(times.filter(rows.select(has_value(rows.schema, columns).alias("v"))["v"]))
             return
         of = rows[self.bag].cast(pl.Float64).fill_null(float("nan")).to_numpy()
-        of = np.where(np.isnan(of) | ~valued.to_numpy(), -1, of).astype(int)  # the bag of each row's value
+        valued = rows.select(has_value(rows.schema, columns).alias("v"))["v"].to_numpy()
+        of = np.where(np.isnan(of) | ~valued, -1, of).astype(int)  # the bag of each row's value
         mixed = (of >= 0) & bags.apart[own, of]
         if mixed.any():
             first = int(mixed.argmax())
@@ -846,19 +857,54 @@ class _Shown:
                     sec_text(max(ns for _, ns in ends) / 1e9), how, called("tolerance_ms"), "it" if one else "them",
                 )
 
-    def why_empty(self, method: str, tolerance_ns: int | None, first: int, last: int, hz: float | None) -> str:
-        """Why none of the table's rows, from ``first`` to ``last``, has a value of it."""
+    def why_few(
+        self, without: int, messages: int, method: str, tolerance_ns: int | None, first: int, last: int, hz: float | None, in_table: bool,
+    ) -> str:
+        """Why the ``without`` rows without a value of it are over 99% of the
+        table's, which go from ``first`` to ``last``: what most of them have in
+        common. ``messages`` is how many it has, and ``in_table`` whether more
+        rows had one before the rate was lowered to ``hz``."""
+        if in_table:
+            return (f"most of those that have one aren't among the rows kept at {hz:g} Hz. "
+                    f"Raise the rate ({called('downsample_hz')}) to get more")
+        if self.is_anchor:
+            return "the rows are its messages, and the others have none"
+        no_message = without - self.bare - self.over  # before the row, or on both sides of it
+        if self.bare >= max(self.over, no_message):
+            return _BARE[method].format("the others" if self.bare == without else "most of the others")
+        text = self._outside(first, last)
+        if not text and method == "sample_and_hold" and no_message > self.over:
+            text = f"its first message comes {_away(self.all.first - first)} after the first row"
+        elif not text:
+            text = "it has 1 message" if messages == 1 else f"it has {messages:,} messages"
+            if messages > 1 and not self.parts:
+                inside = first <= self.all.first and self.all.last <= last
+                text += f", in {_away(self.all.last - self.all.first)} of" if inside else ", some of them outside"
+                text += f" the table's {_away(last - first)}"
+        if not self.over:
+            return text
+        # Of one that is sent once, at the start, no limit in reason matches most rows.
+        held = ", or use sample_and_hold," if method == "nearest" and self.over_later * 2 > without and not self.bare else ""
+        return f"{text}, and {called('tolerance_ms')} is {_ms(tolerance_ns)} ms. Raise it{held} to match more"
+
+    def _outside(self, first: int, last: int) -> str:
+        """How far its messages are from the table, when all are before or after it."""
+        if self.all.first > last:
+            return f"its first message comes {_away(self.all.first - last)} after the last row"
+        return f"its last message comes {_away(first - self.all.last)} before the first row" if self.all.last < first else ""
+
+    def why_empty(self, method: str, tolerance_ns: int | None, first: int, last: int, hz: float | None, in_table: bool) -> str:
+        """Why none of the table's rows, from ``first`` to ``last``, has a
+        value of it. ``in_table`` is as for :meth:`why_few`."""
         far, outside = self.nearest or (None, False)
-        if self.in_table:
+        if in_table:
             limit = "" if far is None else f", or {called('tolerance_ms')} to {_ms(_up(far))},"
             return (f"those that have one aren't among the rows kept at {hz:g} Hz. "
                     f"Raise the rate ({called('downsample_hz')}){limit} to get some")
         if self.is_anchor:
             return "the rows are its messages, and they have none"
         limit = "" if far is None else f", and {called('tolerance_ms')} is {_ms(tolerance_ns)} ms"
-        if self.all.first > last or self.all.last < first:
-            text = (f"its first message comes {_away(self.all.first - last)} after the last row" if self.all.first > last else
-                    f"its last message comes {_away(first - self.all.last)} before the first row")
+        if text := self._outside(first, last):
             # One that is sent once, at the start, is no closer to the other rows.
             holds = ". With sample_and_hold and no limit, every row has its value" if limit and method == "nearest" and self.all.last < first else ""
             return f"{text}{limit or (', and has none either' if self.bare else '')}{holds}"
@@ -907,16 +953,17 @@ def _then_say(
     named = set(_WARNED_LEFT_OUT)
     columns_of = functools.lru_cache(2)(lambda columns: [
         (shown[t], cols) for t, cols in by_topic((c for c in columns if "\0" not in c), names).items() if t in shown])
+    kept = RowsWithValues(names)
+    table = RowsWithValues(names) if downsample_hz else kept
 
-    def table() -> Iterator[pl.DataFrame]:
+    def whole() -> Iterator[pl.DataFrame]:
         for chunk in chunks:
-            for its, columns in columns_of(tuple(chunk.columns)):
-                if not its.in_table:
-                    its.in_table = chunk.select(has_value(chunk.schema, columns).any()).item()
+            table.look(chunk)
             yield chunk
 
     rows, first, last = 0, _NONE, -_NONE
-    for chunk in iter_downsample_temporal(table(), downsample_hz) if downsample_hz else table():
+    for chunk in iter_downsample_temporal(whole(), downsample_hz) if downsample_hz else chunks:
+        kept.look(chunk)
         first, last = min(first, chunk["timestamp_ns"].min()), max(last, chunk["timestamp_ns"].max())
         own = chunk[next(its.bag for its in shown.values() if its.is_anchor)].to_numpy() if bags else None
         for its, columns in columns_of(tuple(chunk.columns)):
@@ -924,15 +971,18 @@ def _then_say(
         rows += chunk.height
         yield chunk.drop([c for c in chunk.columns if "\0" in c])
     for topic, its in shown.items() if rows else ():
-        if its.in_rows:
-            its.warn_held(topic)
-        elif its.in_table is None or topic in said:
-            continue
+        its.warn_held(topic)
         # One message is said to be too few to interpolate. That is why, unless a row is at its time.
-        elif its.in_table or its.bare or method != "interpolate" or boundary == "hold" or its.all.messages > 1 or its.is_anchor:
-            log.warning("No row has a value of %s: %s.", topic, its.why_empty(method, tolerance_ns, first, last, downsample_hz))
+        alone = method == "interpolate" and boundary != "hold" and its.all.messages == 1 and not its.is_anchor
+        args = method, tolerance_ns, first, last, downsample_hz
+        if kept.of.get(topic):
+            if kept.few(topic) and not alone:
+                without, messages = kept.total - kept.of[topic], topic_views[topic].message_count
+                log.warning("Only %s: %s.", kept.text(topic), its.why_few(without, messages, *args, not table.few(topic)))
+        elif topic in table.of and topic not in said and (table.of[topic] or its.bare or not alone):
+            log.warning("No row has a value of %s: %s.", topic, its.why_empty(*args, table.of[topic] > 0))
     if rows:
-        _warn_no_columns({t: topic_views[t] for t, its in shown.items() if its.in_table is None and not its.late},
+        _warn_no_columns({t: topic_views[t] for t, its in shown.items() if t not in table.of and not its.late},
                          next(t for t, its in shown.items() if its.is_anchor), says_left_out, named)
     if mixed := {t: its for t, its in shown.items() if its.of_another}:
         topic, its = min(mixed.items(), key=lambda m: m[1].such_as[0])
@@ -1126,22 +1176,21 @@ class _GatherPlan:
         stop = start + out.height
         rows = self.rows[start:stop]
         valid = self.valid[start:stop]
-        noting = self.its is not None and not self.its.in_rows
         has_one = np.zeros(len(rows), dtype=bool)  # the message for the row, also over the limit
         for col, series, numeric in self.columns:
             if numeric:
                 matched = self._numbers(series, start, stop)
-                if noting:
+                if self.its is not None:
                     has_one |= ~np.isnan(matched) if matched.ndim == 1 else series.gather(rows).is_not_null().to_numpy()
                 matched[~valid] = float("nan")
                 out = out.with_columns(pl.Series(col, matched))
             else:
                 values = series.gather(rows)
-                if noting:
+                if self.its is not None:
                     has_one |= values.is_not_null().to_numpy()
                 # Not Series.set: older polars has none for lists.
                 out = out.with_columns(pl.when(pl.Series(valid)).then(values).alias(col))
-        if noting:  # as _Shown.note does
+        if self.its is not None:  # as _Shown.note does
             away = self.away[start:stop]
             over = np.where(valid, _NONE, away)
             out = out.with_columns(pl.Series(self.its.far, np.where(has_one | (away == _NONE), over, -1)))
@@ -1316,6 +1365,8 @@ def _streamed(
                     return None  # /p's field q__x and /p/_q's x are both p__q__x
                 added[name].add(out_col)
                 schema[out_col] = _output_dtype(dtype, name == anchor, method)
+                if schema[out_col] == pl.Float64 and name != anchor and out_col not in as_float:
+                    as_float.append(out_col)
                 return schema[out_col]
 
             chunks = _check_chunk_schemas(
@@ -1607,19 +1658,21 @@ def _row_chunks(
     """Group merged row dicts into DataFrames of ``chunk_size`` rows.
 
     Missing keys (no match within tolerance) become nulls, then NaN in
-    the ``as_float`` columns. ``schema`` can gain columns while ``rows``
-    is read (``late_columns="add"``); each frame uses it as it is then.
+    the ``as_float`` columns. Both can gain columns while ``rows``
+    is read (``late_columns="add"``); each frame uses them as they are then.
     """
-    nan = [pl.col(c).fill_null(float("nan")) for c in as_float]
+    def table() -> pl.DataFrame:
+        return pl.from_dicts(batch, schema=schema).with_columns(pl.col(c).fill_null(float("nan")) for c in as_float)
+
     batch: list[dict] = []
     for row in rows:
         batch.append(row)
         if len(batch) >= chunk_size:
-            df = pl.from_dicts(batch, schema=schema).with_columns(nan)
+            df = table()
             batch = []
             yield df
     if batch:
-        yield pl.from_dicts(batch, schema=schema).with_columns(nan)
+        yield table()
 
 
 def _row_iter(

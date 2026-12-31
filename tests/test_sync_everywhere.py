@@ -549,14 +549,137 @@ def test_rows_that_were_dropped_give_no_reason(tmp_path, caplog, engine):
                                "and tolerance_ms is 120 ms. Raise it to match them."]
 
 
-def test_every_door_names_a_topic_that_no_row_has_a_value_of(tmp_path, caplog, monkeypatch):
+MOSTLY_NAN = scalars(every(0.01, 0, 10), [1] * 5 + [NAN] * 995)
+RAISE = "and tolerance_ms is {} ms. Raise it to match more"
+RAISE_OR_HOLD = "and tolerance_ms is {} ms. Raise it, or use sample_and_hold, to match more"
+FEW = {
+    # /b, method, tolerance, boundary: how many of the 1,000 rows of /a, at 100 Hz from 0 to 9.99 s, have a value of it, and why
+    "one, nearest": (scalars([0.5]), "nearest", 20, "null", 5, "it has 1 message, " + RAISE_OR_HOLD.format(20)),
+    "one, at the end": (scalars([9]), "nearest", 20, "null", 5, "it has 1 message, " + RAISE.format(20)),
+    "one, held": (scalars([5]), "sample_and_hold", 50, "null", 6, "its first message comes 5.00 s after the first row, " + RAISE.format(50)),
+    "one, edges held": (scalars([5]), "interpolate", 30, "hold", 7, "it has 1 message, " + RAISE.format(30)),
+    "one text": (("t/msg/S", "string data\n", [(0.5, {"data": "x"})]), "nearest", 20, "null", 5, "it has 1 message, " + RAISE_OR_HOLD.format(20)),
+    "a burst": (scalars(every(0.001, 1, 1.02)), "nearest", 10, "null", 4,
+                "it has 20 messages, in 19 ms of the table's 9.99 s, " + RAISE_OR_HOLD.format(10)),
+    "a burst, and more later": (scalars([*every(0.001, 1, 1.02), *every(0.01, 12, 22)]), "nearest", 10, "null", 4,
+                                "it has 1,020 messages, some of them outside the table's 9.99 s, " + RAISE_OR_HOLD.format(10)),
+    "a burst, interpolated": (scalars(every(0.001, 1, 1.02)), "interpolate", None, "null", 2, "it has 20 messages, in 19 ms of the table's 9.99 s"),
+    "starts at the end, held": (scalars([9.95, 9.97]), "sample_and_hold", None, "null", 5, "its first message comes 9.95 s after the first row"),
+    "from before": (scalars([-3, -0.02]), "nearest", None, "null", 4, "its last message comes 20 ms before the first row, " + RAISE_OR_HOLD.format(50)),
+    "from before, held": (scalars([-3, -0.02]), "sample_and_hold", 50, "null", 4, "its last message comes 20 ms before the first row, " + RAISE.format(50)),
+    "after all": (scalars([10.01, 12]), "nearest", None, "null", 4, "its first message comes 20 ms after the last row, " + RAISE.format(50)),
+    "most NaN, nearest": (MOSTLY_NAN, "nearest", None, "null", 5, "the messages nearest to the others have none"),
+    "most NaN, held": (MOSTLY_NAN, "sample_and_hold", None, "null", 5, "the last messages before the others have none"),
+    "most NaN, interpolated": (MOSTLY_NAN, "interpolate", None, "null", 5,
+                               "the messages around the others have no field with a value on both sides"),
+    "most NaN, some far": (scalars([*every(0.01, 0, 6), 9.99], [1] * 5 + [NAN] * 595 + [1]), "nearest", 25, "null", 8,
+                           "the messages nearest to most of the others have none"),
+    "NaN, then late, held": (scalars([0, *every(1, 7, 10)], [1, NAN, NAN, NAN]), "sample_and_hold", 40, "null", 5,
+                             "it has 4 messages, in 9.00 s of the table's 9.99 s, " + RAISE.format(40)),
+    "half NaN, held": (scalars([0, 0.05], [1, NAN]), "sample_and_hold", None, "null", 5, "the last messages before the others have none"),
+    "a third NaN, interpolated": (scalars([0, 0.05, 5, 9.99], [1, 1, NAN, 1]), "interpolate", None, "null", 7,
+                                  "the messages around the others have no field with a value on both sides"),
+}
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("case", FEW)
+def test_a_topic_that_few_rows_have_a_value_of_is_said(tmp_path, caplog, case, engine):
+    """Would catch: 5 of 1,000 rows with a value of /b, and not a word about it, a reason that isn't the one,
+    or advice that gives no more of them."""
+    b, method, tolerance, boundary, n, why = FEW[case]
+    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, 10)), "/b": b})), BOTH)
+
+    def sync(method=method, tolerance=tolerance):
+        df = pl.concat(iter_synchronize(views, method, tolerance, "/a", engine=engine, boundary=boundary, chunk_size=70))
+        assert df.height == 1000
+        return (df["b__data"].is_not_null() if case == "one text" else df["b__data"].is_not_nan()).sum()
+
+    assert sync() == n
+    assert caplog.messages == [f"Only {n} of 1,000 rows have a value of /b: {why}."]
+    if "Raise it" in why:
+        assert sync(tolerance=2 * (tolerance or 50)) > n
+    if "sample_and_hold" in why:
+        assert sync("sample_and_hold", None) > 500
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("n", [1, 9, 10, 11])
+def test_one_row_in_a_hundred_is_not_few(tmp_path, caplog, n, engine):
+    """Would catch: a limit that is off by one, "1 rows have", and a second line where one message is said to be too few."""
+    bag = write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, 10)), "/b": scalars(every(0.5, 1, 1 + n / 2))})
+    BagFrame(bag).sync(BOTH, tolerance_ms=1, anchor="/a", engine=engine)
+    has = "1 of 1,000 rows has" if n == 1 else "9 of 1,000 rows have"
+    assert [m.split(":")[0] for m in caplog.messages] == ([f"Only {has} a value of /b"] if n < 10 else [])
+    caplog.clear()
+    if n == 1:
+        assert BagFrame(bag).sync(BOTH, "interpolate", anchor="/a", engine=engine)["b__data"].is_not_nan().sum() == 1
+        assert caplog.messages == ["/b has one message in this range, too few to interpolate: only a row at that exact time can have a value."]
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_an_anchor_with_few_values_is_said(tmp_path, caplog, engine):
+    """Would catch: "Raise it" of a limit that the rows' own topic has nothing to do with."""
+    bf = BagFrame(write(tmp_path / "x.mcap", {"/a": MOSTLY_NAN, "/b": scalars(every(0.02, 0, 10))}))
+    for method in METHODS:
+        caplog.clear()
+        bf.sync(BOTH, method, engine=engine)
+        assert caplog.messages == ["Only 5 of 1,000 rows have a value of /a: the rows are its messages, and the others have none."]
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("fields", ["same", "late"])
+def test_few_rows_of_joined_bags(tmp_path, caplog, monkeypatch, engine, fields):
+    """Would catch: a share of one bag's rows, or a length of time across recordings that are a day apart."""
+    from resurrector.core import sync
+
+    if fields == "late":  # its column first comes in a later chunk
+        for name in "SCHEMA_ROWS", "_MIN_READ_CHUNK", "SYNC_CHUNK_SIZE":
+            monkeypatch.setattr(sync, name, 100)
+    paths = [write(tmp_path / f"{i}.mcap", {"/a": scalars(every(0.01, 86400 * i, 86400 * i + 6)), **(
+        {} if i else {"/b": scalars(every(0.001, 1, 1.02))})}) for i in range(2)]
+    df = concatenate_bags(paths).sync(BOTH, tolerance_ms=10, anchor="/a", engine=engine)
+    assert (df.height, df["b__data"].is_not_nan().sum()) == (1200, 4)
+    assert [m for m in caplog.messages if "rows" in m] == [
+        "Only 4 of 1,200 rows have a value of /b: it has 20 messages, " + RAISE_OR_HOLD.format(10) + "."]
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_few_rows_at_a_lower_rate(tmp_path, caplog, engine):
+    """Would catch: "Raise it to match more" of a topic that the rows left out have, or a share of all the rows for a table of some."""
+    odd, even = every(0.02, 0.01, 0.61), [3, 4]
+    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, 20)), "/b": scalars(sorted(odd + even))})), BOTH)
+
+    def sync(hz):
+        caplog.clear()
+        chunks, _ = start_sync(views, tolerance_ms=1, anchor="/a", engine=engine, downsample_hz=hz, chunk_size=70)
+        return pl.concat(chunks)["b__data"].is_not_nan().sum()
+
+    assert sync(None) == 32 and caplog.messages == []
+    assert sync(50) == 2 and caplog.messages == [
+        "Only 2 of 1,000 rows have a value of /b: most of those that have one aren't among the rows kept at 50 Hz. "
+        "Raise the rate (downsample_hz) to get more."]
+
+
+NONE_OR_FEW = {
+    # /a, /b: what is said of the synced table, and of 5 rows a second of it
+    "none": (every(0.1, 0, 2), AFTER_ALL, "No row has a value of /b: its first message comes 3.10 s after the last row, and {} is 50 ms.",
+             "No row has a value of /b: its first message comes 3.20 s after the last row, and {} is 50 ms."),
+    "few": (every(0.01, 0, 21), scalars([5]), "Only 11 of 2,100 rows have a value of /b: it has 1 message, and {} is 50 ms. "
+            "Raise it, or use sample_and_hold, to match more.", "Only 1 of 105 rows has a value of /b: it has 1 message, "
+            "and {} is 50 ms. Raise it, or use sample_and_hold, to match more."),
+}
+
+
+@pytest.mark.parametrize("case", NONE_OR_FEW)
+def test_every_door_names_a_topic_that_no_row_has_a_value_of(tmp_path, caplog, monkeypatch, case):
     """Would catch: a file with an empty column, reported as a synced export, from any of them."""
     from resurrector.core.export import Exporter
 
     monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
     monkeypatch.setattr("resurrector.core.export._module_installed", lambda name: True)
-    bag = write(tmp_path / "x.mcap", {"/a": scalars(every(0.1, 0, 2)), "/b": AFTER_ALL})
-    why = "No row has a value of /b: its first message comes 3.10 s after the last row, and {} is 50 ms."
+    a, b, why, at_5_hz = NONE_OR_FEW[case]
+    bag = write(tmp_path / "x.mcap", {"/a": scalars(a), "/b": b})
     number, client = index(bag), TestClient(app, raise_server_exceptions=False)
     for _ in range(2):  # the second is answered from the file the first left
         r = client.get(f"/api/bags/{number}/sync", params={"topics": "/a,/b", "anchor": "/a"})
@@ -579,8 +702,40 @@ def test_every_door_names_a_topic_that_no_row_has_a_value_of(tmp_path, caplog, m
             caplog.clear()
             Exporter().export(BagFrame(bag), BOTH, format, tmp_path / f"{format}{hz}", sync=True, sync_anchor="/a",
                               downsample_hz=hz)
-            # At 5 Hz the last row is at 1.8 s.
-            assert caplog.messages == [why.format("sync_tolerance_ms").replace("3.10", "3.20" if hz else "3.10")], (format, hz)
+            assert caplog.messages == [(at_5_hz if hz else why).format("sync_tolerance_ms")], (format, hz)
+
+
+def test_every_door_has_the_notes_about_a_field(tmp_path):
+    """Would catch: what is said of a field that is in the table taken for what is said of those left out,
+    which the dashboard and the agent show in a place of its own, and so shown nowhere."""
+    from uuid import UUID
+
+    from resurrector.ingest.parser import register_decoder, unregister_decoder
+
+    kind = "t/msg/Odd"
+    register_decoder(kind, lambda data: {"data": UUID(int=7), "Data": 2, "list": [0.5] * 400})
+    try:
+        bag = write_bytes(tmp_path / "x.mcap", {
+            "/a": ("t/msg/F", "float64 data\n", [(t, struct.pack("<d", t)) for t in every(0.1, 0, 1)]),
+            "/b": (kind, "uint8 x\n", [(t, b"\0") for t in every(0.1, 0, 1)])})
+        text = ("/b: data holds UUID objects, which a table has no type for, so it has their text. To have something else, "
+                f"return numbers or text from the decoder of {kind}.")
+        case = "synced.zarr: b__Data is in the array "
+        number, client = index(bag), TestClient(app, raise_server_exceptions=False)
+        for anchor in BOTH:  # the second is another table
+            r = client.get(f"/api/bags/{number}/sync", params={"topics": "/a,/b", "anchor": anchor})
+            assert r.json()["notes"] == [text] and r.json()["left_out"] == {"/b": {"list": "400 numbers"}}
+        assert text in (out := tools.call("sync_topics", {"bag": str(bag), "topics": BOTH, "anchor": "/a"}))["notes"], out
+        assert not any("not in the" in note for note in out["notes"]) and [f["field"] for f in out["fields_left_out"]] == ["list"]
+        for format in ("parquet", *(["zarr"] if find_spec("zarr") else [])):
+            r = client.post(f"/api/bags/{number}/export", params={
+                "topics": "/a,/b", "format": format, "sync": True, "sync_anchor": "/a", "output_dir": str(tmp_path / format)})
+            notes = [r.json()["notes"], tools.call("export", {"bag": str(bag), "topics": BOTH, "format": format, "sync": {"anchor": "/a"}})["notes"]]
+            for said in notes:
+                assert text in said and any(n.startswith(case) for n in said) == (format == "zarr"), notes
+                assert not any("not in the export" in n for n in said), notes
+    finally:
+        unregister_decoder(kind)
 
 
 @pytest.mark.parametrize("strategy", ["time", "random"])
@@ -596,6 +751,24 @@ def test_a_split_without_a_value_of_a_topic_is_named(tmp_path, caplog, strategy)
                                    f"(NaN, or null) in its columns."]
     else:
         assert caplog.messages == [f"Split '{empty[0]}': No row has a value of /b: those that have one are in the other splits."]
+
+
+@pytest.mark.parametrize("strategy", ["time", "random"])
+@pytest.mark.parametrize("n", [12, 20, 3])
+def test_a_split_where_few_rows_have_a_value_is_named(tmp_path, caplog, strategy, n):
+    """Would catch: a val set where 3 of 475 rows have a value of /b, as most that do are in train, and not a word about it,
+    or the same line for each split of a table where few do."""
+    bag = write(tmp_path / "x.mcap", {"/a": scalars(every(0.01, 0, 10)), "/b": scalars(every(0.5 if strategy == "random" else 0.1, 0, 10)[:n] + [9])})
+    BagFrame(bag).export(BOTH, output=str(tmp_path / "x"), sync=True, sync_anchor="/a", sync_tolerance_ms=1, split=HALVES, split_strategy=strategy)
+    has = {s: (df["b__data"].is_not_nan().sum(), df.height) for s, df in zip(HALVES, tables(tmp_path / "x", HALVES))}
+    few = {s: f"Split '{s}': Only {k} of {rows} rows {'has' if k == 1 else 'have'} a value of /b" for s, (k, rows) in has.items() if 0 < k * 100 < rows}
+    said = [m.split(":", 2) for m in caplog.messages]
+    if strategy == "random" and n == 3:
+        assert [m.split(":")[0] for m in caplog.messages] == ["Only 4 of 1,000 rows have a value of /b"]
+    else:
+        assert [":".join(m[:2]) for m in said] == list(few.values()) and len(few) == {("random", 20): 0, ("time", 3): 2}.get((strategy, n), 1), (has, said)
+        if strategy == "random" and few:
+            assert said[0][2] == " most of those that have one are in the other splits."
 
 
 @pytest.mark.parametrize("format", ["parquet", "hdf5"])
@@ -912,17 +1085,16 @@ def test_a_field_that_changes_its_type_is_whole_in_the_file(tmp_path, monkeypatc
         "t/msg/B", "float64 y\n" + (f"{field[0]} x\n" if field else ""),
         [(t, {"y": t, **({"x": field[1]} if field else {})}) for t in every(0.1, 5 * i, 5 * i + 0.4)])}) for i, field in enumerate(fields)]
     synced = engine != "not synced"
-    late = fields[0] is None and format in ("parquet", "csv") and engine != "eager"
-    # No number type has all three, and one bag's rows are in the file before the next is read.
-    late = late or (case, engine, format) == ("below 0, then over 2**63, then a fraction", "not synced", "parquet")
+    # No whole number type has both, and one bag's rows are in the file before the next is read.
+    stops = "below 0, then over 2**63" in case and (engine, format) == ("not synced", "parquet")
     for anchor in BOTH if synced else (None,):
         out = tmp_path / f"out{anchor and anchor[1:]}"
         try:
             export.Exporter().export(concatenate_bags(paths, mode="index"), BOTH, format, out, sync=synced, sync_anchor=anchor)
-        except ResurrectorError as e:  # as README says of a field that starts late in these two
-            assert late and "x" in str(e)
+        except ResurrectorError as e:
+            assert stops and "x: TypeError: uint64 values from row " in str(e)
             continue
-        assert not late
+        assert not stops
         x, name = ("b__x", "synced") if synced else ("x", "b")
         if format == "parquet":
             found = pl.read_parquet(out / f"{name}.parquet")[x].to_list()

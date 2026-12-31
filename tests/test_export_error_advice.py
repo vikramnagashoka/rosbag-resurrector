@@ -4,20 +4,20 @@ why each column failed.
 Through the column-alignment fix, ExportError suggested Parquet for any
 HDF5, Zarr or ``.npz`` failure and nothing else, and said every failed
 column was "not in that file". The CSV and Parquet writers can now fail
-too: a column first seen after the first chunk (which HDF5 and Zarr
-keep, Parquet doesn't), and a Parquet column whose later values don't fit
-its type, which stays in the file, null from that chunk on. The array
-writers' per-column reason also said "export to Parquet", so that
-advice appeared twice.
+too: a column of a type CSV has no text for, and a Parquet or CSV column
+whose later values it can't hold, which stays in the file, without a value
+from that chunk on. The array writers' per-column reason also said "export
+to Parquet", so that advice appeared twice.
 
 The rules (see ExportError's docstring):
 
-- ``unstorable`` (no numeric or string array for it): not in the file;
-  Parquet stores it.
-- ``late_column`` (CSV, Parquet): not in the file; HDF5 and Zarr add it.
-- ``type_change``: removed by HDF5/Zarr/npz; kept by Parquet (null from
-  the failing chunk on). No advice: no other format takes the values
-  either.
+- ``unstorable`` (no numeric or string array for it, or no text in a CSV
+  file): not in the file; Parquet stores it.
+- ``type_change``: removed by HDF5/Zarr/npz; kept by Parquet and CSV (null
+  or empty from the failing chunk on). No advice: no other format takes the
+  values either.
+
+A column that first appears in a later chunk is in the file in every format.
 - ``no_missing_value``: not in the file; no advice.
 """
 
@@ -30,7 +30,6 @@ import pytest
 from typer.testing import CliRunner
 
 from resurrector.core.export import (
-    FAILURE_LATE_COLUMN,
     FAILURE_NO_MISSING_VALUE,
     FAILURE_OTHER,
     FAILURE_TYPE_CHANGE,
@@ -46,13 +45,11 @@ from resurrector.core.export import (
 from resurrector.core.exceptions import ResurrectorError
 
 PARQUET_ADVICE = "export to Parquet"
-HDF5_ADVICE = "export to HDF5 or Zarr"
 NOT_IN_FILE = "These columns are not in that file; every other column is complete."
-KEPT = "These columns are in that file, but null from the row named above on"
+KEPT = "These columns are in that file, but {} from the row named above on"
 
 ALL_KINDS = [
-    FAILURE_UNSTORABLE, FAILURE_LATE_COLUMN, FAILURE_TYPE_CHANGE,
-    FAILURE_NO_MISSING_VALUE, FAILURE_OTHER,
+    FAILURE_UNSTORABLE, FAILURE_TYPE_CHANGE, FAILURE_NO_MISSING_VALUE, FAILURE_OTHER,
 ]
 SUFFIXES = {
     ".parquet": "parquet", ".csv": "csv", ".h5": "hdf5", ".zarr": "zarr",
@@ -72,46 +69,39 @@ def _flat(text: str) -> str:
 @pytest.mark.parametrize("suffix", list(SUFFIXES))
 @pytest.mark.parametrize("kind", ALL_KINDS)
 def test_advice_follows_kind_and_format(suffix, kind):
-    """Would catch: "export to Parquet" for a Parquet file or a late
-    column (Parquet can't add one either), HDF5 advice for an HDF5 file,
-    or advice for a type change no format would take."""
+    """Would catch: "export to Parquet" for a Parquet file, or advice for a
+    type change no format would take."""
     out = Path("/data/out") / f"t{suffix}"
     fmt = SUFFIXES[suffix]
     err = ExportError([ExportColumnFailure("c", "TypeError", "why", kind)], out, *(["rlds"] if fmt == "rlds" else []))
     text = str(err)
     assert err.format == fmt
     wants_parquet = kind == FAILURE_UNSTORABLE and fmt != "parquet"
-    wants_hdf5 = kind == FAILURE_LATE_COLUMN and fmt not in ("hdf5", "zarr")
     assert err.suggests_parquet is wants_parquet
     assert (PARQUET_ADVICE in text) is wants_parquet
-    assert (HDF5_ADVICE in text) is wants_hdf5
     assert text.count("Parquet") == (1 if wants_parquet else 0)
-    kept = fmt == "parquet" and kind == FAILURE_TYPE_CHANGE
-    assert (KEPT in text) is kept
+    kept = fmt in ("parquet", "csv") and kind == FAILURE_TYPE_CHANGE
+    assert (KEPT.format("empty" if fmt == "csv" else "null") in text) is kept
     # An RLDS export is a folder, not a file.
     assert (NOT_IN_FILE.replace("file", "dataset" if fmt == "rlds" else "file") in text) is (not kept)
     assert "  - c: TypeError: why\n" in text
     assert "The export stopped there, so any later topics, splits or bags were not exported." in text
 
 
-def test_mixed_failures_say_which_columns_are_in_the_file():
-    """A late column and a type change in one Parquet file: the late one
-    is not in the file, the other is, with nulls."""
+@pytest.mark.parametrize("suffix,gone", [("csv", "empty"), ("parquet", "null")])
+def test_mixed_failures_say_which_columns_are_in_the_file(suffix, gone):
+    """One column that isn't in the file, and two that are up to a row."""
     err = ExportError([
-        ExportColumnFailure("x", "ValueError", "late", FAILURE_LATE_COLUMN),
+        ExportColumnFailure("x", "TypeError", "a list", FAILURE_UNSTORABLE),
         ExportColumnFailure("v", "TypeError", "lossy", FAILURE_TYPE_CHANGE),
         ExportColumnFailure("w", "TypeError", "lossy", FAILURE_TYPE_CHANGE),
-    ], Path("/out/t.parquet"))
+    ], Path(f"/out/t.{suffix}"))
     flat = _flat(str(err))
     assert (
-        "x is not in that file, and v and w are in it, but null from the "
+        f"x is not in that file, and v and w are in it, but {gone} from the "
         "row named above on; every other column is complete."
     ) in flat
-    assert PARQUET_ADVICE not in flat
-    assert flat.endswith(
-        "To keep a column that first appears after the first chunk, export "
-        "to HDF5 or Zarr, which fill the rows before it with missing values."
-    )
+    assert (PARQUET_ADVICE in flat) is (suffix == "csv")
 
 
 def test_kind_defaults_to_other_and_attributes_keep_their_shape():
@@ -139,10 +129,6 @@ _WRITERS = {
 def _chunks(case: str) -> list[pl.DataFrame]:
     d = pl.Series("v", [1, 2], dtype=pl.Datetime("us"))
     return {
-        "late": [
-            pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
-            pl.DataFrame({"timestamp_ns": [3], "y": [3.0], "v": [3.0]}),
-        ],
         "text-then-int": [
             pl.DataFrame({"timestamp_ns": [1], "y": [1.0], "v": ["a"]}),
             pl.DataFrame({"timestamp_ns": [2], "y": [2.0], "v": [7]}),
@@ -163,22 +149,12 @@ def _chunks(case: str) -> list[pl.DataFrame]:
             pl.DataFrame({"timestamp_ns": [3], "y": [3.0],
                           "v": pl.Series([b"x"], dtype=pl.Binary)}),
         ],
-        "datetime-late": [
-            pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
-            pl.DataFrame({"timestamp_ns": [3], "y": [3.0], "v": d[:1]}),
+        "number-then-list": [
+            pl.DataFrame({"timestamp_ns": [1], "y": [1.0], "v": [1.5]}),
+            pl.DataFrame({"timestamp_ns": [2], "y": [2.0], "v": [[2.5]]}),
         ],
-        # The late column types bags actually produce.
-        "string-late": [
-            pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
-            pl.DataFrame({"timestamp_ns": [3], "y": [3.0], "v": ["base_link"]}),
-        ],
-        "int-late": [
-            pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
-            pl.DataFrame({"timestamp_ns": [3], "y": [3.0], "v": [7]}),
-        ],
-        "bool-late": [
-            pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
-            pl.DataFrame({"timestamp_ns": [3], "y": [3.0], "v": [True]}),
+        "duration": [
+            pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0], "v": pl.Series([1, 2], dtype=pl.Duration("us"))}),
         ],
         "struct": [
             pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0],
@@ -193,8 +169,14 @@ def _chunks(case: str) -> list[pl.DataFrame]:
 
 # (format, case) -> (kind of v's failure, in the file?, advice)
 REAL_CASES = {
-    ("csv", "late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
-    ("parquet", "late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
+    # polars has no text for these, and its own error names no column.
+    ("csv", "list"): (FAILURE_UNSTORABLE, False, "parquet"),
+    ("csv", "struct"): (FAILURE_UNSTORABLE, False, "parquet"),
+    ("csv", "array"): (FAILURE_UNSTORABLE, False, "parquet"),
+    ("csv", "duration"): (FAILURE_UNSTORABLE, False, "parquet"),
+    ("csv", "binary-late"): (FAILURE_UNSTORABLE, False, "parquet"),
+    ("csv", "number-then-list"): (FAILURE_TYPE_CHANGE, True, None),
+    ("parquet", "number-then-list"): (FAILURE_TYPE_CHANGE, True, None),
     ("parquet", "text-then-int"): (FAILURE_TYPE_CHANGE, True, None),
     ("parquet", "int-then-fraction"): (FAILURE_TYPE_CHANGE, True, None),
     ("hdf5", "list"): (FAILURE_UNSTORABLE, False, "parquet"),
@@ -207,17 +189,6 @@ REAL_CASES = {
     ("hdf5", "datetime-absent-later"): (FAILURE_UNSTORABLE, False, "parquet"),
     ("zarr", "datetime-absent-later"): (FAILURE_NO_MISSING_VALUE, False, None),
     ("numpy", "datetime-absent-later"): (FAILURE_NO_MISSING_VALUE, False, None),
-    # A late column HDF5 and Zarr can't hold either: no advice
-    # rather than sending the user to a format that fails it too.
-    ("csv", "binary-late"): (FAILURE_LATE_COLUMN, False, None),
-    ("parquet", "binary-late"): (FAILURE_LATE_COLUMN, False, None),
-    ("parquet", "datetime-late"): (FAILURE_LATE_COLUMN, False, None),
-    ("csv", "string-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
-    ("parquet", "string-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
-    ("csv", "int-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
-    ("parquet", "int-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
-    ("csv", "bool-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
-    ("parquet", "bool-late"): (FAILURE_LATE_COLUMN, False, "hdf5"),
     # A struct or fixed-size array of numbers converts to a 2-D float
     # array; written as is it would lose its field names or shape.
     ("hdf5", "struct"): (FAILURE_UNSTORABLE, False, "parquet"),
@@ -231,10 +202,10 @@ REAL_CASES = {
 
 @pytest.mark.parametrize(("fmt", "case"), list(REAL_CASES), ids=[f"{f}-{c}" for f, c in REAL_CASES])
 def test_real_writer_failure_gets_its_advice(fmt, case, tmp_path):
-    """Would catch: a CSV or Parquet failure saying "export to Parquet",
-    a Parquet type-change column called "not in that file" (it is, null
-    from that row on), or the array writers' Parquet advice appearing
-    twice (once in the column's reason, once in the summary)."""
+    """Would catch: a Parquet failure saying "export to Parquet", a
+    type-change column called "not in that file" (it is, null or empty
+    from that row on), or the Parquet advice appearing twice (once in the
+    column's reason, once in the summary)."""
     if fmt == "zarr":
         pytest.importorskip("zarr")
     writer, ext = _WRITERS[fmt]
@@ -245,56 +216,38 @@ def test_real_writer_failure_gets_its_advice(fmt, case, tmp_path):
     assert err.output == tmp_path / f"t.{ext}"
     assert [(f.column, f.kind) for f in err.failures] == [("v", kind)]
     text = _flat(str(err))
-    assert (KEPT in text) is kept
+    assert (KEPT.format("empty" if fmt == "csv" else "null") in text) is kept
     assert (NOT_IN_FILE in text) is (not kept)
     assert (PARQUET_ADVICE in text) is (advice == "parquet")
-    assert (HDF5_ADVICE in text) is (advice == "hdf5")
-    if fmt in ("csv", "parquet"):
-        assert PARQUET_ADVICE not in text
-    else:
-        # The advice is the summary's alone, said once.
-        assert "Parquet" not in err.failures[0].message
-        assert text.count("Parquet") == (1 if advice == "parquet" else 0)
+    # The advice is the summary's alone, said once.
+    assert "Parquet" not in err.failures[0].message
+    assert text.count("Parquet") == (1 if advice == "parquet" else 0)
+    if fmt in ("csv", "parquet"):  # and the rest of the file is whole
+        table = (pl.read_csv if fmt == "csv" else pl.read_parquet)(err.output)
+        rows = pl.concat([c.drop("v", strict=False) for c in _chunks(case)])
+        assert table.drop("v", strict=False).equals(rows) and ("v" in table.columns) is kept
+        if kept:
+            assert table["v"].null_count() == 1 and table["v"][0] is not None
 
 
-def test_cli_parquet_late_column_points_to_hdf5_not_parquet(tmp_path, monkeypatch):
-    """The verifier's case end to end: a JointState topic whose velocity
-    starts in the second chunk, exported to Parquet and CSV through the
-    CLI. The advice is HDF5 or Zarr, never Parquet."""
+def test_a_field_that_starts_late_is_no_failure_in_a_terminal(tmp_path, monkeypatch):
+    """Would catch: a JointState topic whose velocity starts in the second
+    chunk failing its export to Parquet or CSV (both stopped there, and said
+    to use HDF5 or Zarr)."""
     from resurrector.cli.main import app
     from resurrector.core import export as export_module
+    from resurrector.core.bag_frame import BagFrame
     from tests.fixtures.changing_columns import write_joint_state_bag
 
     bag = write_joint_state_bag(tmp_path / "js.mcap", 400, range(150, 400), 200)
+    want = BagFrame(bag)["/joint_states"].to_polars()
     monkeypatch.setattr(export_module, "CHUNK_SIZE", 150)
-    for fmt in ("parquet", "csv"):
+    for fmt, read in ("parquet", pl.read_parquet), ("csv", lambda file: pl.read_csv(file, infer_schema_length=None)):
         result = CliRunner().invoke(app, [
-            "export", str(bag), "-t", "/joint_states", "-f", fmt,
-            "-o", str(tmp_path / fmt),
+            "export", str(bag), "-t", "/joint_states", "-f", fmt, "-o", str(tmp_path / fmt),
         ], env={"COLUMNS": "400"})
-        assert result.exit_code == 1, result.output
-        flat = _flat(result.output)
-        assert "velocity.0" in flat and "velocity.1" in flat
-        assert NOT_IN_FILE in flat
-        assert PARQUET_ADVICE not in flat
-        assert HDF5_ADVICE in flat
-
-
-@pytest.mark.parametrize("dtype", [
-    pl.Float32, pl.Float64, pl.Int8, pl.Int64, pl.UInt64, pl.Boolean, pl.Null,
-    pl.String, pl.Categorical, pl.Enum(["a", "b"]), pl.Binary, pl.Date,
-    pl.Datetime("us"), pl.Duration("us"), pl.Time, pl.Decimal(10, 2),
-    pl.List(pl.Float64), pl.Array(pl.Float64, 2), pl.Struct({"x": pl.Float64}),
-], ids=str)
-def test_polars_and_arrow_storability_agree(dtype):
-    """Would catch: CSV (polars dtypes) and Parquet (Arrow types) giving
-    different advice for the same late column, or a storable type (text,
-    integers, booleans) dropped from one of the checks."""
-    from resurrector.core.export import _arrow_array_storable, _polars_array_storable
-
-    series = pl.Series("v", [None, None], dtype=dtype)
-    want = dtype in (pl.Float32, pl.Float64, pl.Int8, pl.Int64, pl.UInt64, pl.Boolean,
-                     pl.Null, pl.String, pl.Categorical) or isinstance(dtype, pl.Enum)
-    # The writers pass a chunk's dtypes (instances, as series.dtype is).
-    assert _polars_array_storable(series.dtype) is want
-    assert _arrow_array_storable(series.to_arrow().type) is want
+        assert result.exit_code == 0, result.output
+        [file] = (tmp_path / fmt).glob(f"*.{fmt}")
+        found = read(file)
+        assert found["velocity.0"].null_count() == 150
+        assert found.select(want.columns).equals(want)

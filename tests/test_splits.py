@@ -381,12 +381,12 @@ class TestRandomSplitHonorsExportSettings:
         seen = []
         real = export_module.Exporter._stream_dataframe_chunks
 
-        def spy(self, chunks, fmt, output_path, name):
+        def spy(self, chunks, fmt, output_path, name, *rest):
             def watch():
                 for chunk in chunks:
                     seen.append(chunk.height)
                     yield chunk
-            return real(self, watch(), fmt, output_path, name)
+            return real(self, watch(), fmt, output_path, name, *rest)
 
         monkeypatch.setattr(export_module.Exporter, "_stream_dataframe_chunks", spy)
         split_export(bag_frame=BagFrame(synth_bag), topics=["/imu/data"], output=tmp_dir / "c",

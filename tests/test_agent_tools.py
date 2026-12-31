@@ -312,7 +312,6 @@ class TestFramesSyncExport:
         assert got.columns == expected.columns
         assert not list(ctx.out_dir.glob(".partial-*"))
         assert len(r["preview"]) == min(5, expected.height)
-        assert "left_out_columns" not in r
 
     @pytest.mark.parametrize("engine", ["eager", "streaming"])
     def test_sync_match_rate_counts_only_matched_rows(self, ctx, tmp_path, monkeypatch, engine):
@@ -332,38 +331,26 @@ class TestFramesSyncExport:
                                               "anchor": "/imu/data", "method": method}, ctx))
             assert r["match_rate"] == {"imu_data": 1.0, "joint_states": rate}, method
 
-    def test_sync_names_fields_the_table_left_out(self, ctx, tmp_path, late_sync):
-        """Would catch: a field that starts late missing from the Parquet
-        file with nothing about it in the result."""
+    @pytest.mark.parametrize("start", [None, 0.2, 0.7])
+    @pytest.mark.parametrize("anchor", ["/a", "/b"])
+    def test_sync_has_a_field_that_starts_late(self, ctx, tmp_path, late_sync, anchor, start):
+        """Would catch: a field that starts late missing from the Parquet file, null in place of NaN before it,
+        or a count of columns without it."""
         import polars as pl
+        from polars.testing import assert_frame_equal
+        from resurrector import BagFrame
 
-        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70)
-        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
-        assert r["left_out_columns"] == [{"column": "b__velocity.0", "starts_sec": 0.7}]
-        assert r["left_out_columns_total"] == 1 and "left_out_columns_truncated" not in r
-        assert "sync a window" in r["left_out_columns_note"]
+        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70, width=9)
+        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": anchor, "start": start}, ctx))
+        bf = BagFrame(bag)
+        want = (bf.time_slice(start, bf.duration_sec) if start else bf).sync(["/a", "/b"], anchor=anchor, engine="eager")
         got = pl.read_parquet(r["path"])
-        assert got.height == r["rows"] == 100 and "b__velocity.0" not in got.columns
-
-        again = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a",
-                                              "start": 0.7}, ctx))
-        assert "left_out_columns" not in again
-        assert "b__velocity.0" in pl.read_parquet(again["path"]).columns
-
-    def test_sync_starts_sec_counts_from_the_bags_first_message(self, ctx, tmp_path, late_sync):
-        """In a window too. Would catch: seconds from the window's start,
-        which would send the follow-up sync to the wrong place."""
-        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70)
-        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a",
-                                          "start": 0.2}, ctx))
-        assert r["left_out_columns"] == [{"column": "b__velocity.0", "starts_sec": 0.7}]
-
-    def test_sync_marks_a_cut_left_out_list(self, ctx, tmp_path, late_sync, monkeypatch):
-        monkeypatch.setattr(tools, "LEFT_OUT_CAP", 3)
-        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70, width=5)
-        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
-        assert len(r["left_out_columns"]) == 3 and r["left_out_columns_total"] == 5
-        assert r["left_out_columns_truncated"] is True and "start=" in r["left_out_columns_hint"]
+        assert "b__velocity.8" in got.columns and got["b__velocity.0"].is_finite().sum() == 30
+        assert_frame_equal(got.select(want.columns), want)
+        assert r["rows"] == want.height and r["columns_total"] == len(want.columns) == len(got.columns)
+        assert r["preview_note"] == (f"The preview has the first {len(r['preview'][0])} of {len(want.columns)} columns; "
+                                     f"the file has them all.")
+        assert r["match_rate"] == {"a": 1.0, "b": 1.0} and "notes" not in r, r.get("notes")
 
     def test_sync_tolerance_limits_hold_and_interpolate_when_passed(self, ctx, tmp_path):
         """PY-08: the result said tolerance_ms 50 while holding a value of any age. ``tolerance_ms``

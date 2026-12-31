@@ -2913,7 +2913,7 @@ def dataset_export(
       resurrector dataset export pick-place-experiments 1.0 -o ./datasets
     """
     from resurrector.cli import undecodable
-    from resurrector.core.dataset import UnreadableBagError, version_format_hint
+    from resurrector.core.dataset import UnreadableBagError, parquet_version_hint
     from resurrector.core.exceptions import ResurrectorError, UndecodableTopicError
     from resurrector.core.export import ExportError
     undecodable.load_paths(decoders)
@@ -2939,9 +2939,9 @@ def dataset_export(
                         skip = undecodable.ask(e.topics) == undecodable.SKIP
             except ExportError as e:
                 err_console.print(f"[red]Export failed: {rich_escape(str(e))}[/red]")
-                if e.suggested_formats:
+                if e.suggests_parquet:
                     # This command has no --format: the version pins it.
-                    err_console.print(rich_escape(version_format_hint(name, e.suggested_formats)))
+                    err_console.print(rich_escape(parquet_version_hint(name)))
                 raise typer.Exit(1)
             except UnreadableBagError as e:
                 # A version's bags are fixed, so the way out is a version without it.

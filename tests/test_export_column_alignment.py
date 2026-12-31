@@ -16,11 +16,11 @@ The rules now:
   (NaN, ``""``), written in ``CHUNK_SIZE`` pieces; a column whose dtype
   has none fails and is removed from the file. Every column written has
   one row per ``timestamp_ns``.
-- CSV, Parquet: the first chunk fixes the columns. A column a later chunk
-  lacks is empty / null there; a column first seen later is reported
-  (ExportError) and the rest of the file is still right. A Parquet column
-  whose later values can't be cast losslessly, or flip between text and
-  non-text, is reported and null from there on.
+- CSV, Parquet: the columns of all the chunks. One is empty / null in the
+  rows of a chunk that lacks it, before its first value too. A Parquet
+  column whose later values no type holds together with the earlier ones, or
+  that flips between text and non-text, is reported (ExportError) and null
+  from there on.
 - ``materialize_ipc_cache`` (one Arrow IPC file) combines chunks the way
   ``to_polars()`` does, rewriting the cached rows wider when a later
   chunk adds a column or widens a dtype.
@@ -160,8 +160,7 @@ JS_BAGS = {
     "velocity-late-in-first-chunk": (120, 200),
     # velocity is absent from the whole first chunk.
     "velocity-from-second-chunk": (150, 200),
-    # velocity starts partway through the second chunk, so CSV and Parquet
-    # must name row 170, not the chunk's first row.
+    # velocity starts partway through the second chunk.
     "velocity-mid-second-chunk": (170, 200),
 }
 
@@ -177,8 +176,8 @@ def joint_bag(request, tmp_path_factory) -> tuple[Path, int, int]:
 def test_cli_export_keeps_joint_state_rows_aligned(joint_bag, tmp_path, monkeypatch, fmt):
     """Would catch: velocity.0[0] holding message 150's value next to
     message 0's timestamp (HDF5 / Zarr / npz, exit 0), CSV writing the
-    velocity values under the effort header, or Parquet's raw schema
-    mismatch."""
+    velocity values under the effort header, Parquet's raw schema
+    mismatch, or an export to either that stops there without velocity."""
     _need(fmt)
     bag, velocity_from, effort_until = joint_bag
     monkeypatch.setattr(export_module, "CHUNK_SIZE", JS_CHUNK)
@@ -188,21 +187,7 @@ def test_cli_export_keeps_joint_state_rows_aligned(joint_bag, tmp_path, monkeypa
     ])
     cols = _read(fmt, out / f"joint_states.{_EXT[fmt]}", "joint_states")
 
-    velocity_reported = fmt in TABLE_FORMATS and velocity_from >= JS_CHUNK
-    if velocity_reported:
-        # The CSV header / Parquet schema came from the first chunk, which
-        # had no velocity: reported, left out, everything else correct.
-        assert result.exit_code == 1, result.output
-        flat = " ".join(result.output.split())
-        assert "velocity.0" in result.output and "velocity.1" in result.output
-        assert f"first appears at row {velocity_from}," in flat
-        # Parquet can't add a late column either; HDF5 and Zarr can.
-        assert "export to Parquet" not in flat
-        assert "export to HDF5 or Zarr" in flat
-        assert "velocity.0" not in cols and "velocity.1" not in cols
-    else:
-        assert result.exit_code == 0, result.output
-
+    assert result.exit_code == 0, result.output
     i = [(t - BASE_NS) // 1_000_000 for t in cols["timestamp_ns"]]
     assert i == list(range(JS_ROWS))
     assert all(len(values) == JS_ROWS for values in cols.values()), {
@@ -212,9 +197,8 @@ def test_cli_export_keeps_joint_state_rows_aligned(joint_bag, tmp_path, monkeypa
     assert cols["position.1"] == [-float(n) for n in i]
     assert cols["effort.0"] == [5.0 + n if n < effort_until else None for n in i]
     assert cols["effort.1"] == [6.0 if n < effort_until else None for n in i]
-    if not velocity_reported:
-        assert cols["velocity.0"] == [1000.0 + n if n >= velocity_from else None for n in i]
-        assert cols["velocity.1"] == [2000.0 + n if n >= velocity_from else None for n in i]
+    assert cols["velocity.0"] == [1000.0 + n if n >= velocity_from else None for n in i]
+    assert cols["velocity.1"] == [2000.0 + n if n >= velocity_from else None for n in i]
 
 
 def test_iter_chunks_keeps_a_field_first_seen_after_row_100(tmp_path):
@@ -367,7 +351,7 @@ def test_reordered_columns_land_under_their_own_header(fmt, tmp_path):
     assert cols["x"] == [1.0, 2.0] and cols["y"] == [10.0, 20.0]
 
 
-@pytest.mark.parametrize("fmt", ARRAY_FORMATS)
+@pytest.mark.parametrize("fmt", ALL_FORMATS)
 def test_column_first_seen_later_is_back_filled(fmt, tmp_path):
     chunks = [
         pl.DataFrame({"timestamp_ns": [1, 2]}),
@@ -377,7 +361,7 @@ def test_column_first_seen_later_is_back_filled(fmt, tmp_path):
     cols, failures = _write(fmt, chunks, tmp_path)
     assert failures == []
     assert cols["x"] == [None, None, 3.0, 4.0]
-    assert cols["s"] == ["", "", "c", ""]
+    assert cols["s"] == [v or _missing(fmt, "str") for v in (None, None, "c", None)]
 
 
 @pytest.mark.parametrize("fmt", ARRAY_FORMATS)
@@ -439,57 +423,52 @@ def test_float32_fill_stays_float32(fmt, tmp_path, case):
     assert cols["x"] == want
 
 
+TRICKY = ["a,b", 'say "hi"', "two\nlines", '"\n"', "", None, "\r\n", "é", "\n\n\n", '","']
+
+
+@pytest.mark.parametrize("first", [1, 2, 7, 60])
+def test_a_csv_with_late_columns_keeps_any_text(tmp_path, first):
+    """Would catch: a field of a later column put inside a quoted text that
+    goes on in the next line, or in rows that have it already."""
+    rows = [{"timestamp_ns": i, "s": TRICKY[i % 10], **({"n": i, "z": TRICKY[i * 7 % 10]} if i >= first else {}),
+             **({"last": f'{i}"\n'} if i >= 70 else {})} for i in range(80)]
+    chunks = [pl.DataFrame(rows[i:j]) for i, j in ((0, first), (first, 65), (65, 70), (70, 80))]
+    assert [len(c.columns) for c in chunks] == [2, 4, 4, 5]
+    assert _write("csv", chunks, tmp_path)[1] == [] and [p.name for p in tmp_path.iterdir()] == ["t.csv"]
+    want = pl.concat(chunks, how="diagonal")
+    whole = tmp_path / "whole.csv"
+    want.write_csv(whole)
+    assert (tmp_path / "t.csv").read_bytes() == whole.read_bytes()
+
+
 @pytest.mark.parametrize("fmt", TABLE_FORMATS)
-def test_column_first_seen_later_is_reported(fmt, tmp_path):
-    """The header / schema can't grow, so the column is reported and the
-    rest of the file is still right."""
+@pytest.mark.parametrize("nan_gaps", [(), ("x", "n", "s", "late"), None])
+def test_a_table_with_late_columns_is_that_of_all_its_rows(fmt, tmp_path, nan_gaps):
+    """Would catch: a null in place of NaN, or the other way round, in the
+    rows from before a synced table had the column, a file of a writer's own
+    left beside the export, or the order of the columns changed."""
+    from resurrector.core.sync import NanGaps
+
     chunks = [
-        pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
-        pl.DataFrame({"timestamp_ns": [3], "y": [3.0], "x": [3.0]}),
-        pl.DataFrame({"timestamp_ns": [4], "x": [4.0], "y": [4.0]}),
+        pl.DataFrame({"timestamp_ns": [0, 1], "a__v": [1, 2]}),
+        pl.DataFrame({"timestamp_ns": [2], "a__v": [3], "b__x": [0.5], "b__s": ["t"]}),
+        pl.DataFrame({"b__n": [2**60], "timestamp_ns": [3], "b__s": [None], "b__x": [float("nan")], "a__v": [None], "a__late": [1.5]},
+                     schema_overrides={"b__s": pl.String, "a__v": pl.Int64}),
     ]
-    cols, failures = _write(fmt, chunks, tmp_path)
-    assert [(f.column, f.error_type) for f in failures] == [("x", "ValueError")]
-    assert "first appears at row 2" in failures[0].message
-    assert "not in the file" in failures[0].message
-    assert cols == {"timestamp_ns": [1, 2, 3, 4], "y": [1.0, 2.0, 3.0, 4.0]}
+    gaps = NanGaps(["/a", "/b"], "/a") if nan_gaps is None else tuple(f"{t}__{c}" for t in "ab" for c in nan_gaps)
+    path = _WRITERS[fmt](iter(chunks), tmp_path, "t", gaps).path
+    assert [p.name for p in tmp_path.iterdir()] == [f"t.{fmt}"]
+    x, late = {(): (None, None), None: (float("nan"), None)}.get(nan_gaps, (float("nan"),) * 2)
+    want = pl.DataFrame({
+        "timestamp_ns": [0, 1, 2, 3], "a__v": [1, 2, 3, None], "b__x": [x, x, 0.5, float("nan")],
+        "b__s": [None, None, "t", None], "b__n": [None, None, None, 2**60], "a__late": [late, late, late, 1.5],
+    })
+    found = pl.read_parquet(path) if fmt == "parquet" else pl.read_csv(path, schema=want.schema)
+    assert_frame_equal(found, want)
 
 
 @pytest.mark.parametrize("fmt", TABLE_FORMATS)
-def test_late_column_names_the_row_of_its_first_value(fmt, tmp_path):
-    """Would catch: naming the chunk's first row (2) for a column whose
-    first value is at row 4. A chunk holds every column any of its rows
-    has, so the column is null in the rows before."""
-    chunks = [
-        pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
-        pl.DataFrame({"timestamp_ns": [3, 4, 5], "y": [3.0, 4.0, 5.0],
-                      "x": [None, None, 5.0]}),
-    ]
-    _, failures = _write(fmt, chunks, tmp_path)
-    assert [f.column for f in failures] == ["x"]
-    assert "first appears at row 4," in failures[0].message
-
-
-@pytest.mark.parametrize("fmt", TABLE_FORMATS)
-def test_late_column_all_null_where_it_first_appears(fmt, tmp_path):
-    """Would catch: naming row 2 for a column that is null throughout the
-    chunk it first appears in and first has a value at row 6."""
-    chunks = [
-        pl.DataFrame({"timestamp_ns": [1, 2], "y": [1.0, 2.0]}),
-        pl.DataFrame({"timestamp_ns": [3, 4], "y": [3.0, 4.0],
-                      "x": pl.Series([None, None], dtype=pl.Float64)}),
-        pl.DataFrame({"timestamp_ns": [5, 6, 7], "y": [5.0, 6.0, 7.0],
-                      "x": [None, None, 7.0]}),
-    ]
-    cols, failures = _write(fmt, chunks, tmp_path)
-    assert [f.column for f in failures] == ["x"]
-    assert "first appears at row 6," in failures[0].message
-    assert cols == {"timestamp_ns": [1, 2, 3, 4, 5, 6, 7],
-                    "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]}
-
-
-@pytest.mark.parametrize("fmt", TABLE_FORMATS)
-def test_new_column_in_a_zero_row_chunk_is_not_reported(fmt, tmp_path):
+def test_new_column_in_a_zero_row_chunk_is_left_out(fmt, tmp_path):
     """It carries no values, so nothing is lost by leaving it out."""
     chunks = [
         pl.DataFrame({"timestamp_ns": [1]}),
@@ -522,20 +501,15 @@ def test_random_column_dropouts_stay_aligned(fmt, tmp_path):
         chunks.append(pl.DataFrame({c: data[c] for c in order},
                                    schema={c: dtypes[c] for c in order}))
     expected = pl.concat(chunks, how="diagonal_relaxed")
-    first = set(chunks[0].columns)
+    assert not {"x", "s"} <= set(chunks[0].columns), "one starts late"
     cols, failures = _write(fmt, chunks, tmp_path)
 
     rows = expected["timestamp_ns"].to_list()
     assert cols["timestamp_ns"] == rows
     for col, kind in [("x", "float"), ("s", "str")]:
-        if fmt in TABLE_FORMATS and col not in first:
-            has_rows = any(col in c.columns and c.height for c in chunks)
-            assert (col in {f.column for f in failures}) == has_rows
-            assert col not in cols
-            continue
         want = [v if v is not None else _missing(fmt, kind) for v in expected[col].to_list()]
         assert cols[col] == want, col
-    assert all(len(v) == len(rows) for v in cols.values())
+    assert all(len(v) == len(rows) for v in cols.values()) and failures == []
 
 
 # ---------------------------------------------------------------------------
@@ -766,20 +740,19 @@ def test_parquet_gives_a_column_the_type_that_holds_both(tmp_path, first, later,
 
 
 @pytest.mark.parametrize("values,want,times", [
-    ([True, 3, 2.5, 4], [1.0, 3.0, 2.5, 4.0], 2),
+    ([True, 3, 2.5, 4], [1.0, 3.0, 2.5, 4.0], 1),
     ([1, 2.0, 3], [1, 2, 3], 0),
-    ([None, 3, None, 2.5], [None, 3.0, None, 2.5], 2),
+    ([None, 3, None, 2.5], [None, 3.0, None, 2.5], 1),
     ([None, "a"], [None, "a"], 1), ([None, b"a", b"b"], [None, b"a", b"b"], 1),
     ([None, [1, 2]], [None, [1, 2]], 1), ([None, {"x": 1.5}], [None, {"x": 1.5}], 1),
 ], ids=["twice", "fraction-without-one", "null-int-fraction", "null-text", "null-bytes", "null-list", "null-struct"])
 def test_parquet_rewrites_a_file_when_a_value_needs_it(tmp_path, monkeypatch, values, want, times):
     """Would catch: a file of the first rows left beside the export, a
-    rewrite of all rows for a 2.0 that the whole numbers hold, and the
-    values of a field that is null in the first chunk left out."""
-    from resurrector.core import export
-
-    rewrites, rewrite = [], export._rewrite_parquet
-    monkeypatch.setattr(export, "_rewrite_parquet", lambda *a: rewrites.append(a) or rewrite(*a))
+    rewrite of all rows for a 2.0 that the whole numbers hold, or one for
+    each change, and the values of a field that is null in the first chunk
+    left out."""
+    rewrites, rewrite = [], export_module.ParquetFile._put_together
+    monkeypatch.setattr(export_module.ParquetFile, "_put_together", lambda file: rewrites.append(file) or rewrite(file))
     cols, failures = _write("parquet", [pl.DataFrame({"timestamp_ns": [i], "v": [v]})
                                          for i, v in enumerate(values)], tmp_path)
     assert (failures, len(rewrites), [p.name for p in tmp_path.iterdir()]) == ([], times, ["t.parquet"])
@@ -799,9 +772,7 @@ def test_parquet_rewrites_a_file_beside_any_other(tmp_path):
 
 def test_parquet_leaves_a_column_that_failed_as_it_is(tmp_path, monkeypatch):
     """Would catch: the whole file rewritten, for a column that is null from there on."""
-    from resurrector.core import export
-
-    monkeypatch.setattr(export, "_rewrite_parquet", None)
+    monkeypatch.setattr(export_module.ParquetFile, "_put_together", None)
     cols, failures = _write("parquet", [pl.DataFrame({"timestamp_ns": [i], "v": [v]}) for i, v in enumerate((True, "a", 3, 2.5))], tmp_path)
     assert cols["v"] == [True, None, None, None] and len(failures) == 1
 

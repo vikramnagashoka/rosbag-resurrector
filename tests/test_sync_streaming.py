@@ -792,8 +792,9 @@ def test_columns_do_not_depend_on_chunk_size():
 
 def test_late_columns_add_puts_a_late_field_in_later_chunks(schema_from_first_two_rows):
     """late_columns="add": a chunk written before the field was read is as
-    it was, later ones gain the column at the end, null (not NaN) where it
-    has no value. Without it every chunk has the same columns."""
+    it was, later ones gain the column at the end, with NaN where it has no
+    value, like any number of a topic that isn't the anchor. Without it every
+    chunk has the same columns."""
     from resurrector.core.sync import iter_synchronize
 
     def views():
@@ -813,7 +814,7 @@ def test_late_columns_add_puts_a_late_field_in_later_chunks(schema_from_first_tw
     assert chunks[0].columns == base
     assert [c.columns for c in chunks[2:]] == [[*base, "other__y"]] * 2  # z never has a value
     assert chunks[2].schema["other__y"] == pl.Float64  # ints on a non-anchor topic, as ever
-    assert pl.concat(chunks, how="diagonal")["other__y"].to_list() == [None] * 5 + [7.0, 8.5, None]
+    assert [v if v == v else "NaN" for c in chunks[2:] for v in c["other__y"]] == ["NaN", 7.0, 8.5, "NaN"]
 
     dropped = list(iter_synchronize(views(), **kwargs))
     assert [c.columns for c in dropped] == [base] * 4

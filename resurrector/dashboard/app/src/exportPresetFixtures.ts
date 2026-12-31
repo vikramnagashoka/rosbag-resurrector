@@ -179,33 +179,31 @@ export function capabilitiesFor(env: ExportEnv): Record<string, Capability> {
 // the chosen format can't store some columns: the 422 body
 // _export_error_handler (resurrector/dashboard/api.py) returns, carrying the
 // message ExportError (resurrector/core/export.py) formats. The per-column
-// reason is illustrative (each writer words its own). The path's directory
+// reason is the CSV writer's own. The path's directory
 // has no break opportunity and is wider than a toast, to check it wraps.
 // tests/test_export_error_surfacing.py pins this exact message on the
 // Python side.
 export const EXPORT_FAILED_FILE =
-  '/data/exports/pick_and_place_session_2026_10_08_with_the_new_gripper_calibration_and_long_arm/joint_states.csv'
-const LATE_COLUMN_REASON =
-  'first appears at row 50000, after the CSV header took its columns from the first chunk, ' +
-  'so it is not in the file'
+  '/data/exports/pick_and_place_session_2026_10_08_with_the_new_gripper_calibration_and_long_arm/scan.csv'
+const CSV_REASON =
+  "List(Float64) values from row 0 on can't be written to a CSV file, which holds numbers and text"
 export const EXPORT_FAILED_COLUMN_LINES = [
-  `  - position.6: ValueError: ${LATE_COLUMN_REASON}`,
-  `  - velocity.6: ValueError: ${LATE_COLUMN_REASON}`,
+  `  - intensities: TypeError: ${CSV_REASON}`,
+  `  - ranges: TypeError: ${CSV_REASON}`,
 ]
 export const EXPORT_COLUMN_FAILURES_MESSAGE =
   `2 column(s) could not be written to ${EXPORT_FAILED_FILE}:\n` +
   `${EXPORT_FAILED_COLUMN_LINES.join('\n')}\n` +
   'These columns are not in that file; every other column is complete. ' +
   'The export stopped there, so any later topics, splits or bags were not exported. ' +
-  'To keep a column that first appears after the first chunk, export to HDF5 or Zarr, ' +
-  'which fill the rows before it with missing values.'
+  "To keep a column this format can't store, export to Parquet, which stores every column type."
 export const EXPORT_COLUMN_FAILURES_BODY = {
   detail: {
     kind: 'export_column_failures',
     message: EXPORT_COLUMN_FAILURES_MESSAGE,
     output: EXPORT_FAILED_FILE,
-    failures: ['position.6', 'velocity.6'].map(column => ({
-      column, error_type: 'ValueError', message: LATE_COLUMN_REASON,
+    failures: ['intensities', 'ranges'].map(column => ({
+      column, error_type: 'TypeError', message: CSV_REASON,
     })),
   },
 }

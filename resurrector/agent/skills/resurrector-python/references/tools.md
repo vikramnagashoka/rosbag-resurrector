@@ -273,8 +273,7 @@ every list whole, for a sync of many topics.
 Columns are ``<topic>__<field>``, with ``/`` in the topic as ``_``;
 ``column_prefixes`` says which is which when two topics would share one.
 ``fields_left_out`` names data that is never a column (long lists,
-names, nested messages); ``left_out_columns`` lists fields that started
-too late in a large topic for the table to hold.
+names, nested messages).
 
 | Argument | Type | Default |
 |---|---|---|

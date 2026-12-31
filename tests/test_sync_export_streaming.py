@@ -61,12 +61,12 @@ def _spy_parquet_chunks(monkeypatch) -> list[int]:
     heights: list[int] = []
     real = export_module._stream_parquet
 
-    def spy(chunks, output_path, name):
+    def spy(chunks, output_path, name, *rest):
         def tap():
             for chunk in chunks:
                 heights.append(chunk.height)
                 yield chunk
-        return real(tap(), output_path, name)
+        return real(tap(), output_path, name, *rest)
 
     monkeypatch.setattr(export_module, "_stream_parquet", spy)
     return heights
@@ -394,26 +394,26 @@ def test_synced_export_keeps_a_field_that_starts_late(late_bag, tmp_path, late_s
     _assert_written_like(got, expected, {c for c, dt in expected.schema.items() if dt == pl.String})
 
 
+@pytest.mark.parametrize("anchor", LATE_TOPICS)
+@pytest.mark.parametrize("hz", [None, 50.0])
 @pytest.mark.parametrize("fmt", ["parquet", "csv"])
-def test_synced_table_export_fails_naming_a_field_that_starts_late(late_bag, tmp_path, late_setup, fmt):
-    """The README's promise for CSV and Parquet. Would catch: exit 0 with
-    the column missing."""
-    from typer.testing import CliRunner
+def test_a_synced_table_with_a_late_field_is_the_eager_engines(late_bag, tmp_path, late_setup, fmt, hz, anchor):
+    """Would catch: the export stopping at a field that starts late, or null
+    in place of NaN in the rows before it (a number is only null in the
+    anchor's own columns)."""
+    from polars.testing import assert_frame_equal
 
-    from resurrector.cli.main import app
-
-    result = CliRunner().invoke(app, [
-        "export", str(late_bag), "-t", LATE_TOPICS[0], "-t", LATE_TOPICS[1],
-        "-f", fmt, "-o", str(tmp_path / "out"), "--sync", "nearest",
-    ])
-    flat = " ".join(result.output.split())
-    assert result.exit_code == 1, result.output
-    assert VEL in result.output.replace("\n", "")
-    assert f"first appears at row {LATE_FROM}," in flat
-    assert "export to HDF5 or Zarr" in flat
-    path = tmp_path / "out" / f"synced.{fmt}"
-    got = pl.read_parquet(path) if fmt == "parquet" else pl.read_csv(path)
-    assert got.height == LATE_ROWS and VEL not in got.columns
+    bf = BagFrame(late_bag)
+    want = bf.sync(LATE_TOPICS, engine="eager", anchor=anchor)
+    want = downsample_temporal(want, hz) if hz else want
+    Exporter().export(bag_frame=bf, topics=LATE_TOPICS, format=fmt, output_dir=str(tmp_path), sync=True, downsample_hz=hz, sync_anchor=anchor)
+    assert [p.name for p in tmp_path.iterdir() if not p.name.startswith(".")] == [f"synced.{fmt}"]
+    path = tmp_path / f"synced.{fmt}"
+    got = pl.read_parquet(path) if fmt == "parquet" else pl.read_csv(path, schema_overrides=want.schema)
+    assert got.columns == [c for c in want.columns if c != VEL] + [VEL]
+    before = (LATE_FROM + 1) // 2 if hz else LATE_FROM
+    assert got[VEL].is_null().sum() == (before if anchor == LATE_TOPICS[1] else 0) and got[VEL].is_finite().sum() == got.height - before > 0
+    assert_frame_equal(got.select(want.columns), want)
 
 
 def test_random_split_of_a_synced_table_keeps_a_late_field(late_bag, tmp_path, late_setup):

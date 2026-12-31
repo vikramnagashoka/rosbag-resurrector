@@ -289,9 +289,17 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   same fields and types.
 - A sync without a limit says how many rows show a topic's value from after
   its last message or before its first, and how old it is.
-- A sync names a topic that no row has a value of, or that has no column, and
-  says why: its first message comes 3 s after the last row, say. So do synced
-  exports, splits, dataset versions, the dashboard and the agent tools.
+- A sync names a topic that no row has a value of, or under 1% of them, or that
+  has no column, and says why: its first message comes 3 s after the last row,
+  say. So do synced exports, splits, dataset versions, the dashboard and the
+  agent tools.
+- Parquet and CSV exports, and the agent's `sync_topics`, have the fields that
+  first appear after a topic's first 50,000 messages, as the other formats do.
+- A column that CSV has no text for, a list say, is named with the format that
+  takes it.
+- The dashboard and the agent tools show every note about a field that is in a
+  table: one that has its text because no column type fits it, or a Zarr array
+  under another name.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation. An action topic with data that an action has no

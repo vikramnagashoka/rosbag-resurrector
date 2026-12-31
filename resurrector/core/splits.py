@@ -349,17 +349,18 @@ def _split_export_random(
         topic_chunks,
         topics_without_messages,
     )
-    from resurrector.core.sync import TopicsWithValues, views_of
+    from resurrector.core.sync import NanGaps, RowsWithValues, views_of
 
     split_names = list(split.keys())
     thresholds = np.cumsum([split[n] for n in split_names])
     synced: dict[str, str] = {}  # the topics of the synced table, and how their columns start
+    gaps = NanGaps(topics)
 
     if sync and len(topics) > 1:
         synced = safe_names(topics, quiet=True)
         streams = [("synced", lambda: synced_chunks(
             bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor,
-            on_anchor=lambda anchor: used.anchors.update({"": anchor})))]
+            on_anchor=lambda anchor: used.anchors.update({"": anchor}), gaps=gaps))]
     else:
         streams = []
         names = safe_names(topics, files=True)
@@ -383,7 +384,7 @@ def _split_export_random(
             def rows_for_split(idx=idx, counter=counter, name=name, make_chunks=make_chunks):
                 # zlib.crc32 is stable across runs (hash() of a str isn't).
                 rng = np.random.default_rng([RANDOM_SPLIT_SEED, zlib.crc32(name.encode())])
-                table, mine = TopicsWithValues(synced), TopicsWithValues(synced)
+                table, mine = RowsWithValues(synced), RowsWithValues(synced)
                 # What there is to say of the whole table was said in the first split's pass.
                 for chunk in make_chunks() if idx == 0 else quietly(said_before(make_chunks())):
                     labels = np.searchsorted(thresholds, rng.random(chunk.height), side="right")
@@ -392,16 +393,20 @@ def _split_export_random(
                     table.look(chunk)
                     mine.look(picked)
                     yield picked
-                for topic in (t for t in synced if counter[0] and t in table.found and t not in mine.found):
-                    logger.warning("Split '%s': No row has a value of %s: those that have one are in the other splits.",
-                                   split_names[idx], topic)
+                for topic in (t for t in synced if counter[0] and table.of.get(t)):
+                    if not mine.of[topic]:
+                        logger.warning("Split '%s': No row has a value of %s: those that have one are in the other splits.",
+                                       split_names[idx], topic)
+                    elif mine.few(topic) and not table.few(topic):
+                        logger.warning("Split '%s': Only %s: most of those that have one are in the other splits.",
+                                       split_names[idx], mine.text(topic))
 
             chunks = nonempty_chunks(rows_for_split())
             if chunks is None:
                 continue
             sub_output = output / split_name
             sub_output.mkdir(parents=True, exist_ok=True)
-            exporter._stream_dataframe_chunks(chunks, format, sub_output, name)
+            exporter._stream_dataframe_chunks(chunks, format, sub_output, name, gaps if synced else ())
             manifest["splits"][split_name]["rows"] += counter[0]
             manifest["splits"][split_name]["tables"][name] = counter[0]
             stream_rows += counter[0]

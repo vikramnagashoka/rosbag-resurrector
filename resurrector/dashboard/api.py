@@ -2841,8 +2841,8 @@ def export_dataset_version_api(
     503 (``capability_unavailable``) when the version's format needs an
     extra that isn't installed; and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the format can't store some columns,
-    with a hint naming the format that would keep them
-    (``ExportError.suggested_formats``), since a version's format is fixed.
+    with a hint on how to get Parquet when that would keep them
+    (``ExportError.suggests_parquet``), since a version's format is fixed.
     """
     payload = fields(payload, "output_dir", "overwrite")
     output_dir = _output_folder(text_field(payload, "output_dir", "./datasets"))
@@ -2877,12 +2877,10 @@ def export_dataset_version_api(
             raise _capability_unavailable(e)
         except ExportError as e:
             message = str(e)
-            if e.suggested_formats:
+            if e.suggests_parquet:
                 # The version pins the format; this route can't change it.
-                from resurrector.core.dataset import version_format_hint
-                message += "\n" + version_format_hint(
-                    name, e.suggested_formats, program=_cli_command(), quote=_shell_arg,
-                )
+                from resurrector.core.dataset import parquet_version_hint
+                message += "\n" + parquet_version_hint(name, program=_cli_command(), quote=_shell_arg)
             raise HTTPException(422, _export_error_detail(e, message))
         except ResurrectorError:
             raise  # says what's wrong itself, see _core_error_handler
