@@ -962,6 +962,9 @@ def _away(ns: int) -> str:
     return f"{ns / 1e9:.2f} s" if ns >= 10**9 else f"{_ms(ns)} ms"
 
 
+_COUNTED_TOGETHER = 5_000  # rows
+
+
 def _looked_at(chunks: Iterable[pl.DataFrame], look: Callable[[pl.DataFrame], None]) -> Iterator[pl.DataFrame]:
     """``chunks`` as they come. ``look`` gets small ones together, as it takes
     as long for one row as for a thousand."""
@@ -969,7 +972,7 @@ def _looked_at(chunks: Iterable[pl.DataFrame], look: Callable[[pl.DataFrame], No
     for chunk in chunks:
         held.append(chunk)
         rows += chunk.height
-        if rows >= 5_000 or rows * chunk.width >= 1_000_000:
+        if rows >= _COUNTED_TOGETHER or rows * chunk.width >= 1_000_000:
             look(concat_chunks(held))
             held, rows = [], 0
         yield chunk

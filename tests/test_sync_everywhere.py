@@ -69,6 +69,10 @@ def _own_state(tmp_path, monkeypatch):
     monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
     monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_path / "agent"))
     monkeypatch.setenv("COLUMNS", "300")
+    monkeypatch.setattr(sync_module, "_COUNTED_TOGETHER", 1)  # so that small bags have several parts to count
+
+
+TOGETHER = sync_module._COUNTED_TOGETHER
 
 
 def index(bag) -> int:
@@ -726,15 +730,18 @@ def test_a_field_left_out_is_no_message_without_a_value(tmp_path, caplog, monkey
 
 @pytest.mark.parametrize("engine", ["eager", "streaming"])
 @pytest.mark.parametrize("hz", [None, 50])
-def test_small_chunks_are_counted_together(tmp_path, monkeypatch, engine, hz):
-    """Would catch: twice the time for chunks of 100 rows, from a count of each."""
+def test_small_chunks_are_counted_together(tmp_path, monkeypatch, caplog, engine, hz):
+    """Would catch: twice the time for chunks of 100 rows, from a count of each, or a line about the last ones only."""
+    monkeypatch.setattr(sync_module, "_COUNTED_TOGETHER", TOGETHER)
     looks = []
     look = sync_module.RowsWithValues.look
     monkeypatch.setattr(sync_module.RowsWithValues, "look", lambda self, rows: looks.append(rows.height) or look(self, rows))
-    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.001, 0, 12)), "/b": scalars([5])})), BOTH)
-    chunks = list(start_sync(views, anchor="/a", engine=engine, chunk_size=10, downsample_hz=hz)[0])
+    views = views_of(BagFrame(write(tmp_path / "x.mcap", {"/a": scalars(every(0.001, 0, 12)), "/b": scalars([7])})), BOTH)
+    chunks = list(start_sync(views, method="sample_and_hold", tolerance_ms=50, anchor="/a", engine=engine, chunk_size=10, downsample_hz=hz)[0])
     assert max(c.height for c in chunks) <= 11
     assert looks == [5000, 5000, 2000] if hz is None else len(looks) == 4 and sum(looks) == 12600
+    assert caplog.messages == [f"Only {'51 of 12,000' if hz is None else '3 of 600'} rows have a value of /b: its first message "
+                               "comes 7.00 s after the first row, and tolerance_ms is 50 ms. Raise it to match more."]
 
 
 @pytest.mark.parametrize("engine", ["eager", "streaming"])
