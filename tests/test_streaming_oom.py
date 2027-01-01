@@ -34,6 +34,18 @@ from resurrector.demo.sample_bag import BagConfig, generate_bag
 pytestmark = pytest.mark.slow
 
 
+def _peak_of_two(child, *args) -> dict:
+    """What ``child`` prints, from the run of two with the higher peak. With
+    little memory free on macOS, a peak reads up to 25 MB low in one run of ten
+    (never high). On the small bag that looks like growth."""
+    runs = []
+    for _ in range(2):
+        done = subprocess.run([sys.executable, "-c", child, *map(str, args)], capture_output=True, text=True, timeout=600)
+        assert done.returncode == 0, done.stderr[-2000:]
+        runs.append(json.loads(done.stdout.strip().splitlines()[-1]))
+    return max(runs, key=lambda run: run["delta_mb"])
+
+
 _LARGE_BAG_DURATION_SEC = 100.0  # 100s × 200 Hz IMU = 20K IMU messages
 _LARGE_BAG_CONFIG = BagConfig(
     duration_sec=_LARGE_BAG_DURATION_SEC,
@@ -360,10 +372,7 @@ def test_sync_of_joined_bags_bounded(bags_to_join, apart):
     for 100,000 and 400,000 messages of each topic, and 44 and 46 MB at once."""
     got = {}
     for n in 25_000, 100_000:
-        paths = bags_to_join[n, apart][::-1]
-        done = subprocess.run([sys.executable, "-c", _JOINED_SYNC_CHILD, *map(str, paths)], capture_output=True, text=True, timeout=600)
-        assert done.returncode == 0, done.stderr[-2000:]
-        got[n] = json.loads(done.stdout.strip().splitlines()[-1])
+        got[n] = _peak_of_two(_JOINED_SYNC_CHILD, *bags_to_join[n, apart][::-1])
         assert got[n]["matched"] == 4 * n
     assert got[100_000]["delta_mb"] < 100, got
     assert got[100_000]["delta_mb"] - got[25_000]["delta_mb"] < 12, got
@@ -991,12 +1000,7 @@ print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag[topi
 
 
 def _action_check(bags, topic, format, hz, refused=""):
-    got = {}
-    for label, bag in bags.items():
-        proc = subprocess.run([sys.executable, "-c", _ACTION_CHECK_CHILD, str(bag), topic, format, str(hz)],
-                              capture_output=True, text=True, timeout=600)
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+    got = {label: _peak_of_two(_ACTION_CHECK_CHILD, bag, topic, format, hz) for label, bag in bags.items()}
     for run in got.values():
         assert refused in run["refused"] if refused else run["whole"] and not run["refused"], got
     assert got["16x"]["delta_mb"] < 60 and got["16x"]["delta_mb"] - got["4x"]["delta_mb"] < 20, got
@@ -1331,10 +1335,7 @@ def test_index_frames_bounded(tmp_path):
         bag = write_images(tmp_path / f"{label}.mcap", {"/cam": [
             raw_msg("mono8", rng.integers(0, 256, 1024, np.uint8).tobytes(), 32, h=32, w=32)
             for _ in range(frames)]}, hz=50)
-        proc = subprocess.run([sys.executable, "-c", _INDEX_FRAMES_CHILD, str(bag)],
-                              capture_output=True, text=True, timeout=600)
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        runs[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+        runs[label] = _peak_of_two(_INDEX_FRAMES_CHILD, bag)
         assert runs[label]["frames"] == frames
     small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
     assert big - small < 20, f"index-frames peak RSS grew {small:.1f} -> {big:.1f} MB with 8x the frames"
