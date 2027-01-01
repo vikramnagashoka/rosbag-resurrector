@@ -31,8 +31,8 @@ with Python 3.12.
 
 | Operation | v0.9.0 | v0.10.0 |
 |---|---|---|
-| `iter_synchronize` | 730 MB | 130 MB |
-| `export(sync=True)`, Parquet | 810 MB | 160 MB |
+| `iter_synchronize` | 730 MB | 140 MB |
+| `export(sync=True)`, Parquet | 810 MB | 170 MB |
 | `export(sync=True)`, HDF5 | 790 MB | 170 MB |
 | `export(sync=True)`, Zarr | 770 MB | 200 MB |
 
@@ -64,7 +64,7 @@ unless at least one has more than 1 million messages.
 | `topic_stats` | 118 MB to 131 MB | 2.2 KB |
 | `find_events` | 106 MB to 115 MB | 7.5 KB |
 | `read_series` | 109 MB to 129 MB | 22 KB |
-| `sync_topics` (streaming engine) | 80 MB to 112 MB | 3.9 KB |
+| `sync_topics` (streaming engine) | 91 MB to 114 MB | 4.0 KB |
 | `export`, Parquet | 134 MB to 178 MB | 0.9 KB |
 
 A topic with more fields takes more: `export` of joint states, 18 numbers each,
@@ -603,9 +603,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 
 ### Test counts
 
-- Python 3.14 on macOS ran 10,528 passing tests with 136 skips. Separate
-  environments covered 124 of those skips and the 59 memory checks.
-- The dashboard passed 548 unit tests and 252 browser tests. One browser
+- Python 3.14 on macOS ran 11,612 passing tests with 179 skips. Python 3.12
+  with the LeRobot, RLDS and Zarr extras covered 148 of those skips and the
+  71 memory checks.
+- The dashboard passed 550 unit tests and 253 browser tests. One browser
   screenshot check was skipped.
 
 ## [0.9.0] — 2026-11-25
