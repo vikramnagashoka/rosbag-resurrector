@@ -364,3 +364,37 @@ def test_a_decoder_that_returns_other_fields_for_some_messages(tmp_path):
     finally:
         unregister_decoder("acme/msg/Two")
     assert df["a"].drop_nulls().len() == df["b"].drop_nulls().len() == 3
+
+
+def test_another_look_at_the_messages_says_nothing(bags, caplog):
+    """Would catch: "500 messages failed to decode" a second time, from a read that only looks up an action or a type."""
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.streaming import quietly
+
+    chunks = BagFrame(bags / "half.mcap")["/status"].iter_chunks
+    assert sum(c.height for c in quietly(chunks(300))) == 1000 and caplog.messages == []
+    assert sum(c.height for c in chunks(300)) == 1000
+    assert len(caplog.messages) == 2 and caplog.messages[1].startswith("500 messages of type 'acme_msgs/msg/Status' failed"), caplog.messages
+
+
+def test_a_look_ahead_in_a_read_is_no_part_of_it(bags, caplog):
+    """Would catch: the messages that a second read looks at first counted as its own, and its own as new ones."""
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.ingest.parser import DECODE_FAILURES, FailuresSaid, peeking
+
+    chunks = BagFrame(bags / "half.mcap")["/status"].iter_chunks
+
+    def after_a_look():
+        with peeking():
+            list(chunks(300))
+        yield from chunks(300)
+
+    said, counts = FailuresSaid(), {}
+    token = DECODE_FAILURES.set(counts)
+    try:
+        for read in chunks(300), after_a_look():
+            list(said.read(read))
+        said.close()
+    finally:
+        DECODE_FAILURES.reset(token)
+    assert [n for n, _ in counts.values()] == [500] and len(caplog.messages) == 2, (counts, caplog.messages)

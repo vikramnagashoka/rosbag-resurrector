@@ -273,7 +273,8 @@ class TestSlowClient:
                 dropped = (await http.get("/api/status")).json()["dropped"]
             while True:
                 try:
-                    message = json.loads(await asyncio.wait_for(ws.recv(), 1.0))
+                    # The total comes at most once a second, so it can be the last message by that long.
+                    message = json.loads(await asyncio.wait_for(ws.recv(), 1.0 if noted == dropped else 10.0))
                 except asyncio.TimeoutError:
                     break
                 if message.get("type") == "dropped":

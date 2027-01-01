@@ -72,6 +72,32 @@ def test_every_table_has_the_values_written(bag):
     assert view.to_pandas()["id"].tolist() == [r["id"] for r in ROWS]
 
 
+@pytest.mark.parametrize("other", [[0.5, -1.5], [-1, 3], [None, 0.25], [True, False]])
+def test_a_column_beside_one_of_uint64_keeps_its_values(other):
+    """A chunk with a value of 2**63 made every other chunk's column UInt64: 0.5 was 0, and -1.5 raised an error."""
+    big = [2**63 + 2049, 5]
+    chunks = [pl.DataFrame({"a": big, "b": big}, schema={"a": pl.UInt64, "b": pl.UInt64}),
+              pl.DataFrame({"a": other, "b": [1, 2]})]
+    for order in (chunks, chunks[::-1]):
+        table = concat_chunks(order)
+        a = [v for c in order for v in c["a"].to_list()]
+        assert table["a"].dtype == (pl.UInt64 if other == [True, False] else pl.Float64)  # polars 2 has Int128 for -1
+        assert table["a"].to_list() == [v if v is None or table["a"].dtype == pl.UInt64 else float(v) for v in a]
+        assert table["b"].to_list() == [v for c in order for v in c["b"].to_list()]  # whole, whatever `a` has
+
+
+@pytest.mark.parametrize("others", [
+    [pl.Series([1, 2], dtype=pl.Int32)], [pl.Series([1, 2], dtype=pl.UInt8)], [pl.Series([None, None], dtype=pl.Null), pl.Series([1, 2])],
+    [pl.Series([None, None], dtype=pl.Null)],
+], ids=["int32", "uint8", "null and int64", "null"])
+def test_whole_numbers_of_any_size_beside_uint64_stay_whole(others):
+    """Would catch: 2**63 + 2049 as 2**63 + 2048 beside a small type, or a chunk without a value."""
+    columns = [pl.Series([2**63 + 2049, 5], dtype=pl.UInt64), *others]
+    for order in (columns, columns[::-1]):
+        table = concat_chunks([pl.DataFrame({"x": c}) for c in order])
+        assert table["x"].dtype == pl.UInt64 and table["x"].to_list() == [v for c in order for v in c.to_list()]
+
+
 @pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
 @pytest.mark.parametrize("engine", ["eager", "streaming"])
 def test_a_sync_keeps_the_anchors_values_and_says_which_others_it_rounds(bag, engine, method, caplog, monkeypatch):

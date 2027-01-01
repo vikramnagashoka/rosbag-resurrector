@@ -1032,7 +1032,8 @@ class TestTheReadme:
                 files = publish_dataset(out, "me/x", dry_run=True).files
             assert (out / name).read_text(encoding="utf-8") == f"{of_090}\nNote {n}.\n" and name not in files
             assert "Note" not in (out / "README.md").read_text(encoding="utf-8")
-            assert len(caplog.messages) == n and f"it is kept as {name}, which isn't uploaded." in caplog.messages[-1]
+            kept = [m for m in caplog.messages if "it is kept as" in m]
+            assert len(kept) == n and f"it is kept as {name}, which isn't uploaded." in kept[-1]
         self._export(someones_bag, out) if made_by == "publish" else None  # and doesn't stop an export
 
     def test_an_edited_card_in_a_copy_without_the_listing(self, someones_bag, tmp_path):

@@ -106,7 +106,7 @@ class TestLists:
 
 LISTS = "float64[] data\nfloat64 x\n"
 ITEMS = "t/Item[] parts\nstring[] names\nfloat64 x\n" + "=" * 80 + "\nMSG: t/Item\nfloat64 q\n"
-PARTLY = "data (in the rows where it has more than 128 numbers; up to {})"
+PARTLY = "data (in the messages where it has more than 128 numbers; up to {})"
 
 
 def _later(n_of, kind="t/msg/L", definition=LISTS):
@@ -149,9 +149,7 @@ class TestWhatALaterMessageHolds:
     def test_is_in_the_table_or_named_once(self, bag, topic, read, tmp_path, caplog, monkeypatch):
         import polars as pl
 
-        from resurrector.core import export
 
-        monkeypatch.setattr(export, "_WARNED", set())
         case, named = self.CASES[topic]
         bf, prefix = BagFrame(bag), ""
         if read == "polars":

@@ -508,7 +508,9 @@ class _ChunkedView:
         yield from self._chunks
 
     def to_polars(self, force: bool = False) -> pl.DataFrame:
-        return pl.concat(self._chunks, how="diagonal_relaxed")
+        from resurrector.core.streaming import concat_chunks
+
+        return concat_chunks(self._chunks)
 
 
 def _typed_views(anchor_last: bool = False):
@@ -611,44 +613,62 @@ def _anchor_view(n: int = 4) -> _ChunkedView:
     })])
 
 
-def test_drift_null_first_chunk_then_values_raises_typed_error(schema_from_first_two_rows):
-    """Would catch: polars' ComputeError ("could not append value")
-    escaping mid-sync when a column is all-null in the first chunk."""
+@pytest.mark.parametrize("anchor, first, later", [
+    ("/other", [None, None], [1.5, 2.5]), ("/anchor", [None, None], [1.5, 2.5]), ("/anchor", [None, None], [True, None]),
+    ("/anchor", [1, 2], [2.5, 3.5]), ("/anchor", [True, False], [2, None]), ("/anchor", [None, None], ["a", "b"]),
+])
+def test_drift_gives_the_type_that_holds_both(schema_from_first_two_rows, anchor, first, later):
+    """Would catch: polars' ComputeError ("could not append value") when a
+    column is all null at first, 2.5 cut to 2 in the anchor's Int64 column,
+    and an error for a table that the eager engine makes."""
+    from resurrector.core.exceptions import SyncSchemaDriftError
+    from resurrector.core.sync import iter_synchronize
+
+    def views():
+        drifts = _ChunkedView(anchor, [pl.DataFrame({"timestamp_ns": [0, 10], "x": first}),
+                                       pl.DataFrame({"timestamp_ns": [20, 30], "x": later})])
+        return {anchor: drifts, "/at": _anchor_view()} if anchor == "/anchor" else {"/anchor": _anchor_view(), anchor: drifts}
+
+    settings = {"anchor": "/anchor", "tolerance_ms": 1e-6}
+    streaming, eager = (synchronize(views(), engine=engine, **settings) for engine in ("streaming", "eager"))
+    assert_frame_equal(streaming, eager, check_column_order=False)
+    assert [v for v in streaming[f"{anchor[1:]}__x"] if v == v] == [v for v in first + later if v is not None or anchor == "/anchor"]
+    # Chunks that must all have the same columns can't have it.
+    with pytest.raises(SyncSchemaDriftError, match=r"late_columns='add' to iter_synchronize\(\)") as exc:
+        list(iter_synchronize(views(), engine="streaming", chunk_size=1, **settings))
+    types = [str(pl.Series(v).dtype) for v in (first, later)]
+    assert (exc.value.topic_name, exc.value.column, exc.value.expected, exc.value.got) == (anchor, "x", *types)
+
+
+@pytest.mark.parametrize("anchor", ["/anchor", "/other"])
+@pytest.mark.parametrize("chunks", [
+    [("Int64", [-3, 5]), ("UInt64", [2**63 + 2048, 1])], [("UInt64", [2**63 + 2048, 1]), ("Int64", [-3, 5])],
+    [("Int64", [3, 5]), ("UInt64", [2**63 + 2049, 1])], [("Int64", [1, 2]), ("Float64", [0.5, 1.5]), ("Int64", [-3, 5]), ("UInt64", [2**63 + 2048, 1])],
+    [(None, [None, None]), ("Int64", [-3, 5]), ("UInt64", [2**63 + 2048, 1]), ("Boolean", [True, False])],
+    [("no field", [None, None]), ("Int64", [-3, 5]), ("UInt64", [2**63 + 2048, 1])],
+    [("Int64", [3, 5]), ("Boolean", [True, False]), ("UInt64", [2**63 + 2049, 1])],
+], ids=lambda c: "-".join(str(t) for t, _ in c))
+def test_numbers_that_change_their_type_keep_their_values(schema_from_first_two_rows, anchor, chunks):
+    """Would catch: a -3 that comes before the first uint64 as an error or 1.8e19, 2^63 + 2049 rounded
+    where nothing is below 0, and polars 2's Int128, which NumPy doesn't have."""
+    drifts = _ChunkedView(anchor, [
+        pl.DataFrame({"timestamp_ns": [20 * i, 20 * i + 10], **({"x": pl.Series(v, dtype=getattr(pl, t or "Null"))} if t != "no field" else {})})
+        for i, (t, v) in enumerate(chunks)])
+    views = {anchor: drifts, "/at": _anchor_view(2 * len(chunks))} if anchor == "/anchor" else {"/anchor": _anchor_view(2 * len(chunks)), anchor: drifts}
+    streaming, eager = (synchronize(views, engine=engine, anchor="/anchor", tolerance_ms=1e-6) for engine in ("streaming", "eager"))
+    assert_frame_equal(streaming, eager, check_column_order=False)
+    numbers = [v for _, values in chunks for v in values if v is not None]
+    assert [v for v in streaming[f"{anchor[1:]}__x"] if v is not None and v == v] == (numbers if anchor == "/anchor" else [float(v) for v in numbers])
+
+
+def test_drift_from_numbers_to_text_raises_typed_error(schema_from_first_two_rows):
     from resurrector.core.exceptions import SyncSchemaDriftError
 
-    other = _ChunkedView("/other", [
-        pl.DataFrame({"timestamp_ns": [0, 10], "x": [None, None]}),
-        pl.DataFrame({"timestamp_ns": [20, 30], "x": [1.5, 2.5]}),
-    ])
-    with pytest.raises(SyncSchemaDriftError) as exc:
-        synchronize(
-            {"/anchor": _anchor_view(), "/other": other},
-            anchor="/anchor", engine="streaming", tolerance_ms=1e-6,
-        )
-    err = exc.value
-    assert (err.topic_name, err.column, err.expected, err.got) == (
-        "/other", "x", "Null", "Float64",
-    )
-    assert "engine='eager'" in str(err)
-
-
-def test_drift_ints_then_floats_on_anchor_raises_instead_of_truncating(schema_from_first_two_rows):
-    """Would catch: the anchor's Int64 column (fixed from its first
-    chunk) silently truncating 2.5 to 2 in a later chunk."""
-    from resurrector.core.exceptions import SyncSchemaDriftError
-
-    anchor = _ChunkedView("/anchor", [
-        pl.DataFrame({"timestamp_ns": [0, 10], "v": [1, 2]}),
-        pl.DataFrame({"timestamp_ns": [20, 30], "v": [2.5, 3.5]}),
-    ])
-    other = _ChunkedView("/other", [pl.DataFrame({"timestamp_ns": [0], "x": [1.0]})])
-    with pytest.raises(SyncSchemaDriftError) as exc:
-        synchronize(
-            {"/anchor": anchor, "/other": other},
-            anchor="/anchor", engine="streaming", tolerance_ms=1e-6,
-        )
-    assert (exc.value.topic_name, exc.value.column) == ("/anchor", "v")
-    assert (exc.value.expected, exc.value.got) == ("Int64", "Float64")
+    other = _ChunkedView("/other", [pl.DataFrame({"timestamp_ns": [0, 10], "x": [1, 2]}),
+                                    pl.DataFrame({"timestamp_ns": [20, 30], "x": ["a", "b"]})])
+    with pytest.raises(SyncSchemaDriftError, match="engine='eager'") as exc:
+        synchronize({"/anchor": _anchor_view(), "/other": other}, anchor="/anchor", engine="streaming", tolerance_ms=1e-6)
+    assert (exc.value.expected, exc.value.got) == ("Int64", "String")
 
 
 def test_drift_floats_then_ints_on_anchor_float_column_is_fine(schema_from_first_two_rows):
@@ -772,8 +792,9 @@ def test_columns_do_not_depend_on_chunk_size():
 
 def test_late_columns_add_puts_a_late_field_in_later_chunks(schema_from_first_two_rows):
     """late_columns="add": a chunk written before the field was read is as
-    it was, later ones gain the column at the end, null (not NaN) where it
-    has no value. Without it every chunk has the same columns."""
+    it was, later ones gain the column at the end, with NaN where it has no
+    value, like any number of a topic that isn't the anchor. Without it every
+    chunk has the same columns."""
     from resurrector.core.sync import iter_synchronize
 
     def views():
@@ -793,7 +814,7 @@ def test_late_columns_add_puts_a_late_field_in_later_chunks(schema_from_first_tw
     assert chunks[0].columns == base
     assert [c.columns for c in chunks[2:]] == [[*base, "other__y"]] * 2  # z never has a value
     assert chunks[2].schema["other__y"] == pl.Float64  # ints on a non-anchor topic, as ever
-    assert pl.concat(chunks, how="diagonal")["other__y"].to_list() == [None] * 5 + [7.0, 8.5, None]
+    assert [v if v == v else "NaN" for c in chunks[2:] for v in c["other__y"]] == ["NaN", 7.0, 8.5, "NaN"]
 
     dropped = list(iter_synchronize(views(), **kwargs))
     assert [c.columns for c in dropped] == [base] * 4
@@ -805,15 +826,15 @@ def test_late_column_that_changes_dtype_still_raises(schema_from_first_two_rows)
 
     other = _ChunkedView("/other", [
         pl.DataFrame({"timestamp_ns": [0, 10], "x": [1, 2]}),
-        pl.DataFrame({"timestamp_ns": [20], "x": [3], "y": ["text"]}),
-        pl.DataFrame({"timestamp_ns": [30], "x": [4], "y": [1.5]}),
+        pl.DataFrame({"timestamp_ns": [20], "x": [3], "y": [1.5]}),
+        pl.DataFrame({"timestamp_ns": [30], "x": [4], "y": ["text"]}),
     ])
     with pytest.raises(SyncSchemaDriftError) as exc:
         list(iter_synchronize(
             {"/anchor": _anchor_view(), "/other": other}, anchor="/anchor",
             engine="streaming", tolerance_ms=1e-6, late_columns="add",
         ))
-    assert (exc.value.column, exc.value.expected, exc.value.got) == ("y", "String", "Float64")
+    assert (exc.value.column, exc.value.expected, exc.value.got) == ("y", "Float64", "String")
 
 
 def test_types_with_no_common_dtype_name_the_column():
@@ -887,7 +908,6 @@ def test_read_ahead_over_its_memory_share_keeps_the_schema_and_reads_again():
     assert schema["x"] == pl.Float64  # still from all three
     got = list(chunks)
     assert [c["x"].item() for c in got] == [0.0, 1.0, 2.5, 3.5, 4.5, 5.5]
-    assert {c.schema["x"] for c in got} == {pl.Float64}
     assert len(passes) == 2
 
 

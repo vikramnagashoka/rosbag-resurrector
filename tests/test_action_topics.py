@@ -99,7 +99,7 @@ KINDS = {
     "128 numbers": ("my_msgs/msg/N", "float32[] q\n", lambda i: {"q": [i] * 128}, None),
     "129 numbers": ("my_msgs/msg/N", "float32[] q\n", lambda i: {"q": [i] * 129}, "its q (129 numbers) would be left out"),
     "joints, once 200 of them": (*MULTI, lambda i: {"layout": layout(3), "data": [i] * (200 if i == 9 else 3)},
-                                 "its data (in the rows where it has more than 128 numbers; up to 200) would be left out"),
+                                 "its data (in the messages where it has more than 128 numbers; up to 200) would be left out"),
     "camera": ("sensor_msgs/msg/Image", IMAGE, image, "its data (the pixels) would be left out"),
     "video": ("foxglove_msgs/msg/CompressedVideo", "uint32 sec\nuint8[] data\nstring format\n",
               lambda i: {"sec": i, "data": bytes(3000), "format": "h264"}, "its data (bytes) would be left out"),
@@ -338,7 +338,6 @@ def test_the_way_to_get_what_is_left_out(tmp_path, monkeypatch, caplog, kind, bu
 
     def said() -> str:
         caplog.clear()
-        monkeypatch.setattr("resurrector.core.export._WARNED", set())
         bag.export(["/cmd"], "parquet", tmp_path / "out", overwrite=True)
         note = left_out_text(bag["/cmd"], fields_left_out(bag["/cmd"]), ["c.mcap"])
         assert ("(and the same for c.mcap)" in note) == ("export-frames" in note)
@@ -653,7 +652,7 @@ def dashboard(bag, out, index, allow, format):
     if r.status_code != 200:
         detail = r.json()["detail"]
         assert r.status_code == 400 and detail["kind"] == "not_an_action"
-        assert detail["why"].endswith('or you want it anyway, choose "Add it anyway".')  # the form's button
+        assert detail["why"].endswith(' it anyway, choose "Add it anyway".')  # the form's button
         raise RuntimeError(detail["message"])
     r = client.post("/api/datasets/ds/versions/1/export", json={"output_dir": str(out)})
     assert r.status_code == 200, r.text

@@ -317,6 +317,58 @@ def test_synced_export_bounded(sync_export_bag, tmp_path, fmt, downsample):
     )
 
 
+_JOINED_SYNC_CHILD = """
+import json, resource, sys
+from resurrector import concatenate_bags
+from resurrector.core.sync import iter_synchronize, views_of
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+views = views_of(concatenate_bags(sys.argv[1:], mode="index"), ["/a", "/b"])
+for _ in views["/a"].iter_chunks(1000):  # load the decoder
+    break
+before, rows = peak_bytes(), 0
+for chunk in iter_synchronize(views, tolerance_ms=1, anchor="/a", engine="streaming"):
+    rows += int(chunk["b__x"].is_not_nan().sum())
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "matched": rows}))
+"""
+
+
+@pytest.fixture(scope="session")
+def bags_to_join(tmp_path_factory):
+    """Four bags of /a and /b at 1 kHz: ``{(messages of a topic, seconds from one bag's start to the next's): paths}``."""
+    from tests.fixtures import mcap_bytes
+
+    root, made = tmp_path_factory.mktemp("oom_joined"), {}
+    for n in 25_000, 100_000:
+        for apart in 1000, 2:
+            made[n, apart] = [root / f"{n}_{apart}_{i}.mcap" for i in range(4)]
+            for i, path in enumerate(made[n, apart]):
+                times = range((1000 + i * apart) * 10**9, (1000 + i * apart) * 10**9 + n * 10**6, 10**6)
+                chunks = [[(topic, t + 1000 * (topic == "/b")) for t in times[k:k + 2000] for topic in ("/a", "/b")] for k in range(0, n, 2000)]
+                mcap_bytes.write(path, chunks)
+    return made
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("apart", [1000, 2], ids=["later first", "at once"])
+def test_sync_of_joined_bags_bounded(bags_to_join, apart):
+    """Joined bags that are read again for the rows of each, or merged by
+    time. Would catch: what was read of them kept. Measured Dec 30: 35 and 38 MB
+    for 100,000 and 400,000 messages of each topic, and 44 and 46 MB at once."""
+    got = {}
+    for n in 25_000, 100_000:
+        paths = bags_to_join[n, apart][::-1]
+        done = subprocess.run([sys.executable, "-c", _JOINED_SYNC_CHILD, *map(str, paths)], capture_output=True, text=True, timeout=600)
+        assert done.returncode == 0, done.stderr[-2000:]
+        got[n] = json.loads(done.stdout.strip().splitlines()[-1])
+        assert got[n]["matched"] == 4 * n
+    assert got[100_000]["delta_mb"] < 100, got
+    assert got[100_000]["delta_mb"] - got[25_000]["delta_mb"] < 12, got
+
+
 _SYNC_SMALL_CHUNK_CHILD = """
 import json, resource, sys
 import polars as pl
@@ -360,6 +412,42 @@ def test_sync_memory_follows_a_small_chunk_size(tolerance_ms):
     result = json.loads(proc.stdout.strip().splitlines()[-1])
     assert result["rows"] == 60_000
     assert result["delta_mb"] < 300, f"small-chunk sync peak RSS delta {result['delta_mb']:.1f} MB > 300 MB"
+
+
+_SYNC_HELD_TEXT_CHILD = """
+import json, resource, sys
+import polars as pl
+from resurrector.core.sync import start_sync
+
+class View:
+    message_type, undecodable_reason = "t/msg/X", None
+    def __init__(self, name, columns): self.name, self.columns, self.message_count = name, columns, len(columns["timestamp_ns"])
+    def iter_chunks(self, chunk_size=50_000): yield pl.DataFrame(self.columns)
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+rows, hz, size = 10_000, float(sys.argv[1]) or None, int(sys.argv[2])
+views = {"/a": View("/a", {"timestamp_ns": [i * 10_000_000 for i in range(rows)], "n": range(rows)}),
+         "/b": View("/b", {"timestamp_ns": [0], "data": ["x" * 100_000]})}
+before, got = peak_bytes(), 0
+for c in start_sync(views, method="sample_and_hold", anchor="/a", engine="streaming", downsample_hz=hz, chunk_size=size): got += c["b__data"].count()
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "rows": got}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("hz, rows", [(0, 10_000), (10, 1_000)])
+def test_sync_with_a_long_text_in_each_row_bounded(hz, rows):
+    """A robot description of 100 KB, held in each row, read 100 rows (10 MB)
+    at a time. Would catch: 5,000 rows of it held to be counted together, 500 MB."""
+    proc = subprocess.run([sys.executable, "-c", _SYNC_HELD_TEXT_CHILD, str(hz), "100"],
+                          capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["rows"] == rows
+    assert got["delta_mb"] < 150, got
 
 
 def test_parquet_export_bounded(large_bag):
@@ -461,6 +549,46 @@ def test_numpy_export_under_cap_bounded(large_bag):
     # NumPy isn't streaming — bounded by total array size, not chunk
     # size. For 20K IMU rows this is ~few MB; loose budget for safety.
     assert delta_mb < 200, f"numpy export RSS delta {delta_mb:.1f} MB > 200 MB"
+
+
+_LATE_COLUMNS_CHILD = """
+import json, resource, sys
+from pathlib import Path
+import numpy as np
+import polars as pl
+from resurrector.core.export import _stream_csv, _stream_parquet
+
+out, fmt = Path(sys.argv[1]), sys.argv[2]
+chunk, chunks, late, columns = 20_000, 100, 90, 10
+values = np.random.default_rng(0).random((columns, chunk))
+
+def table():
+    for i in range(chunks):
+        yield pl.DataFrame({f"{c}": values[c] for c in range(columns)} | ({"late": values[0]} if i >= late else {}))
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+before = peak_bytes()
+(_stream_parquet if fmt == "parquet" else _stream_csv)(table(), out, "t")
+delta_mb = (peak_bytes() - before) / 2**20
+read = (pl.scan_parquet if fmt == "parquet" else pl.scan_csv)(out / f"t.{fmt}")
+print(json.dumps({"delta_mb": delta_mb, "rows": read.select(pl.len(), pl.col("late").count().alias("late")).collect().row(0)}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("fmt", ["parquet", "csv"])
+def test_file_with_a_late_column_is_written_again_bounded(tmp_path, fmt):
+    """A column that starts after 1.8M of 2M rows: those rows are written
+    again with it, a piece at a time. Would catch: them read back whole."""
+    proc = subprocess.run([sys.executable, "-c", _LATE_COLUMNS_CHILD, str(tmp_path), fmt],
+                          capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["rows"] == [2_000_000, 200_000]
+    assert got["delta_mb"] < 100, got
 
 
 _NPZ_TEXT_CHILD = """
@@ -841,31 +969,91 @@ def test_agent_tool_levels_off_after_the_first_chunk(joint_state_bags, tmp_path,
 _ACTION_CHECK_CHILD = """
 import json, resource, sys
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.exceptions import NotAnActionError
 from resurrector.core.export import check_actions
+from resurrector.core.rows_taken import Rows
 
 def peak_bytes():
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return ru if sys.platform == "darwin" else ru * 1024
 
-bag = BagFrame(sys.argv[1])
-next(bag["/joint_states"].iter_chunks(10))  # load the decoder
+path, topic, format, hz = sys.argv[1:]
+bag = BagFrame(path)
+next(bag[topic].iter_chunks(10))  # load the decoder
 before = peak_bytes()
-check_actions([(bag, bag.topic_names)], ["/joint_states"], "lerobot")
-print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag["/joint_states"]._find_left_out(False).complete}))
+refused = ""
+try:
+    check_actions([(bag, bag.topic_names)], [topic], Rows(format, float(hz) or None, anchor="/obs"))
+except NotAnActionError as e:
+    refused = str(e)
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "whole": bag[topic]._find_left_out(False).complete, "refused": refused}))
 """
+
+
+def _action_check(bags, topic, format, hz, refused=""):
+    got = {}
+    for label, bag in bags.items():
+        proc = subprocess.run([sys.executable, "-c", _ACTION_CHECK_CHILD, str(bag), topic, format, str(hz)],
+                              capture_output=True, text=True, timeout=600)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+    for run in got.values():
+        assert refused in run["refused"] if refused else run["whole"] and not run["refused"], got
+    assert got["16x"]["delta_mb"] < 60 and got["16x"]["delta_mb"] - got["4x"]["delta_mb"] < 20, got
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
 def test_action_topic_check_bounded(joint_state_bags):
     """The check of an action topic reads it to the end when a list in it can
     change length. Would catch: the rows kept."""
-    got = {}
-    for label, bag in joint_state_bags.items():
-        proc = subprocess.run([sys.executable, "-c", _ACTION_CHECK_CHILD, str(bag)], capture_output=True, text=True, timeout=600)
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert got["4x"]["whole"] and got["16x"]["whole"], got
-    assert got["16x"]["delta_mb"] < 60 and got["16x"]["delta_mb"] - got["4x"]["delta_mb"] < 20, got
+    _action_check(joint_state_bags, "/joint_states", "lerobot", 0)
+
+
+@pytest.fixture(scope="session")
+def changing_command_bags(tmp_path_factory):
+    """/cmd with 7 numbers, and 200 in its last message, 200K and 800K messages; /nan with as many, of NaN; and /obs with
+    a tenth as many, so the last row is before the 200 numbers."""
+    from mcap.reader import make_reader
+    from mcap.writer import Writer
+
+    from tests.fixtures.typed_bag import write_typed_bag
+
+    root = tmp_path_factory.mktemp("oom_commands")
+    one = write_typed_bag(root / "one.mcap", {"/obs": ("m/msg/Obs", "float64 x\n"), "/cmd": ("m/msg/Cmd", "float64[] q\n")},
+                          [(0, "/obs", {"x": 1.0}), (1, "/cmd", {"q": [1.0] * 7}), (2, "/cmd", {"q": [1.0] * 200}),
+                           (3, "/cmd", {"q": [float("nan")]})])
+    with open(one, "rb") as f:
+        (obs, obs_schema), (seven, cmd_schema), (many, _), (nan, _) = [(m.data, s) for s, _, m in make_reader(f).iter_messages()]
+    bags = {}
+    for label, n in (("4x", 200_000), ("16x", 800_000)):
+        bags[label] = root / f"{label}.mcap"
+        with open(bags[label], "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2", library="resurrector-tests")
+            of = {topic: w.register_channel(topic, "cdr", w.register_schema(s.name, s.encoding, s.data))
+                  for topic, s in (("/obs", obs_schema), ("/cmd", cmd_schema), ("/nan", cmd_schema))}
+            for i in range(n):
+                if i % 10 == 0:
+                    w.add_message(of["/obs"], log_time=i * 10**6, publish_time=i * 10**6, data=obs)
+                w.add_message(of["/cmd"], log_time=i * 10**6, publish_time=i * 10**6, data=seven if i < n - 1 else many)
+                w.add_message(of["/nan"], log_time=i * 10**6, publish_time=i * 10**6, data=nan)
+            w.finish()
+    yield bags
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("format, hz", [("lerobot", 30), ("rlds", 0), ("rlds", 30)])
+def test_check_of_a_changing_action_bounded(changing_command_bags, format, hz):
+    """A list that is once too long is looked for in the messages that the
+    dataset's rows take. Would catch: their times, or the anchor's, kept."""
+    _action_check(changing_command_bags, "/cmd", format, hz)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("format, hz", [("lerobot", 30), ("rlds", 0), ("rlds", 30)])
+def test_check_of_an_action_without_a_value_bounded(changing_command_bags, format, hz):
+    """Every row is looked at, and then every message for the reason. Would catch: the rows of the whole dataset kept."""
+    _action_check(changing_command_bags, "/nan", format, hz, refused="messages has a number that isn't NaN")
 
 
 @pytest.fixture(scope="session")

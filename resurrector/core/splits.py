@@ -26,11 +26,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from resurrector.core.part import naming
+from resurrector.core.part import naming, said_before
 from resurrector.core.paths import check_name, user_path
 from resurrector.core.streaming import quietly
-from resurrector.core.topic_names import each_clash_once, safe_names
-from resurrector.core.units import number
+from resurrector.core.topic_names import safe_names
+from resurrector.core.units import calling, number
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -83,6 +83,7 @@ def validate_split_ratios(split: dict[str, float]) -> dict[str, float]:
     return ratios
 
 
+@calling(tolerance_ms="sync_tolerance_ms", anchor="sync_anchor")
 def split_export(
     bag_frame: "BagFrame",
     topics: list[str],
@@ -152,7 +153,7 @@ def split_export(
         TopicNotFoundError: A topic isn't in the bag (raised before
             anything is written).
         NotAnActionError: An action topic has data that an action has no
-            place for (raised before anything is written).
+            place for, or none has a value in a split's rows (raised before anything is written).
         EarlierExportError: ``output`` holds an export of another
             recording, a file in the way, or an export that was split
             differently or not at all (a ``FileExistsError``; raised before
@@ -179,9 +180,9 @@ def split_export(
         check_one_bag(bag_frame, "A split by time", "Split each bag by itself" + (
             "." if format in ("lerobot", "rlds") else ', or all of them at random (strategy="random").'))
     windows = _time_windows(bag_frame, split) if strategy == "time" else []
-    topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for _, part in windows],
+    topics = check_export(bag_frame, topics, format, downsample_hz, parts=windows,
                           sync=sync, anchor=sync_anchor, action_topics=action_topics,
-                          allow_any_action=allow_any_action)
+                          allow_any_action=allow_any_action, sync_method=sync_method, sync_tolerance_ms=sync_tolerance_ms)
     aligned = {"sync": sync, "sync_method": sync_method, "sync_tolerance_ms": sync_tolerance_ms,
                "sync_anchor": sync_anchor}
     synced = sync and format != "lerobot" and len(topics) > 1
@@ -200,7 +201,7 @@ def split_export(
     if format not in ("lerobot", "rlds"):
         about["settings"] = table_settings(topics, **{**aligned, "sync_anchor": sync_anchor}, downsample_hz=downsample_hz,
                                            split=[strategy, *map(list, split.items())])
-    with each_clash_once(), output_folder(
+    with output_folder(
         output, writes, overwrite=overwrite, alone=format == "lerobot", about=about, join=_join_manifests,
     ) as folder:
         if strategy == "time":
@@ -348,15 +349,18 @@ def _split_export_random(
         topic_chunks,
         topics_without_messages,
     )
-    from resurrector.core.sync import views_of
+    from resurrector.core.sync import NanGaps, RowsWithValues, views_of
 
     split_names = list(split.keys())
     thresholds = np.cumsum([split[n] for n in split_names])
+    synced: dict[str, str] = {}  # the topics of the synced table, and how their columns start
+    gaps = NanGaps(topics)
 
     if sync and len(topics) > 1:
+        synced = safe_names(topics, quiet=True)
         streams = [("synced", lambda: synced_chunks(
             bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor,
-            on_anchor=lambda anchor: used.anchors.update({"": anchor})))]
+            on_anchor=lambda anchor: used.anchors.update({"": anchor}), gaps=gaps))]
     else:
         streams = []
         names = safe_names(topics, files=True)
@@ -380,19 +384,29 @@ def _split_export_random(
             def rows_for_split(idx=idx, counter=counter, name=name, make_chunks=make_chunks):
                 # zlib.crc32 is stable across runs (hash() of a str isn't).
                 rng = np.random.default_rng([RANDOM_SPLIT_SEED, zlib.crc32(name.encode())])
-                # What doesn't decode was reported in the first split's pass.
-                for chunk in make_chunks() if idx == 0 else quietly(make_chunks()):
+                table, mine = RowsWithValues(synced), RowsWithValues(synced)
+                # What there is to say of the whole table was said in the first split's pass.
+                for chunk in make_chunks() if idx == 0 else quietly(said_before(make_chunks())):
                     labels = np.searchsorted(thresholds, rng.random(chunk.height), side="right")
                     picked = chunk.filter(pl.Series(np.minimum(labels, len(split_names) - 1) == idx))
                     counter[0] += picked.height
+                    table.look(chunk)
+                    mine.look(picked)
                     yield picked
+                for topic in (t for t in synced if counter[0] and table.of.get(t)):
+                    if not mine.of[topic]:
+                        logger.warning("Split '%s': No row has a value of %s: those that have one are in the other splits.",
+                                       split_names[idx], topic)
+                    elif mine.few(topic) and not table.few(topic):
+                        logger.warning("Split '%s': Only %s. In all the splits together, %s of %s do.",
+                                       split_names[idx], mine.text(topic), f"{table.of[topic]:,}", f"{table.total:,}")
 
             chunks = nonempty_chunks(rows_for_split())
             if chunks is None:
                 continue
             sub_output = output / split_name
             sub_output.mkdir(parents=True, exist_ok=True)
-            exporter._stream_dataframe_chunks(chunks, format, sub_output, name)
+            exporter._stream_dataframe_chunks(chunks, format, sub_output, name, gaps if synced else ())
             manifest["splits"][split_name]["rows"] += counter[0]
             manifest["splits"][split_name]["tables"][name] = counter[0]
             stream_rows += counter[0]

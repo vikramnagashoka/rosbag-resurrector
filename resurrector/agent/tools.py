@@ -65,7 +65,7 @@ from typing import Any, Callable, Iterable
 
 from resurrector.agent import budget
 from resurrector.agent.cache import AgentCache
-from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
+from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.core.bag_text import sec_text, short_names
 from resurrector.core.exceptions import (
     COPY_AGAIN,
@@ -99,8 +99,8 @@ from resurrector.core.paths import (
 from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
-from resurrector.core.topic_names import anchor_name, comma_note, not_synced, renamed, safe_names, topic_of_column
-from resurrector.core.units import NO_LIMIT, ms_to_ns, number, sec_to_ns
+from resurrector.core.topic_names import anchor_name, comma_note, not_synced, renamed, safe_names, say_once, topic_of_column
+from resurrector.core.units import NO_LIMIT, calling, ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import (
     SAID, add_bag_file, is_ros2_bag_directory, missing_note, recording_size, ros2_mcap_files,
@@ -140,7 +140,7 @@ FIELD_CAP = 100
 FIND_BAGS_FILE_CAP = 5000
 QC_BAG_CAP = 50  # run_qc's bags
 EXPORT_FILE_CAP = 50  # export's files
-LEFT_OUT_CAP = 20  # fields_left_out, and sync_topics' left_out_columns
+LEFT_OUT_CAP = 20  # fields_left_out
 DISTINCT_CAP = 1000  # distinct strings topic_stats counts per field
 CHANGE_CAP = 2000  # changes of a bool or string read_series keeps
 LOADED_TYPE_CAP = 200  # load_definitions' loaded_types
@@ -711,13 +711,13 @@ def _validation_message(e) -> str:
 
 # Core warnings that a result has a field for: how each one's text starts, and that field.
 _REPORTED = {
-    "%s: %s": "fields_left_out",
+    "%s: %s not in the": "fields_left_out",
     "%s has %s.": "no_messages",
     "%s would get the same": "column_prefixes",
-    "Topic %s gained columns": "left_out_columns",
     "Topic '%s' has no messages": "skipped_topics",
     "Topic %s has no messages": "skipped_topics",
     "Topic %s has no numeric fields": "skipped_topics",
+    "Topic %s has no numbers in the dataset's frames": "skipped_topics",
     "%s Skipping that bag.": "skipped_topics",
     "CDR parse error": "decode_failures",
     "%d messages of type": "decode_failures",
@@ -743,12 +743,15 @@ class _CoreWarnings(logging.Handler):
     def __enter__(self) -> _CoreWarnings:
         self._token = _warned.set(self)
         self._said = SAID.set(set())
+        self._once = say_once()  # not once a process: this result has to say it too
+        self._once.__enter__()
         logging.getLogger("resurrector").addHandler(self)
         return self
 
     def __exit__(self, *exc) -> None:
         logging.getLogger("resurrector").removeHandler(self)
         _warned.reset(self._token)
+        self._once.__exit__(None, None, None)
         SAID.reset(self._said)
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -909,7 +912,11 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
     import pydantic
 
     started = time.monotonic()
-    ctx = ctx or make_context()
+    if ctx is None:
+        try:
+            ctx = make_context()
+        except Exception as e:  # noqa: BLE001 - as below
+            return budget.enforce(budget.finalize_error(_map_exception(e)), wrote=False)
     args = dict(args or {})
     hits0, misses0 = ctx.cache.hits, ctx.cache.misses
     spec = REGISTRY.get(name)
@@ -1671,9 +1678,13 @@ def _drop_partial(partial: Path, e: BaseException) -> None:
     """
     import shutil
 
+    from resurrector.core.export import ExportError
+
     if isinstance(e, ToolError) and e.code == "cancelled":
         return
     shutil.rmtree(partial, ignore_errors=True)
+    if isinstance(e, ExportError):
+        e.removed()
 
 
 def _payload_note(bf: BagFrame, topics: list[str], format: str) -> dict[str, Any]:
@@ -3034,13 +3045,10 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     Columns are ``<topic>__<field>``, with ``/`` in the topic as ``_``;
     ``column_prefixes`` says which is which when two topics would share one.
     ``fields_left_out`` names data that is never a column (long lists,
-    names, nested messages); ``left_out_columns`` lists fields that started
-    too late in a large topic for the table to hold.
+    names, nested messages).
     """
-    import polars as pl
-    import pyarrow.parquet as pq
-
     from resurrector.core import sync as sync_module
+    from resurrector.core.export import ExportError, ParquetFile
 
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -3072,92 +3080,53 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
         anchor = max(views, key=lambda t: views[t].message_count)
 
     partial = _partial_dir()
-    out_file = partial / "synced.parquet"
-    writer = None
-    rows = 0
-    matched: dict[str, int] = {}
-    # Rows where a topic has any value. Not its first column's non-nulls:
-    # an unmatched number is NaN, and any one field can be missing.
-    has_value: dict[str, pl.Expr] | None = None
-    left_out: dict[str, dict[str, Any]] = {}
+    matched = sync_module.RowsWithValues(names)
     preview: list[dict[str, Any]] = []
-    columns_total = 0
+    show: list[str] = []
     chunks = sync_module.iter_synchronize(views, method=method, tolerance_ms=tolerance_ms, anchor=anchor,
                                           chunk_size=sync_module.SYNC_CHUNK_SIZE, late_columns="add")
     failures: dict[str, list] = {}
     try:
-        try:
+        with ParquetFile(partial / "synced.parquet", sync_module.NanGaps(topics, anchor)) as file:
             for chunk in _counting(chunks, failures):
-                ctx.tick(rows, None, "sync_topics")
-                if writer is not None and len(chunk.columns) > len(writer.schema.names):
-                    # Parquet can't gain a column: keep the file's, name the rest.
-                    for c in chunk.columns:
-                        if c in writer.schema.names or c in left_out:
-                            continue
-                        first = chunk[c].is_not_null().arg_max()
-                        if first is not None and chunk[c][first] is not None:
-                            left_out[c] = {"column": c, "starts_sec": _sec(
-                                chunk["timestamp_ns"][first] - bf.metadata.start_time_ns)}
-                    chunk = chunk.select(writer.schema.names)
-                if has_value is None:
-                    columns: dict[str, list[str]] = {t: [] for t in topics}
-                    for c in chunk.columns:
-                        if (t := topic_of_column(c, names)) is not None:
-                            columns[t].append(c)
-                    has_value = {
-                        names[t]: pl.any_horizontal([
-                            pl.col(c).is_not_null() & pl.col(c).is_not_nan()
-                            if chunk.schema[c].is_float() else pl.col(c).is_not_null()
-                            for c in cols
-                        ]).sum().alias(names[t])
-                        for t, cols in columns.items() if cols
-                    }
-                # As a list: a topic can be called /self. Empty for topics with no plain field (/tf).
-                counts = chunk.select(list(has_value.values())).row(0, named=True) if has_value else {}
-                for pfx, n in counts.items():
-                    matched[pfx] = matched.get(pfx, 0) + int(n)
+                ctx.tick(file.rows, None, "sync_topics")
+                matched.look(chunk)
                 if not preview:
-                    columns_total = len(chunk.columns)
                     show = chunk.columns[:12]
                     single = _single_columns(bf, show, names)
                     preview = [{k: budget.clip(v) if isinstance(v, str) else budget.exact(v, k in single)
                                 for k, v in row.items()} for row in chunk.select(show).head(5).to_dicts()]
-                table = to_arrow(chunk)
-                if writer is None:
-                    writer = pq.ParquetWriter(out_file, table.schema)
-                writer.write_table(table)
-                rows += chunk.height
-        finally:
-            if writer is not None:
-                writer.close()
+                file.write(chunk)
+        if file.failures:
+            raise ExportError(file.failures, file.path)
+        rows = file.rows
         if rows == 0:
             raise ToolError("tool_failed", "The sync produced no rows.",
                             hint="Check the window and the anchor topic, or raise tolerance_ms.",
                             **({"no_messages": empty} if empty else {}))
         held = [{"topic": t, "field": k, "holds": v}
                 for t in topics for k, v in _left_out(bf, t, s_ns, stop_ns).items()]
-        late = sorted(left_out.values(), key=lambda c: c["starts_sec"])
         out = {
             "bag": str(bf.path), "topics": topics, "method": method,
             "tolerance_ms": sync_module.tolerance_used(method, tolerance_ms),
             "anchor": anchor, "window": {"start_sec": s, "end_sec": e}, "path": "synced.parquet", "rows": rows,
-            "match_rate": {p: budget.round_sig(n / rows) for p, n in matched.items()},
-            "preview": preview, "columns_total": columns_total,
+            "match_rate": {names[t]: budget.round_sig(matched.of[t] / rows) for t in topics if t in matched.of},
+            "preview": preview, "columns_total": len(file.columns),
         }
-        if columns_total > 12:
-            out["preview_note"] = f"The preview has the first 12 of {columns_total} columns; the file has them all."
+        if len(file.columns) > len(show):
+            out["preview_note"] = f"The preview has the first {len(show)} of {len(file.columns)} columns; the file has them all."
         _note_failures(out, failures)
         if renamed(topics):
             out["column_prefixes"] = {t: f"{name}__" for t, name in names.items()}
         if empty:
             out["no_messages"] = empty
-            kept_columns = [t for t in empty if names[t] in (has_value or {})]
+            kept_columns = [t for t in empty if t in matched.of]
             out["no_messages_note"] = "These topics have no messages in the window, so " + (
                 "the table has no columns for them." if not kept_columns
                 else "their columns have no values (NaN or null)." if len(kept_columns) == len(empty)
                 else f"the columns of {_some(kept_columns)} have no values (NaN or null) and the others have no columns."
             )
-        whole = {**out, **({"fields_left_out": held} if held else {}), **({"left_out_columns": late} if late else {})}
+        whole = {**out, **({"fields_left_out": held} if held else {})}
         (partial / "result.json").write_text(json.dumps(
             {**whole, "notes": _warned.get().notes(whole)}, indent=1, default=str))
         final = _finish_partial(partial, f"sync-{bf.path.stem}-{_stamp()}")
@@ -3168,14 +3137,6 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     if held:
         budget.put_list(out, "fields_left_out", held, LEFT_OUT_CAP, _WHOLE_SYNC)
         out["fields_left_out_note"] = _LEFT_OUT_NOTE
-    if late:
-        budget.put_list(out, "left_out_columns", late, LEFT_OUT_CAP, "The ones that start first. Pass start=<the "
-                        "last starts_sec here>: that sync has the rest as columns, or lists them here.")
-        out["left_out_columns_note"] = (
-            f"The table does not have these fields. Its columns are set from each topic's first "
-            f"{sync_module.SCHEMA_ROWS:,} messages, and these start later. To get them, sync a window that "
-            f"starts near starts_sec."
-        )
     return out
 
 
@@ -3267,7 +3228,7 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     _preflight(bf, "decode", topics=chosen)
     partial = _partial_dir()
     try:
-        with _count_failures() as failures:
+        with _count_failures() as failures, calling(tolerance_ms="tolerance_ms"):
             bf.export(topics=topics, format=format, output=str(partial), preset=preset,
                       sync=None if sync is None else True,
                       **{f"sync_{name}": value for name, value in settings.items()},

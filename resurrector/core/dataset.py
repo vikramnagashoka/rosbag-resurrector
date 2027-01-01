@@ -52,6 +52,7 @@ from resurrector.core.exceptions import (  # noqa: F401
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.rows_taken import Rows
 
 logger = logging.getLogger("resurrector.core.dataset")
 
@@ -358,7 +359,8 @@ class DatasetManager:
             LargeTopicError: ``numpy``: a table would have over
                 ``NUMPY_HARD_CAP`` rows.
             NotAnActionError: One of the ``action_topics`` has data that an
-                action has no place for (also a ``ValueError``).
+                action has no place for, or none has a value where the
+                dataset has rows (also a ``ValueError``).
             ValueError: No bags, an empty list of topics, a negative ``sync_config.tolerance_ms``, an
                 anchor that isn't one of a bag's topics, a rate that
                 isn't above 0 (for LeRobot, a whole number), a time that
@@ -594,7 +596,6 @@ class DatasetManager:
             require_export_dependencies,
         )
         from resurrector.core.output_folder import output_folder
-        from resurrector.core.topic_names import each_clash_once
         from resurrector.core.units import settings_of_a_new_version
 
         ds = self._get_dataset_by_name(dataset_name)
@@ -635,8 +636,8 @@ class DatasetManager:
                 # Keep the original version intact. Only the surviving actions
                 # go to the writer, its checks and the dataset card.
                 config = {**config, "action_topics": [t for t in config["action_topics"] if t in topics]}
-            check_actions(episodes, config.get("action_topics"), export_format, config.get("allow_any_action") or False,
-                          (config.get("sync_config") or {}).get("anchor"))
+            check_actions(episodes, config.get("action_topics"), _rows(config),
+                          config.get("allow_any_action") or False)
 
         synced = config.get("sync_config") is not None
         folders = None if export_format in ("lerobot", "rlds") else bag_folder_names(config["bag_refs"])
@@ -648,7 +649,7 @@ class DatasetManager:
         output_path = user_path(output_dir) / dataset_name / version
         about = {**export_about(export_format, topics, [bf for bf, _ in episodes]),
                  "dataset": dataset_name, "version": version}
-        with settings_of_a_new_version(), each_clash_once(), output_folder(
+        with settings_of_a_new_version(), output_folder(
             output_path, [*writes, *_RECORD_FILES], overwrite=overwrite, alone=export_format == "lerobot",
             earlier=_files_of_an_older_export(output_path, recorded), about=about,
         ) as folder:
@@ -751,7 +752,7 @@ class DatasetManager:
             skipped = export_rlds(
                 episodes, output_path, sync=synced, task=task, action_topics=action_topics,
                 metadata=metadata, on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes),
-                on_anchor=lambda anchor, bag: used.anchors.update({bag: anchor}), **settings)
+                on_anchor=lambda anchor, bag: used.anchors.update({bag: anchor}), checked=True, **settings)
             about.update(used.as_listed())
             no_data = {i: why_empty(no_rows(*episodes[i], settings["sync_anchor"] if synced else None), *episodes[i])
                        for i in skipped}
@@ -1221,7 +1222,7 @@ def _check_version_topics(config: dict[str, Any]) -> tuple[list[int], dict[str, 
         bags_without_rows(episodes, anchor if synced else None)
     except EmptyExportError as e:
         raise EmptyExportError(e.topics, e.bag, e.anchor, outcome="the version wasn't made") from None
-    check_actions(episodes, config["action_topics"], config["export_format"], config["allow_any_action"], anchor)
+    check_actions(episodes, config["action_topics"], _rows(config), config["allow_any_action"])
     if config["export_format"] == "numpy":
         for bf, chosen in episodes:
             check_numpy_cap(bf, [anchor] if anchor and synced and len(chosen) > 1 else chosen, config["downsample_hz"])
@@ -1259,7 +1260,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
             logger.warning("%s", went_without(undecodable, names[ref["path"]]))
         episodes.append((bf, check_export(bf, topics, export_format, config.get("downsample_hz"),
                                           sync=sync_cfg is not None, anchor=anchor, action_topics=actions,
-                                          allow_any_action=True)))  # checked together once the selection is known
+                                          allow_any_action=None)))  # checked together once the selection is known
     return episodes
 
 
@@ -1382,6 +1383,15 @@ def _boundary(sync_cfg: dict[str, Any] | None, episodes: list[tuple["BagFrame", 
     return "null" if large else sync_cfg["boundary"]
 
 
+def _rows(config: dict[str, Any]) -> "Rows":
+    """The settings of a version that decide the rows of its dataset."""
+    from resurrector.core.rows_taken import Rows
+
+    sync = config.get("sync_config") or {}
+    return Rows(config.get("export_format", "parquet"), config.get("downsample_hz"), sync.get("method", "nearest"),
+                sync.get("tolerance_ms"), sync.get("anchor"))
+
+
 def bag_folder_names(bag_refs: list[dict[str, Any]]) -> list[str] | None:
     """The subdirectory each bag of a multi-bag version exports into:
     ``000_<its name>``, ``001_<its name>``, ... in ``bag_refs`` order
@@ -1404,20 +1414,14 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-_FORMAT_LABELS = {"parquet": "Parquet", "hdf5": "HDF5", "zarr": "Zarr"}
-
-
-def version_format_hint(
+def parquet_version_hint(
     name: str,
-    formats: list[str],
     *,
     program: str = "resurrector",
     quote: Callable[[str], str] = shlex.quote,
 ) -> str:
     """What to do when exporting a version of dataset ``name`` failed with
-    an :class:`~resurrector.core.export.ExportError` that suggests
-    ``formats`` (its ``suggested_formats``, e.g. ``["parquet"]`` or
-    ``["hdf5", "zarr"]``).
+    an :class:`~resurrector.core.export.ExportError` that suggests Parquet.
 
     ``resurrector dataset export`` and the dashboard's dataset-version
     export both show it. Neither can change the format: it is fixed when
@@ -1428,23 +1432,14 @@ def version_format_hint(
     dashboard passes the full path of this install and its shell's
     quoting, since a bare ``resurrector`` may not be on that PATH.
     """
-    label = " or ".join(_FORMAT_LABELS.get(f, f) for f in formats)
-    flags = " or ".join(f"-f {f}" for f in formats)
     if name.startswith("-"):
         # Quoting doesn't stop a leading dash reading as an option; "--"
         # does, so the positionals go after it.
-        command = (f"{program} dataset add-version -b <bag> ... -f {formats[0]} "
-                   f"-- {quote(name)} <new-version>")
+        command = f"{program} dataset add-version -b <bag> ... -f parquet -- {quote(name)} <new-version>"
     else:
-        command = (f"{program} dataset add-version {quote(name)} "
-                   f"<new-version> -b <bag> ... -f {formats[0]}")
+        command = f"{program} dataset add-version {quote(name)} <new-version> -b <bag> ... -f parquet"
     return (
         f"A dataset version's format is set when the version is added. To get "
-        f"{label}, add a version with the same bags and settings and {flags}, "
+        f"Parquet, add a version with the same bags and settings and -f parquet, "
         f"then export that version: {command}"
     )
-
-
-def parquet_version_hint(name: str) -> str:
-    """:func:`version_format_hint` for Parquet."""
-    return version_format_hint(name, ["parquet"])

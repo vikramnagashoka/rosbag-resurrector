@@ -79,36 +79,60 @@ def concat_chunks(chunks: Iterable[pl.DataFrame]) -> pl.DataFrame:
     A column whose dtype differs between chunks gets the one that holds
     both, an int then a float being Float64. One case isn't left to polars:
     a uint64 field is Int64 in a chunk of small values and UInt64 in one with
-    a value of 2**63 or more, and polars makes Float64 of the two, which
-    rounds. It stays an integer here.
+    a value of 2**63 or more. Those stay UInt64 here, or are Float64 with a
+    value below 0. polars makes Float64 of any two, which rounds, and from 2.0
+    on Int128, which NumPy doesn't have.
     """
     chunks = list(chunks)
     if len(chunks) < 2:
         return chunks[0] if chunks else pl.DataFrame()
     if all(c.schema == chunks[0].schema for c in chunks):
         return pl.concat(chunks)
-    unsigned = {col for c in chunks for col, dtype in c.schema.items() if dtype == pl.UInt64}
-    signed = [c[col].min() for c in chunks for col in unsigned if c.schema.get(col) == pl.Int64]
-    if not any(low is not None and low < 0 for low in signed):
-        chunks = [
-            c.with_columns(pl.col([col for col in unsigned if col in c.columns]).cast(pl.UInt64))
-            for c in chunks
-        ]
-    return pl.concat(chunks, how="diagonal_relaxed")
+    whole = {}
+    for col in {col for c in chunks for col, dtype in c.schema.items() if dtype == pl.UInt64}:
+        parts = [c[col] for c in chunks if col in c.columns]
+        if all(part.dtype.is_integer() or part.dtype in (pl.Boolean, pl.Null) for part in parts):
+            whole[col] = pl.Float64 if any(map(below_0, parts)) else pl.UInt64
+    return pl.concat([c.cast({col: dtype for col, dtype in whole.items() if col in c.columns}) for c in chunks],
+                     how="diagonal_relaxed")
+
+
+def type_of_both(a: pl.DataType, b: pl.DataType, negative: bool) -> pl.DataType | None:
+    """The type :func:`concat_chunks` gives a column that is ``a`` in one chunk
+    and ``b`` in another, for a table made a chunk at a time. ``negative``: a
+    whole number in it was below 0. None for text, a list, ... beside another
+    type, which aren't converted, and for two that no type holds."""
+    if a == b or b == pl.Null:
+        return a
+    if a == pl.Null:
+        return b
+    if not all(t.is_numeric() or t == pl.Boolean for t in (a, b)):
+        return None
+    if negative and pl.UInt64 in (a, b):
+        return pl.Float64()
+    try:
+        return concat_chunks([pl.DataFrame(schema={"x": t}) for t in (a, b)]).schema["x"]
+    except pl.exceptions.SchemaError:  # a Boolean and a Decimal
+        return None
+
+
+def below_0(values: pl.Series) -> bool:
+    """Whether a column of whole numbers has one that UInt64 can't hold."""
+    return values.dtype.is_signed_integer() and (values.min() or 0) < 0
 
 
 _T = TypeVar("_T")
 
 
-def quietly(items: Iterable[_T]) -> Iterator[_T]:
+def quietly(items: Iterable[_T], failures: dict[str, list] | None = None) -> Iterator[_T]:
     """``items`` of a pass over messages that an earlier pass read too: what
-    doesn't decode was reported and counted there, so not again here."""
+    doesn't decode was reported and counted there, so here in ``failures`` alone."""
     from resurrector.ingest.parser import peeking
 
     it, done = iter(items), object()
     try:
         while True:
-            with peeking():
+            with peeking(failures):
                 item = next(it, done)
             if item is done:
                 return
