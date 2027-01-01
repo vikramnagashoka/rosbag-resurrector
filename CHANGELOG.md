@@ -6,7 +6,7 @@ Each release has a **What's New** one-liner summary followed by feature lists gr
 
 ---
 
-## [0.10.0] — 2026-12-29
+## [0.10.0] — 2027-01-01
 
 ### What's new
 
