@@ -45,6 +45,21 @@ def synth_bag(tmp_dir: Path) -> Path:
     return bag_path
 
 
+def _table(folder: Path, fmt: str):
+    """The one table of an export folder."""
+    import polars as pl
+
+    [path] = folder.iterdir()
+    if fmt in ("parquet", "csv"):
+        return pl.read_parquet(path) if fmt == "parquet" else pl.read_csv(path)
+    if fmt == "numpy":
+        return pl.DataFrame(dict(np.load(path)))
+    h5py = pytest.importorskip("h5py")
+    with h5py.File(path) as f:
+        [group] = f.values()
+        return pl.DataFrame({name: values[:] for name, values in group.items()})
+
+
 # ---------------------------------------------------------------------------
 # validate_split_ratios
 # ---------------------------------------------------------------------------
@@ -359,6 +374,27 @@ class TestRandomSplitHonorsExportSettings:
         want = bf.sync(["/imu/data", "/joint_states"], method="nearest").sort("timestamp_ns")
         assert got.select(want.columns).equals(want)
 
+    @pytest.mark.parametrize("fmt", ["parquet", "csv", "hdf5", "numpy"])
+    @pytest.mark.parametrize("start", [40, 95])
+    def test_sync_has_a_field_that_starts_late_in_every_split(self, tmp_dir, monkeypatch, fmt, start):
+        """Would catch: a split without the column, as none of its rows are where it starts, or null for NaN before it."""
+        import polars as pl
+        from polars.testing import assert_frame_equal
+        from resurrector import BagFrame
+        from resurrector.core import sync
+        from tests.test_agent_tools import write_two_joint_topics
+
+        for name, value in {"LARGE_TOPIC_THRESHOLD": 5, "_MIN_READ_CHUNK": 1, "SYNC_CHUNK_SIZE": 4, "SCHEMA_ROWS": 32}.items():
+            monkeypatch.setattr(sync, name, value)
+        bag = write_two_joint_topics(tmp_dir / "late.mcap", rows=100, velocity_from=start, width=1)
+        split = {"train": 0.9, "val": 0.05, "test": 0.05} if start == 95 else {"train": 0.5, "val": 0.5}
+        split_export(BagFrame(bag), ["/a", "/b"], tmp_dir / "out", split, "random", format=fmt, sync=True)
+        want = BagFrame(bag).sync(["/a", "/b"], engine="eager")
+        assert want["b__velocity.0"].is_finite().sum() == 100 - start
+        got = [_table(tmp_dir / "out" / s, fmt) for s in split]
+        assert min(df.height for df in got) > 0 and any(df["b__velocity.0"].is_nan().all() for df in got) == (start == 95)
+        assert_frame_equal(pl.concat([df.select(want.columns) for df in got]).sort("timestamp_ns"), want, check_dtypes=fmt == "parquet")
+
     def test_downsample_applies_before_the_split(self, synth_bag, tmp_dir):
         import polars as pl
         from resurrector.core.bag_frame import BagFrame
@@ -381,12 +417,12 @@ class TestRandomSplitHonorsExportSettings:
         seen = []
         real = export_module.Exporter._stream_dataframe_chunks
 
-        def spy(self, chunks, fmt, output_path, name):
+        def spy(self, chunks, fmt, output_path, name, *rest):
             def watch():
                 for chunk in chunks:
                     seen.append(chunk.height)
                     yield chunk
-            return real(self, watch(), fmt, output_path, name)
+            return real(self, watch(), fmt, output_path, name, *rest)
 
         monkeypatch.setattr(export_module.Exporter, "_stream_dataframe_chunks", spy)
         split_export(bag_frame=BagFrame(synth_bag), topics=["/imu/data"], output=tmp_dir / "c",

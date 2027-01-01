@@ -16,18 +16,34 @@ from typing import Any, Callable, Iterable
 
 log = logging.getLogger("resurrector.core.topic_names")
 
-_said: ContextVar[set[str] | None] = ContextVar("resurrector_said_names", default=None)
+_said: ContextVar[set[Any] | None] = ContextVar("resurrector_said", default=None)
 
 
 @contextlib.contextmanager
-def each_clash_once() -> Iterator[None]:
-    """:func:`safe_names` warns once about a clash in the block, which names
-    the same topics again for every split or bag."""
-    token = _said.set(set())
+def say_once(said: set[Any] | None = None) -> Iterator[None]:
+    """What asks :func:`said_before` warns once in the block, which is one
+    export: it names the same topics again for every split or bag. ``said``
+    is :func:`said_here` of a block that this goes on with."""
+    token = _said.set(set() if said is None else said)
     try:
         yield
     finally:
         _said.reset(token)
+
+
+def said_here() -> set[Any] | None:
+    """What this :func:`say_once` block has warned of."""
+    return _said.get()
+
+
+def said_before(what: Any) -> bool:
+    """Whether this :func:`say_once` block has warned of ``what``. If not, it has now."""
+    said = _said.get()
+    if said is None or what not in said:
+        if said is not None:
+            said.add(what)
+        return False
+    return True
 
 
 def topic_list(topics: Iterable[str] | None, name: str = "topics", may_be_empty: bool = False) -> list[str] | None:
@@ -123,11 +139,9 @@ def safe_names(
             names[topic] = free_name(names[topic], taken)
             taken.add(names[topic].casefold())
         if len(clashing) > 1 and not quiet:
-            named, said = ", ".join(f"{t} -> {names[t]}" for t in clashing), _said.get()
-            if said is not None:
-                if named in said:
-                    continue
-                said.add(named)
+            named = ", ".join(f"{t} -> {names[t]}" for t in clashing)
+            if said_before(named):
+                continue
             log.warning("%s would get the same %sname, so they are named: %s.",
                         " and ".join(clashing), "file " if files else "", named)
     return names

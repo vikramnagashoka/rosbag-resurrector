@@ -106,10 +106,19 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
       : !chosen.length ? 'Pick at least one bag.'
         : !ticked.length ? 'Tick at least one topic.' : wrong && 'A field above isn’t right yet.'
 
-  const actionTopics = episodes ? actions.filter(t => ticked.includes(t)) : []
-  // What a refused action is about: with another one picked, neither the
-  // reason nor the offer to take it anyway is about this form.
-  const of = JSON.stringify([format, ids, actionTopics])
+  const aligned = synced && !wrong ? readSettings({ ...settings, method: synced }, ticked) : null
+  const asked = {
+    bag_refs: chosen.map(b => ({ path: b.path })),
+    topics: ticked,
+    action_topics: episodes ? actions.filter(t => ticked.includes(t)) : [],
+    sync_config: aligned && { method: aligned.method, tolerance_ms: aligned.toleranceMs ?? null, anchor: aligned.anchor },
+    export_format: format,
+    downsample_hz: rateErr ? null : syncAndRateParams(format, false, rate).downsample_hz ?? null,
+  }
+  // What a refused action is about: each of these decides what is in the
+  // dataset, so with another one picked, neither the reason nor the offer to
+  // take it anyway is about this form.
+  const of = JSON.stringify([asked, wrong])
   const shown = error?.notAnAction && error.of !== of ? null : error
   // It is at the end of a form that is often longer than the screen.
   const why = useRef<HTMLDivElement>(null)
@@ -118,16 +127,10 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   async function add(allowAnyAction = false) {
     if (missing) return
     setAdding(true)
-    const aligned = synced ? readSettings({ ...settings, method: synced }, ticked) : null
     const failed = await onAdd({
       version: version.trim(),
-      bag_refs: chosen.map(b => ({ path: b.path })),
-      topics: ticked,
-      action_topics: actionTopics,
+      ...asked,
       ...(allowAnyAction && { allow_any_action: true }),
-      sync_config: aligned && { method: aligned.method, tolerance_ms: aligned.toleranceMs ?? null, anchor: aligned.anchor },
-      export_format: format,
-      downsample_hz: syncAndRateParams(format, false, rate).downsample_hz ?? null,
       metadata: episodes && task.trim() ? { task: task.trim() } : {},
     })
     setAdding(false)

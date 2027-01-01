@@ -161,7 +161,9 @@ def iter_downsample_temporal(
 
     Of two rows as near to a target the later one is taken, and of rows with
     the same time the first, or the last where the target comes after them.
-    Timestamps must be non-decreasing. Empty chunks are skipped.
+    Timestamps must be non-decreasing, except that the grid starts again where
+    they go back by more than one step of it, as between two joined bags of
+    which the later is read first. Empty chunks are skipped.
 
     Memory: one chunk and one carried row. Each row is checked for a target
     it is the nearest to, rather than each target for its nearest row: a
@@ -173,8 +175,9 @@ def iter_downsample_temporal(
     carry: pl.DataFrame | None = None  # the last row, which a later target can still pick
     carry_taken = False
 
-    for chunk in chunks:
-        if chunk.height == 0:
+    for chunk in _split_where_time_goes_back(chunks, timestamp_col, interval_ns):
+        if chunk is None:
+            carry, carry_taken = None, False
             continue
         if carry is None:
             start = int(chunk[timestamp_col][0])
@@ -196,6 +199,23 @@ def iter_downsample_temporal(
         if take.any():
             yield work.filter(pl.Series(take))
         carry, carry_taken = work[-1:], bool(take[-1])
+
+
+def _split_where_time_goes_back(
+    chunks: Iterable[pl.DataFrame], timestamp_col: str, by_ns: int,
+) -> Iterator[pl.DataFrame | None]:
+    """The rows of ``chunks``, with None in between where the time goes back by more than ``by_ns``."""
+    last = None
+    for chunk in chunks:
+        if chunk.height == 0:
+            continue
+        times = chunk[timestamp_col].to_numpy()
+        starts = [0, *(np.flatnonzero(times[1:] < times[:-1] - by_ns) + 1).tolist()]
+        for start, end in zip(starts, [*starts[1:], chunk.height]):
+            if start or last is not None and times[0] < last - by_ns:
+                yield None
+            yield chunk[start:end]
+        last = times[-1]
 
 
 def laser_scan_to_cartesian(

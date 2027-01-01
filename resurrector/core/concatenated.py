@@ -17,6 +17,16 @@ Two modes:
   of timestamps. Useful when bags share a logical sequence (e.g.
   trial 1 / trial 2 / trial 3) that doesn't align with wall-clock.
 
+:meth:`ConcatenatedBagFrame.sync` matches by time across the bags, whatever
+their order, and gives the rows in the order the bags are read. Where a row of
+one recording has a value of another, a warning counts the rows. A bag that
+starts within a second of the end of one with a synced topic in common goes on
+with its recording (within two messages of its busiest topic, up to 10 s, where
+that is slower), and bags without one can be parts of one.
+
+Over 1M messages of a topic, bags that overlap are read again for each of them,
+with a chunk of each in memory: 20 that all overlap take about 20 times as long.
+
 Memory-bounded: composes ``BagFrame.iter_chunks()`` per bag, so the
 peak memory is bounded by ``chunk_size`` × max bag size. Doesn't
 materialize anything across bags ahead of time.
@@ -24,19 +34,34 @@ materialize anything across bags ahead of time.
 
 from __future__ import annotations
 
+from collections import defaultdict
+from functools import cached_property
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Callable, Iterable, Iterator
 
+import numpy as np
 import polars as pl
 
-from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD, BagFrame, share_warnings
+from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD, BagFrame, left_out_together, message_span, share_warnings
 from resurrector.core.bag_text import length_text
 from resurrector.core.cross_bag import unique_labels
 from resurrector.core.exceptions import LargeTopicError
 from resurrector.core.part import named
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
-from resurrector.ingest.parser import Message, TopicInfo
+from resurrector.ingest.parser import FailuresSaid, Message, TopicInfo
+
+
+# The column of a topic's rows that has their bag's number, for the sync. No field can be called that.
+BAG = "\0bag"
+
+# A bag of the same recording starts this long after another's end at most, or
+# twice as long as its busiest topic takes for a message, up to the second. Or it
+# starts this long before the end: a recorder doesn't sort across two files.
+_GOES_ON_NS = (1_000_000_000, 10_000_000_000)
+_LATE_NS = 100_000_000
+
+_LEAST_ROWS = 100  # read at a time of each bag that is merged with others
 
 
 class ConcatenatedTopicView:
@@ -50,15 +75,17 @@ class ConcatenatedTopicView:
     intent should drive that.
     """
 
+    _may_go_back = True  # the times of its rows, where the next bag starts
+
     def __init__(self, parent: "ConcatenatedBagFrame", topic: str):
         self._parent = parent
         self._topic = topic
         # Find the per-bag views that have this topic; bags missing the
         # topic are silently skipped (the schema may differ across bags).
-        having = [(label, bf) for label, bf in zip(parent._labels, parent._bag_frames)
-                  if topic in {ti.name for ti in bf.metadata.topics}]
-        self._views = [bf[topic] for _, bf in having]
-        self._labels = [label if parent.n_bags > 1 else "" for label, _ in having]
+        self._numbers = [i for i, bf in enumerate(parent._bag_frames)
+                         if topic in {ti.name for ti in bf.metadata.topics}]
+        self._views = [parent._bag_frames[i][topic] for i in self._numbers]
+        self._labels = [parent._labels[i] if parent.n_bags > 1 else "" for i in self._numbers]
 
     @property
     def name(self) -> str:
@@ -76,6 +103,22 @@ class ConcatenatedTopicView:
         ``resurrector qc FOLDER`` names a topic whose type does."""
         return self._views[0].message_type if self._views else "unknown"
 
+    @cached_property
+    def _spans(self) -> list[tuple[int, int, int]]:
+        """The times of the topic's first and last message in each bag that
+        has one, and the bag's place in ``_views``, in the order they are read."""
+        return [(*message_span(view)[1:], i) for i, view in enumerate(self._views) if view.message_count]
+
+    @cached_property
+    def _in_time_order(self) -> bool:
+        """Whether the messages come in the order of their times. Those of
+        bags that overlap, or were joined in another order, don't."""
+        return all(b[0] >= a[1] for a, b in zip(self._spans, self._spans[1:]))
+
+    def left_out_fields(self, *, scan: bool = True) -> dict[str, str]:
+        """:meth:`TopicView.left_out_fields` over the messages of all the bags."""
+        return {name: what for name, (_, what) in left_out_together(self._views, scan).fields().items()}
+
     @property
     def n_bags_with_topic(self) -> int:
         """How many of the bags have this topic."""
@@ -88,10 +131,49 @@ class ConcatenatedTopicView:
         don't span bag boundaries. If you want a single contiguous
         DataFrame, call ``to_polars()`` (which collects + concats).
         """
-        for i, (label, view) in enumerate(zip(self._labels, self._views)):
-            yield from named(view.iter_chunks(chunk_size=chunk_size), bag=label)
-            # The next bags leave out the same fields: one warning for all.
-            share_warnings(view, self._views[i + 1:])
+        for i in range(len(self._views)):
+            yield from self._read(i, chunk_size)
+
+    def _read(self, i: int, chunk_size: int, numbered: bool = False, failed: dict[int, FailuresSaid] | None = None,
+              look: Callable[[pl.DataFrame], None] | None = None) -> Iterator[pl.DataFrame]:
+        """The chunks of one bag, each given to ``look`` first. ``numbered``
+        ones have the column :data:`BAG`. ``failed`` has, for each bag, what
+        earlier reads said of messages that don't decode."""
+        view = self._views[i]
+        number = pl.lit(self._numbers[i], pl.Int64).alias(BAG)
+        chunks = view.iter_chunks(chunk_size=chunk_size)
+        for chunk in named(chunks if failed is None else failed[i].read(chunks), bag=self._labels[i]):
+            if look:
+                look(chunk)
+            yield chunk.with_columns(number) if numbered else chunk
+        # The other bags leave out the same fields: one warning for all.
+        share_warnings(view, [v for v in self._views if v is not view])
+
+    def _in_order(self, chunk_size: int, numbered: bool, failed: dict[int, FailuresSaid] | None = None) -> Iterator[pl.DataFrame]:
+        """:meth:`iter_chunks` with what :meth:`_read` can add."""
+        for i in range(len(self._views)):
+            yield from self._read(i, chunk_size, numbered, failed)
+
+    def _by_time(self, chunk_size: int, since: int, failed: dict[int, FailuresSaid], numbered: bool,
+                 look: Callable[[pl.DataFrame], None]) -> Iterator[pl.DataFrame]:
+        """The rows in the order of their times, whatever the order of the
+        bags. Of those at one time, the first bag's come first. A bag that
+        ends before the last message up to ``since`` is left out: no row from
+        ``since`` on can take one of it. ``failed`` is as :meth:`_read` has it.
+        ``look`` gets each bag's chunks before they are merged, where a type
+        that holds both can round a number.
+
+        Memory: ``chunk_size`` rows, or ``_LEAST_ROWS`` of each bag where many overlap."""
+        last = max((t for span in self._spans for t in span[:2] if t <= since), default=None)
+        spans = sorted(span for span in self._spans if last is None or span[1] >= last)
+        while spans:
+            n, end = 1, spans[0][1]
+            while n < len(spans) and spans[n][0] <= end:
+                n, end = n + 1, max(end, spans[n][1])
+            together, spans = sorted(i for *_, i in spans[:n]), spans[n:]
+            size = max(chunk_size // n, _LEAST_ROWS) if n > 1 else chunk_size
+            bags = [self._read(i, size, numbered, failed, look) for i in together]
+            yield from _merged(bags) if n > 1 else bags[0]
 
     def to_polars(self, force: bool = False) -> pl.DataFrame:
         """Concatenate all bags' messages into one DataFrame.
@@ -117,6 +199,41 @@ class ConcatenatedTopicView:
             f"bags={self.n_bags_with_topic} "
             f"messages={self.message_count}>"
         )
+
+
+def _merged(bags: list[Iterator[pl.DataFrame]]) -> Iterator[pl.DataFrame]:
+    """The rows of ``bags``, each in time order, as one table in time order.
+    Of those at one time, the first bag's come first. Holds a chunk of each."""
+    bags = [_whole_times(bag) for bag in bags]
+    held = {i: chunk for i, bag in enumerate(bags) if (chunk := next(bag, None)) is not None}
+    while held:
+        until = min(chunk["timestamp_ns"][-1] for chunk in held.values())
+        ready = []
+        for i, chunk in list(held.items()):
+            n = int(np.searchsorted(chunk["timestamp_ns"].to_numpy(), until, side="right"))
+            ready.append(chunk[:n])
+            rest = chunk[n:] if n < chunk.height else next(bags[i], None)
+            if rest is None:
+                del held[i]
+            else:
+                held[i] = rest
+        yield concat_chunks(c for c in ready if c.height).sort("timestamp_ns", maintain_order=True)
+
+
+def _whole_times(chunks: Iterable[pl.DataFrame]) -> Iterator[pl.DataFrame]:
+    """``chunks`` cut so that rows at one time are in one chunk."""
+    rest = None
+    for chunk in chunks:
+        if not chunk.height:
+            continue
+        chunk = chunk if rest is None else concat_chunks([rest, chunk])
+        times = chunk["timestamp_ns"].to_numpy()
+        n = int(np.searchsorted(times, times[-1], side="left"))
+        if n:
+            yield chunk[:n]
+        rest = chunk[n:]
+    if rest is not None:
+        yield rest
 
 
 class ConcatenatedBagFrame:
@@ -234,6 +351,47 @@ class ConcatenatedBagFrame:
 
     duration_sec = total_duration_sec  # as BagFrame has it
 
+    def _apart(self, topics: Iterable[str]) -> tuple[np.ndarray, np.ndarray] | None:
+        """For each two bags, by number, whether a row of one shouldn't have a
+        message of the other: they are of different recordings. And the
+        recording of each bag. One that starts where another with one of
+        ``topics`` ends goes on with its recording, and recordings without one
+        in common can be parts of one. None when no two bags are apart."""
+        topics = set(topics)
+        held = [{t.name for t in bf.metadata.topics if t.message_count} & topics for bf in self._bag_frames]
+        recording = list(range(self.n_bags))
+        spans = sorted((m.start_time_ns, m.end_time_ns, i) for i, bf in enumerate(self._bag_frames)
+                       if (m := bf.metadata).message_count)
+        ends: list[tuple[int, int, int]] = []  # of the bags that none goes on from so far, and how long after one can
+        for start, end, i in spans:
+            before = min((e for e in ends if -_LATE_NS <= start - e[0] <= e[2] and held[e[1]] & held[i]),
+                         key=lambda e: abs(start - e[0]), default=None)
+            if before is not None:
+                ends.remove(before)
+                recording[i] = recording[before[1]]
+            interval = (end - start) // max(max(t.message_count for t in self._bag_frames[i].metadata.topics) - 1, 1)
+            ends.append((end, i, min(max(2 * interval, _GOES_ON_NS[0]), _GOES_ON_NS[1])))
+        having: dict[int, set[str]] = defaultdict(set)
+        for i, names in enumerate(held):
+            having[recording[i]] |= names
+        apart = np.array([[a != b and bool(having[a] & having[b]) for b in recording] for a in recording])
+        return (apart, np.array(recording)) if apart.any() else None
+
+    def sync(
+        self, topics: list[str], method: str = "nearest", tolerance_ms: float | None = None, anchor: str | None = None,
+        **options: Any,
+    ) -> pl.DataFrame:
+        """:meth:`BagFrame.sync` over the bags together: the same arguments and
+        columns. The rows come in the order the bags are read.
+
+        Example::
+
+            bf = concatenate_bags(["part1.mcap", "part2.mcap"])
+            df = bf.sync(["/imu/data", "/joint_states"], tolerance_ms=20)
+        """
+        from resurrector.core.sync import synchronize, views_of
+        return synchronize(views_of(self, topics), method, tolerance_ms, anchor, **options)
+
     def undecodable_topics(self, topics: list[str] | None = None) -> list:
         """:meth:`BagFrame.undecodable_topics` over every bag, one entry per topic."""
         found: dict = {}
@@ -295,7 +453,7 @@ def concatenate_bags(
 
     Returns:
         :class:`ConcatenatedBagFrame` — supports ``[topic]`` →
-        :class:`ConcatenatedTopicView`, ``topics``, ``iter_messages``.
+        :class:`ConcatenatedTopicView`, ``topics``, ``iter_messages``, ``sync``.
 
     Raises:
         ValueError: If ``bags`` is empty, ``mode`` is invalid, or there

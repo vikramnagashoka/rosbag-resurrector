@@ -43,6 +43,7 @@ from resurrector.core.exceptions import (
     DamagedBagError,
     DatasetExistsError,
     DecodeFailedError,
+    DecodersStillLoadingError,
     EarlierExportError,
     InvalidDatasetVersionError,
     InvalidTimeWindowError,
@@ -1580,8 +1581,8 @@ async def _core_error_handler(request: Request, exc: ResurrectorError) -> JSONRe
     if isinstance(exc, ImportError):
         missing = _capability_unavailable(exc)
         return JSONResponse(status_code=missing.status_code, content={"detail": missing.detail})
-    return JSONResponse(status_code=413 if isinstance(exc, LargeTopicError) else 422,
-                        content={"detail": _bag_error_text(exc)})
+    status = 413 if isinstance(exc, LargeTopicError) else 503 if isinstance(exc, DecodersStillLoadingError) else 422
+    return JSONResponse(status_code=status, content={"detail": _bag_error_text(exc)})
 
 
 def _bag_error_text(exc: Exception) -> str:
@@ -2733,7 +2734,8 @@ def create_dataset_version_api(
     ``topics`` applies to every bag that gives none of its own;
     ``action_topics`` and ``metadata.task`` are for lerobot and rlds. An
     action topic with data that an action has no place for (a camera, a
-    trajectory) is a 400 of kind ``not_an_action``; ``allow_any_action`` takes it.
+    trajectory) is a 400 of kind ``not_an_action``, with a ``message`` and the
+    same as ``why`` in the words of the form; ``allow_any_action`` takes it.
     ``tolerance_ms`` can be ``"no limit"``. ``sync_config`` needs none of its
     fields: ``{}`` is a sync with the defaults.
 
@@ -2758,6 +2760,7 @@ def create_dataset_version_api(
     bag_refs = [_made_from(BagRef, b, "bag_refs") for b in payload["bag_refs"]]
     sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if "sync_config" in payload else None
     metadata = _made_from(DatasetMetadata, payload.get("metadata", {}), "metadata")
+    export_format = text_field(payload, "export_format", "parquet")
 
     mgr = _get_dataset_manager()
     try:
@@ -2771,7 +2774,7 @@ def create_dataset_version_api(
                     action_topics=payload.get("action_topics"),
                     allow_any_action=_flag(payload, "allow_any_action"),
                     sync_config=sync_cfg,
-                    export_format=text_field(payload, "export_format", "parquet"),
+                    export_format=export_format,
                     downsample_hz=payload.get("downsample_hz"),
                     metadata=metadata,
                 )
@@ -2784,7 +2787,10 @@ def create_dataset_version_api(
         except DatasetExistsError as e:
             raise HTTPException(409, str(e))
         except NotAnActionError as e:  # the form offers to send it again with allow_any_action
-            why = f"""{e.why} {e.way_out('choose "Add it anyway"')}"""
+            labels = {"tolerance_ms": "Tolerance (ms)", "anchor": "Anchor",
+                      "downsample_hz": "Frame rate (fps)" if export_format == "lerobot" else "Downsample (Hz)"}
+            advice = re.sub(rf"(?<![\w/])({'|'.join(labels)})(?![\w/])", lambda name: f'"{labels[name[0]]}"', e.advice)
+            why = " ".join([*e.topics.values(), advice, e.way_out('choose "Add it anyway"')])
             raise HTTPException(400, {"kind": "not_an_action", "message": str(e), "why": why})
         except (TypeError, ValueError) as e:  # a tolerance below 0, a bag that can't be read
             raise HTTPException(400, str(e))
@@ -2835,8 +2841,8 @@ def export_dataset_version_api(
     503 (``capability_unavailable``) when the version's format needs an
     extra that isn't installed; and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the format can't store some columns,
-    with a hint naming the format that would keep them
-    (``ExportError.suggested_formats``), since a version's format is fixed.
+    with a hint on how to get Parquet when that would keep them
+    (``ExportError.suggests_parquet``), since a version's format is fixed.
     """
     payload = fields(payload, "output_dir", "overwrite")
     output_dir = _output_folder(text_field(payload, "output_dir", "./datasets"))
@@ -2871,12 +2877,10 @@ def export_dataset_version_api(
             raise _capability_unavailable(e)
         except ExportError as e:
             message = str(e)
-            if e.suggested_formats:
+            if e.suggests_parquet:
                 # The version pins the format; this route can't change it.
-                from resurrector.core.dataset import version_format_hint
-                message += "\n" + version_format_hint(
-                    name, e.suggested_formats, program=_cli_command(), quote=_shell_arg,
-                )
+                from resurrector.core.dataset import parquet_version_hint
+                message += "\n" + parquet_version_hint(name, program=_cli_command(), quote=_shell_arg)
             raise HTTPException(422, _export_error_detail(e, message))
         except ResurrectorError:
             raise  # says what's wrong itself, see _core_error_handler

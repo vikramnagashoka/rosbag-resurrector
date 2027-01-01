@@ -34,10 +34,8 @@ from resurrector.core.dataset import (
     BagRef,
     DatasetManager,
     parquet_version_hint,
-    version_format_hint,
 )
 from resurrector.core.export import (
-    FAILURE_LATE_COLUMN,
     FAILURE_UNSTORABLE,
     ExportColumnFailure,
     ExportError,
@@ -47,20 +45,12 @@ from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
 from resurrector.ingest.scanner import scan_path
 
-# What the real CSV writer reports for a column first seen in a later chunk.
-LATE_COLUMN_REASON = (
-    "first appears at row 50000, after the CSV header took its columns "
-    "from the first chunk, so it is not in the file"
-)
+# What the real CSV writer reports for a column with a type it has no text for.
+CSV_REASON = "List(Float64) values from row 0 on can't be written to a CSV file, which holds numbers and text"
 CSV_FAILURES = [
-    ExportColumnFailure(column=c, error_type="ValueError", message=LATE_COLUMN_REASON,
-                        kind=FAILURE_LATE_COLUMN)
-    for c in ("position.6", "velocity.6")
+    ExportColumnFailure(column=c, error_type="TypeError", message=CSV_REASON, kind=FAILURE_UNSTORABLE)
+    for c in ("intensities", "ranges")
 ]
-HDF5_ZARR_ADVICE = (
-    "To keep a column that first appears after the first chunk, export to "
-    "HDF5 or Zarr, which fill the rows before it with missing values."
-)
 H5_FAILURES = [
     ExportColumnFailure(
         column="points", error_type="TypeError",
@@ -116,7 +106,7 @@ def failing_writer(monkeypatch):
     paths: list[Path] = []
 
     def install(fmt: str) -> list[Path]:
-        def failing(chunks, output_path, name):
+        def failing(chunks, output_path, name, *_):
             for _ in chunks:  # consume the stream like a real writer
                 pass
             filepath = output_path / f"{name}.{EXT[fmt]}"
@@ -145,27 +135,25 @@ class TestMessage:
     def test_csv_message_word_for_word(self):
         """Would catch: the message listing only column names, so the user
         never learns why a column failed or that those columns aren't in
-        the file; or suggesting Parquet for a CSV failure Parquet doesn't
-        fix."""
+        the file."""
         out = Path(
             "/data/exports/pick_and_place_session_2026_10_08_with_the_new_"
-            "gripper_calibration_and_long_arm/joint_states.csv"
+            "gripper_calibration_and_long_arm/scan.csv"
         )
         err = ExportError(list(CSV_FAILURES), out)
         _assert_explains(str(err), out, CSV_FAILURES)
-        assert not err.suggests_parquet
+        assert err.suggests_parquet
         # Word for word, since the dashboard's tests render a copy of it
         # (EXPORT_COLUMN_FAILURES_MESSAGE in dashboard/app/src/
         # exportPresetFixtures.ts).
         assert str(err) == (
             f"2 column(s) could not be written to {out}:\n"
-            f"  - position.6: ValueError: {LATE_COLUMN_REASON}\n"
-            f"  - velocity.6: ValueError: {LATE_COLUMN_REASON}\n"
+            f"  - intensities: TypeError: {CSV_REASON}\n"
+            f"  - ranges: TypeError: {CSV_REASON}\n"
             "These columns are not in that file; every other column is complete. "
             "The export stopped there, so any later topics, splits or bags were "
-            f"not exported. {HDF5_ZARR_ADVICE}"
+            f"not exported. {PARQUET_ADVICE}"
         )
-        assert err.suggested_formats == ["hdf5", "zarr"]
         # Public attributes keep their shape.
         assert err.failures == CSV_FAILURES
         assert err.output == out
@@ -184,35 +172,40 @@ class TestMessage:
         assert str(err).endswith(PARQUET_ADVICE) is suggests
         _assert_explains(str(err), out, H5_FAILURES)
 
-    def test_dataset_hint_names_the_suggested_formats_and_quotes_the_name(self):
-        """Would catch: a hint that only knows Parquet (a late CSV/Parquet
-        column needs HDF5 or Zarr), or one that pastes a dataset name with
-        a space into the command unquoted, so running it fails with
-        "Got unexpected extra argument(s)"."""
-        assert version_format_hint("pick place", ["hdf5", "zarr"]) == (
-            "A dataset version's format is set when the version is added. To get "
-            "HDF5 or Zarr, add a version with the same bags and settings and "
-            "-f hdf5 or -f zarr, then export that version: resurrector dataset "
-            "add-version 'pick place' <new-version> -b <bag> ... -f hdf5"
-        )
+    def test_the_csv_reason_is_the_writers_own(self, tmp_dir):
+        """Would catch: this file, and the dashboard's copy, showing a
+        reason that no export gives."""
+        import polars as pl
+
+        chunk = pl.DataFrame({"timestamp_ns": [0], "intensities": [[0.5]], "ranges": [[1.5, 2.5]]})
+        with pytest.raises(ExportError) as e:
+            export_mod._stream_csv(iter([chunk]), tmp_dir, "scan")
+        assert e.value.failures == CSV_FAILURES
+
+    def test_dataset_hint_quotes_the_name(self):
+        """Would catch: a dataset name with a space pasted into the command
+        unquoted, so running it fails with "Got unexpected extra
+        argument(s)"."""
+        assert parquet_version_hint("pick place").endswith(
+            "resurrector dataset add-version 'pick place' <new-version> -b <bag> ... -f parquet")
 
     def test_dataset_hint_for_a_name_starting_with_a_dash(self):
         """Would catch: ``add-version -runs ...``, which the CLI reads as
         option -r ("No such option: -r")."""
-        hint = version_format_hint("-runs", ["hdf5", "zarr"])
+        hint = parquet_version_hint("-runs")
         assert hint.endswith(
-            "resurrector dataset add-version -b <bag> ... -f hdf5 -- -runs <new-version>"
+            "resurrector dataset add-version -b <bag> ... -f parquet -- -runs <new-version>"
         )
 
     @pytest.mark.parametrize(("name", "tail"), [
-        ("pick place", "P dataset add-version <pick place> <new-version> -b <bag> ... -f hdf5"),
-        ("-runs", "P dataset add-version -b <bag> ... -f hdf5 -- <-runs> <new-version>"),
+        ("pick place", "P dataset add-version <pick place> <new-version> -b <bag> ... -f parquet"),
+        ("-runs", "P dataset add-version -b <bag> ... -f parquet -- <-runs> <new-version>"),
     ], ids=["plain", "dash"])
     def test_dataset_hint_takes_the_program_and_quoting(self, name, tail):
         """Would catch: either command form keeping a bare `resurrector` or
         POSIX quoting when the dashboard passes this install's full path
         and its shell's quoting (PowerShell on Windows)."""
-        hint = version_format_hint(name, ["hdf5", "zarr"], program="P", quote=lambda s: f"<{s}>")
+        hint = parquet_version_hint(name, program="P", quote=lambda s: f"<{s}>")
         assert hint.endswith(f"then export that version: {tail}")
 
     def test_dataset_parquet_hint_word_for_word(self):
@@ -280,7 +273,7 @@ class TestCli:
         existing output, a missing optional dependency) still printing to
         stdout, where ``2>`` misses it and a pipeline reads it as data."""
         if writer_error is not None:
-            def failing(chunks, output_path, name):
+            def failing(chunks, output_path, name, *_):
                 raise writer_error
             monkeypatch.setattr(export_mod, "_stream_csv", failing)
         result = CliRunner().invoke(
@@ -310,10 +303,8 @@ class TestCli:
         assert isinstance(result.exception, SystemExit), repr(result.exception)
         assert result.stdout == ""
         _assert_explains(result.stderr, written[0], CSV_FAILURES)
-        # Parquet can't add a late column either; HDF5 or Zarr can, and only
-        # a new version switches the format.
-        assert "-f parquet" not in _flat(result.output)
-        assert version_format_hint("pick-place", ["hdf5", "zarr"]) in _flat(result.stderr)
+        # Only a new version switches the format.
+        assert parquet_version_hint("pick-place") in _flat(result.stderr)
 
     @pytest.mark.parametrize("error", ["shape", "format", "exists"])
     def test_dataset_export_frame_and_target_errors_in_one_line(self, bag, tmp_dir, monkeypatch, error):
@@ -441,15 +432,15 @@ class TestCliProcess:
                 import resurrector.core.export as export_mod
                 from resurrector.core.export import ExportColumnFailure, ExportError
 
-                def failing(chunks, output_path, name):
+                def failing(chunks, output_path, name, *_):
                     for _ in chunks:
                         pass
                     path = output_path / f"{{name}}.csv"
                     path.touch()
                     raise ExportError(
-                        [ExportColumnFailure(c, "ValueError", {LATE_COLUMN_REASON!r},
-                                             kind={FAILURE_LATE_COLUMN!r})
-                         for c in ("position.6", "velocity.6")],
+                        [ExportColumnFailure(c, "TypeError", {CSV_REASON!r},
+                                             kind={FAILURE_UNSTORABLE!r})
+                         for c in ("intensities", "ranges")],
                         path,
                     )
 
@@ -608,11 +599,11 @@ class TestApi:
             json={"output_dir": str(tmp_dir / "ds")},
         )
         message = _assert_structured_422(r, written, CSV_FAILURES)
-        # A late CSV column is kept by HDF5 or Zarr, which only a new
-        # version can switch to. The command names this install.
+        # Parquet keeps the column, which only a new version can switch
+        # to. The command names this install.
         assert message == (
             f"{ExportError(list(CSV_FAILURES), written[0])}\n"
-            f"{version_format_hint('pick-place', ['hdf5', 'zarr'], **_dashboard_cli(client))}"
+            f"{parquet_version_hint('pick-place', **_dashboard_cli(client))}"
         )
 
     def test_dataset_export_says_how_to_get_parquet(self, api, bag, tmp_dir, failing_writer):
@@ -629,7 +620,7 @@ class TestApi:
         # The hint `resurrector dataset export` prints, naming this install.
         assert message == (
             f"{ExportError(list(H5_FAILURES), written[0])}\n"
-            f"{version_format_hint('pick-place', ['parquet'], **_dashboard_cli(client))}"
+            f"{parquet_version_hint('pick-place', **_dashboard_cli(client))}"
         )
 
     def test_dataset_export_frame_error_returns_400(self, api, bag, tmp_dir, monkeypatch):

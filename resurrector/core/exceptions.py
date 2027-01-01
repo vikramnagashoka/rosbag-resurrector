@@ -372,19 +372,23 @@ class EpisodeTooLargeError(ResurrectorError, ValueError):
 class NotAnActionError(ResurrectorError, ValueError):
     """An action topic of a LeRobot or RLDS dataset with data that an action
     has no place for (pixels, points, a trajectory), so that the action would
-    be what else is in the message, or nothing.
+    be what else is in the message, or nothing. Also one without a message, or
+    a value, where the dataset has rows.
 
     ``topics`` is ``{topic: what's wrong with it}`` and ``why`` all of that,
     without the way out. ``nothing_left`` is whether none of them has
     anything for the action. ``option`` exports them all the same.
+    ``advice`` is what to do about it, by default to choose another topic.
     """
 
-    def __init__(self, topics: Mapping[str, str], option: str, nothing_left: bool = False):
+    def __init__(self, topics: Mapping[str, str], option: str, nothing_left: bool = False, advice: str = (
+            "The action should be the command the robot was given, such as joint targets or a velocity: choose a topic that has it "
+            "as single numbers.")):
         self.topics = dict(topics)
         self.option = option
         self.nothing_left = nothing_left
-        self.why = " ".join([*self.topics.values(), "The action should be the command the robot was given, such as joint "
-                             "targets or a velocity: choose a topic that has it as single numbers."])
+        self.advice = advice
+        self.why = " ".join([*self.topics.values(), advice])
         super().__init__(f"{self.why} {self.way_out(f'use {option}')}")
 
     def way_out(self, how: str) -> str:
@@ -458,6 +462,18 @@ def anchor_problem(t: UndecodableTopic) -> str:
     """Why a sync can't take the topic ``t`` as its anchor."""
     return (f"The anchor {t.topic} can't be decoded ({t.message_type}: {t.reason}), so it can't set the rows of "
             f"the synced table.")
+
+
+class DecodersStillLoadingError(ResurrectorError):
+    """A thread waited for the decoder files of ``variable``, which another
+    one has been loading for ``seconds``. Reading without them could give other
+    fields than the user's decoder does."""
+
+    def __init__(self, variable: str, seconds: float):
+        super().__init__(
+            f"The decoder files in {variable} have been loading for {seconds:g} seconds, so nothing was read. Try again when "
+            f"they are done. A file that reads a recording in threads of its own never is: read it in the file's own thread, "
+            f"or outside the file.")
 
 
 class UndecodableTopicError(ResurrectorError, ValueError):
@@ -592,13 +608,14 @@ class SyncSchemaDriftError(ResurrectorError):
     streaming sync.
 
     The streaming engine fixes every output column's dtype from the
-    topic's first 50,000 messages (so each output chunk fits one writer).
-    Later values that dtype can't hold (values after nothing but nulls,
-    floats after ints in an integer column, ...) would otherwise fail
-    inside polars or be silently truncated.
+    topic's first 50,000 messages. Later values that dtype can't hold would
+    otherwise fail inside polars or be silently truncated: text beside
+    numbers, and in ``iter_synchronize()``, whose chunks all have the same
+    columns, also floats after ints in an integer column, or values after
+    nothing but nulls.
     """
 
-    def __init__(self, topic_name: str, column: str, expected: str, got: str):
+    def __init__(self, topic_name: str, column: str, expected: str, got: str, addable: bool = False):
         self.topic_name = topic_name
         self.column = column
         self.expected = expected
@@ -608,8 +625,9 @@ class SyncSchemaDriftError(ResurrectorError):
             f"{expected} at first, {got} later. The streaming sync "
             f"engine fixes each column's dtype from the topic's first messages "
             f"and can't hold these values. Leave {topic_name!r} out of the "
-            f"sync, or, in Python, pass engine='eager' to bf.sync() if the "
-            f"topics fit in memory (it unifies dtypes across the whole topic)."
+            f"sync, or, in Python, pass "
+            + ("late_columns='add' to iter_synchronize(): the column then gets a wider dtype from that chunk on." if addable else
+               "engine='eager' to bf.sync() if the topics fit in memory (it unifies dtypes across the whole topic).")
         )
 
 

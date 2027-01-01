@@ -150,6 +150,35 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
     await waitFor(() => expect(onClose).toHaveBeenCalled())
     expect(onAdd).toHaveBeenLastCalledWith({ ...onAdd.mock.calls[1][0], version: '2', allow_any_action: true })
   })
+
+  it('a refused action is about every setting that decides the rows', async () => {
+    // Would catch: "change the tolerance", and that sentence still there with another tolerance.
+    const onAdd = vi.fn().mockResolvedValue({ message: 'no step has it', notAnAction: true })
+    render(<NewVersion classic={classic} dataset="pick" taken={[]} onAdd={onAdd} onClose={() => {}} />)
+    fireEvent.click(await screen.findByText('a.mcap'))
+    fireEvent.change(screen.getByLabelText('Format'), { target: { value: 'rlds' } })
+    fireEvent.click(within(await screen.findByRole('group', { name: 'Action topics' })).getByLabelText('/joints'))
+    const change = (label: string | RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } })
+    const topics = within(screen.getByRole('group', { name: 'Topics' }))
+    change('Synchronize topics', 'nearest')
+    const changes: [string, () => void][] = [
+      ['tolerance', () => change(/^Tolerance/, '200')],
+      ['no tolerance at all', () => change(/^Tolerance/, 'x')],
+      ['method', () => { change(/^Tolerance/, ''); change('Synchronize topics', 'interpolate') }],
+      ['anchor', () => change(/^Anchor/, '/tf')],
+      ['rate', () => change('Downsample (Hz)', '10')],
+      ['topics', () => fireEvent.click(topics.getByLabelText('/tf'))],
+    ]
+    for (const [name, make] of changes) {
+      fireEvent.click(add())
+      expect(await screen.findByText('no step has it'), name).toBeInTheDocument()
+      change(/^Task/, `${name}, please`)   // it isn't about this one
+      expect(screen.queryByText('no step has it'), name).toBeInTheDocument()
+      make()
+      expect(screen.queryByText('no step has it'), name).toBeNull()
+      if (name === 'no tolerance at all') change(/^Tolerance/, '300')
+    }
+  })
 })
 
 it('a version reads as one line', () => {

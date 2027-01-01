@@ -158,8 +158,12 @@ def output_folder(
 
     A ``KeyboardInterrupt`` that came once the files were in place has their
     folder as its ``finished``.
+
+    The block is one export: what is warned of once for all its splits and
+    bags (``topic_names.say_once``) is warned of again by the next.
     """
     from resurrector.core.export import ExportError
+    from resurrector.core.topic_names import say_once
 
     output = user_path(output)
     if output.exists() and not output.is_dir():
@@ -187,7 +191,7 @@ def output_folder(
 
     with hidden_folder(output, output) as hidden:
         try:
-            with hidden.signals.passing():
+            with say_once(), hidden.signals.passing():
                 yield hidden.new
         except ExportError as e:
             if place(replacing=False):

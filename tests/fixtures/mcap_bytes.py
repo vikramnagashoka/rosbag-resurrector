@@ -40,16 +40,19 @@ def write(
     summary_crc: bool = True, empty_times: tuple[int, int] = (0, 0),
     index_times: Callable = lambda i, *times: times, header_times: Callable = lambda i, *times: times,
     ends: Callable = lambda *times: times, change: Callable = lambda i, records, at: None, padding: bytes = b"",
+    latched: tuple[str, ...] = (),
 ) -> Places:
     """Points whose x counts up over the file, at each ``(topic, log time)`` of ``chunks``; the
     first chunk holds the definitions, also when it has no messages. ``index_times`` and
     ``header_times`` give the times to write for chunk i from the real ones, ``ends`` the
     recording's. ``change(i, records, at)`` damages the records of a chunk in place, whose
-    messages start at the offsets ``at``, after its index was made. ``padding``: more records, after them."""
+    messages start at the offsets ``at``, after its index was made. ``padding``: more records, after them.
+    ``latched``: topics whose channel says so."""
     out, places, entries, times, counts, n = bytearray(MAGIC), Places(), [], [], {}, 0
     out += record(1, text("ros2") + text("test"))
     definitions = record(3, struct.pack("<H", 1) + text("geometry_msgs/msg/Point") + text("ros2msg") + text(POINT))
-    definitions += b"".join(record(4, struct.pack("<HH", k, 1) + text(topic) + text("cdr") + text(b""))
+    definitions += b"".join(record(4, struct.pack("<HH", k, 1) + text(topic) + text("cdr") + text(
+                                text("latching") + text("1") if topic in latched else b""))
                             for k, topic in enumerate(topics, 1))
     for i, messages in enumerate(chunks):
         records, at = bytearray(definitions if i == 0 else b""), {}

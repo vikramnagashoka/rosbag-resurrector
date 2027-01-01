@@ -18,7 +18,7 @@ from collections import OrderedDict
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 import numpy as np
 import polars as pl
@@ -31,11 +31,11 @@ from resurrector.core.exceptions import (
 from resurrector.core.part import naming, part_logger
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.topic_names import comma_note, topic_list
+from resurrector.core.topic_names import comma_note, said_here, topic_list
 from resurrector.core.units import FOREVER_NS, ms_to_ns, read_limit, sec_to_ns, whole_number
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
-    _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
+    _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking, registered_decoder,
 )
 from resurrector.ingest.health_check import (
     MISSING_FILE_ADVICE, BagHealthReport, HealthChecker, HealthConfig, HealthIssue, Severity,
@@ -73,6 +73,12 @@ def share_warnings(view: "TopicView", others: "list[TopicView]") -> None:
     """Take the fields ``view`` warned about as said for ``others`` too."""
     named = {key[2:] for key in _WARNED_LEFT_OUT if key[:2] == (str(view._bag_path), view.name)}
     _WARNED_LEFT_OUT.update((str(v._bag_path), v.name, *field) for v in others for field in named)
+
+
+def left_out_together(views: "Iterable[TopicView]", scan: bool) -> LeftOut:
+    """What the tables of ``views`` of one topic, in different bags, leave out.
+    ``scan`` as in :meth:`TopicView.left_out_fields`."""
+    return LeftOut.of(view._find_left_out(scan) for view in views)
 
 
 class IpcCache:
@@ -168,6 +174,8 @@ class TopicView:
         for chunk in imu.iter_chunks(chunk_size=10_000): # bounded-memory
             print(chunk.shape)
     """
+
+    _in_time_order = True  # a bag is read in the order of its log times
 
     def __init__(
         self,
@@ -273,7 +281,7 @@ class TopicView:
     def _left_out_key(self) -> tuple:
         st = self._bag_path.stat()
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, self._topic_name,
-                self._start_time_ns, self._end_time_ns, _DECODER_REGISTRY.get(self.message_type))
+                self._start_time_ns, self._end_time_ns, registered_decoder(self.message_type))
 
     def _find_left_out(self, scan: bool) -> LeftOut:
         key = self._left_out_key()
@@ -448,7 +456,28 @@ class TopicView:
             with peeking():  # what fails to decode before the page isn't on it
                 next(itertools.islice(rows, offset, offset), None)
             page = [row for _, row in itertools.islice(rows, limit)]
-        return _rows_to_frame(page) if page else pl.DataFrame(schema={"timestamp_ns": pl.Int64})
+        return self._table(page) if page else pl.DataFrame(schema={"timestamp_ns": pl.Int64})
+
+    def _table(self, rows: list[dict[str, Any]]) -> pl.DataFrame:
+        """``rows`` as a table. A decoder of the user's own can give objects
+        that no column type holds, such as a UUID or an Enum. polars keeps
+        them as Python objects, which Arrow and Parquet write as addresses in
+        memory and no other file takes, so the table has their text."""
+        df = _rows_to_frame(rows)
+        said = said_here()
+        said = _WARNED_LEFT_OUT if said is None else said
+        for col in [c for c, dtype in df.schema.items() if dtype == pl.Object]:
+            values = df[col].to_list()
+            kind = type(next(v for v in values if v is not None)).__name__
+            df = df.with_columns(pl.Series(col, [None if v is None else str(v) for v in values], dtype=pl.String))
+            key = (self.message_type, col, kind)
+            if key not in said and not _PEEKING.get():
+                said.add(key)
+                with naming():  # no bag: it's the topic's decoder
+                    logger.warning("%s: %s holds %s objects, which a table has no type for, so it has their text. To have "
+                                   "something else, return numbers or text from the decoder of %s.",
+                                   self._topic_name, col, kind, self.message_type)
+        return df
 
     def _iter_chunks(self, parser: MCAPParser, chunk_size: int) -> Iterator[pl.DataFrame]:
         # Rows come straight from the parser: the same rows as flattening
@@ -465,7 +494,7 @@ class TopicView:
         def frame() -> pl.DataFrame:
             nonlocal buffer
             found.last_ns = buffer[-1]["timestamp_ns"]
-            df = _rows_to_frame(buffer)
+            df = self._table(buffer)
             found.columns.update(c for c in df.columns if c.endswith(".0"))
             buffer = []
             return df
@@ -1189,7 +1218,8 @@ class BagFrame:
             from eager, are in the :mod:`resurrector.core.sync` docstring.
             A topic with no messages in the range is named in a warning;
             its columns stay, without values, when the bag has messages
-            of it elsewhere.
+            of it elsewhere. So is one that no row has a value of, or
+            under 1% of them, with why.
 
         Raises:
             SyncOutOfOrderError, SyncBufferExceededError,
@@ -1322,7 +1352,8 @@ class BagFrame:
                 written.
             NotAnActionError: One of the ``action_topics`` has data that an
                 action has no place for: a camera, a point cloud, a
-                trajectory, bytes, or only text in ``lerobot`` (also a
+                trajectory, bytes, or only text in ``lerobot``; or none has
+                a value where the dataset has rows (also a
                 ``ValueError``); nothing is written.
             EpisodeTooLargeError: ``rlds`` of more data than one 2 GB
                 record holds; nothing is written.
@@ -1598,6 +1629,14 @@ def _in_the_files_around(path: Path, topics: list[TopicInfo]) -> tuple[dict[str,
                 here.update({t.name: parser for t in topics
                              if t.name not in here and t.name in infos and infos[t.name].message_count})
     return found
+
+
+def message_span(view: TopicView) -> tuple[int, int | None, int | None]:
+    """How many messages a topic has in its view's time range, and the times of the first and the last."""
+    info = view._info
+    if info.message_count and (info.first_time_ns is None or info.last_time_ns is None):
+        info = _count_window(parse_bag(view._bag_path), [info], view._start_time_ns, view._end_time_ns)[info.name]
+    return info.message_count, info.first_time_ns, info.last_time_ns
 
 
 def _count_window(

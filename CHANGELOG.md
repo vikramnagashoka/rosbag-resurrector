@@ -138,6 +138,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   Without `-o` at a terminal, a second recording goes to
   `./export-<bag name>`. The folder holds a hidden
   `.resurrector-export.json` that lists what was written.
+- **`ExportError`**: no column fails for appearing late, so
+  `FAILURE_LATE_COLUMN` and `ExportColumnFailure.array_storable` are gone.
+  `ExportColumnFailure.in_file` says whether the file has the column, without
+  its later values.
 - **`publish`** stops when the folder has a `README.md` you wrote, or a card
   you edited, where the dataset card goes. Rename it, and it is uploaded
   beside the card. A `README.md` that 0.9.0 wrote is kept as
@@ -289,16 +293,39 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   same fields and types.
 - A sync without a limit says how many rows show a topic's value from after
   its last message or before its first, and how old it is.
+- A sync names a topic that no row has a value of, or under 1% of them, or that
+  has no column, and says why: its first message comes 3 s after the last row,
+  say. So do synced exports, splits, dataset versions, the dashboard and the
+  agent tools.
+- Parquet and CSV exports, and the agent's `sync_topics`, have the fields that
+  first appear after a topic's first 50,000 messages, as the other formats do.
+- A column that CSV has no text for, a list say, is named with the format that
+  takes it.
+- The dashboard and the agent tools show every note about a field that is in a
+  table: one that has its text because no column type fits it, or a Zarr array
+  under another name.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation. An action topic with data that an action has no
-  place for (a camera, a point cloud, a trajectory, a CAN frame), or without a
-  message, is refused with the reason; `--allow-any-action` exports it anyway.
+  place for (a camera, a point cloud, a trajectory, a CAN frame) is refused
+  with the reason, and so are actions without a value in any frame or step of
+  the dataset, with what would give them one. `--allow-any-action` exports
+  them anyway. An RLDS export names a split, bag or action topic without a
+  value.
 - A LeRobot dataset skips a bag with no messages and names it, and names the
   fields with NaN or infinity in them.
 - LeRobot export and splits by time don't take the result of
   `concatenate_bags`, and say what to use.
 - NumPy export of `concatenate_bags` with `downsample_hz` works.
+- `concatenate_bags` can be synced, with `.sync()` as one bag can: by time
+  across the bags, in any order and at any size, with the rows in the order the
+  bags are read. Where a row of one recording has a value of another, a warning
+  counts the rows. A lower rate works in any order too, exports name the fields
+  that have no column, and a field that is a whole number in one bag and a
+  fraction in the other keeps both.
+- A decoder of your own can give objects such as a UUID or an Enum: tables and
+  every export have their text, with a warning. A field that it leaves null in
+  the first 50,000 rows keeps its later values in Parquet.
 - `export_lerobot` makes a camera that is only in `action_topics` an
   observation, as every other way to export does.
 - LeRobot lists text fields and topics without numbers as left out, and
@@ -361,6 +388,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   use `std_msgs/Header` or the plain `geometry_msgs` types: Resurrector has
   those definitions. For any other type, the message names the package to
   add.
+- A Python decoder file in `RESURRECTOR_DECODERS` decodes every type it
+  registers, before the bag's own definition, in all commands, Python and the
+  dashboard. It comes before a `.msg` file; of two alike, what `--decoders`
+  names comes before the variable.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. `scan` indexes one
