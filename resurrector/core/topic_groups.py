@@ -54,10 +54,19 @@ class TopicGroup:
 def _pattern_regex(pattern: str) -> re.Pattern:
     """``pattern`` as whole words of a topic name, in any case: "/hand" is in
     /hand, /left/hand_state, /hand2, /HANDS and /handLeft, not in /handheld_cam
-    or /HANDHELD_CAM."""
-    before = "(?<![A-Za-z0-9])" if pattern[:1].isalnum() else ""
-    # A capital starts a new word after a small letter (/cameraFront), or with one behind it (/IMUData).
-    after = "(?i:s)?(?![a-z]|(?<=[A-Z])[A-Z](?![a-z]))" if pattern[-1:].isalpha() else ""
+    or /HANDHELD_CAM.
+
+    Letters and digits are words apart. A capital starts a word after a small
+    letter (/cameraFront) or with one behind it (/IMUData)."""
+    before = after = ""
+    if pattern[:1].isalpha():
+        before = "(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z]))"
+    elif pattern[:1].isdigit():
+        before = "(?<![0-9])"
+    if pattern[-1:].isalpha():
+        after = "(?i:s)?(?![a-z]|(?<=[A-Z])[A-Z](?![a-z]))"
+    elif pattern[-1:].isdigit():
+        after = "(?![0-9])"
     return re.compile(f"{before}(?i:{re.escape(pattern)}){after}")
 
 
@@ -80,7 +89,9 @@ def classify_topics(
             yours; a group named like a built-in one replaces it. A pattern
             matches whole words of a name in any case: ``"/my_sensor"``
             matches ``/my_sensor/imu`` and ``/robot/my_sensor_2``, not
-            ``/my_sensorhub``.
+            ``/my_sensorhub``, and ``"wrist"`` matches ``/frontWrist``. A
+            name in capitals needs a ``_`` or ``/`` between its words:
+            ``"/imu"`` matches ``/IMU_RAW`` and not ``/IMURAW``.
 
     Returns:
         List of TopicGroups, custom ones first. Topics not matching any

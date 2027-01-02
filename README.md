@@ -765,7 +765,7 @@ groups = classify_topics(bf.topic_names, custom_patterns={
 })
 ```
 
-A pattern matches whole words of a topic name: `/my_sensor` matches `/my_sensor/imu` and `/robot/my_sensor_2`, not `/my_sensorhub`.
+A pattern matches whole words of a topic name, in small letters or capitals: `/my_sensor` matches `/my_sensor/imu` and `/robot/my_sensor_2`, not `/my_sensorhub`, and `/uav1` doesn't match `/uav10`. Without a slash it matches a word anywhere: `wrist` matches `/front_wrist` and `/frontWrist`. A name in capitals needs a `_` or `/` between its words: `/imu` matches `/IMU_RAW`, not `/IMURAW`.
 
 ### ML-Ready Export
 

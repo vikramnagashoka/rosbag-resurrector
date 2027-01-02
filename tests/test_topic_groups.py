@@ -114,6 +114,7 @@ class TestGetTopicGroup:
     @pytest.mark.parametrize("topic, group", [
         # Would have caught: /HAND found inside /HANDHELD_CAM, /TF inside /TFSTATIC (#62).
         ("/HANDHELD_CAM", "Other"), ("/TFSTATIC", "Other"), ("/CLOCKWISE", "Other"), ("/HANDSFREE", "Other"),
+        ("/handss", "Other"), ("/IMURAW", "Other"), ("/IMU_RAW", "State"),
         ("/HANDS", "Control"), ("/HANDS_LEFT", "Control"), ("/HAND2", "Control"), ("/TF_STATIC", "Transforms"),
         ("/IMU", "State"), ("/IMUs", "State"), ("/IMUData", "State"), ("/HANDStatus", "Control"),
         ("/cameraRGB", "Perception"), ("/cameraA", "Perception"), ("/handsFree", "Control"),
@@ -123,14 +124,23 @@ class TestGetTopicGroup:
 
     @pytest.mark.parametrize("pattern", [p for patterns in DEFAULT_GROUP_PATTERNS.values() for p in patterns])
     def test_a_name_in_capitals_has_the_group_of_the_same_name_in_small_letters(self, pattern):
-        for end in ("", "s", "x", "ss", "held", "sup", "2", "2x", "_x", "s_x", "/x"):
+        for end in ("", "s", "x", "ss", "held", "sup", "2", "2x", "x2", "_x", "s_x", "x_1", "/x"):
             assert get_topic_group((pattern + end).upper()) == get_topic_group(pattern + end), pattern + end
         for end in ("Front", "Status", "F"):
             assert get_topic_group(pattern + end) == get_topic_group(pattern), pattern + end
         assert get_topic_group(pattern.upper() + "Front") == get_topic_group(pattern)
 
-    def test_a_pattern_without_a_slash_matches_a_word_anywhere(self):
-        assert get_topic_group("/front_wrist/x", {"Arm": ["wrist"]}) == "Arm"
-        assert get_topic_group("/wristwatch", {"Arm": ["wrist"]}) == "Other"
-        assert get_topic_group("/FRONT_WRIST/x", {"Arm": ["wrist"]}) == "Arm"
-        assert get_topic_group("/WRISTWATCH", {"Arm": ["wrist"]}) == "Other"
+    @pytest.mark.parametrize("pattern, yes, no", [
+        ("wrist", ["/wrist", "/front_wrist/x", "/FRONT_WRIST", "/frontWrist", "/FrontWrist", "/IMUWrist", "/wristFront",
+                   "/cam2wrist", "/wrists"],
+         ["/wristwatch", "/WRISTWATCH", "/mywrist", "/MYWRIST", "/MYWRISTs"]),
+        ("imu", ["/leftIMU", "/left_imu", "/px4imu"], ["/LEFTIMU", "/leftimu", "/simulator", "/SIMULATOR"]),
+        # Would have caught: every topic of drone 10 in the group of drone 1.
+        ("/uav1", ["/uav1", "/uav1/imu", "/UAV1/IMU", "/uav1_imu", "/uav1a", "/uav1s"], ["/uav10/imu", "/uav12", "/UAV10"]),
+        ("2d", ["/2d", "/scan_2d", "/scan2d", "/SCAN2D", "/scan2D/x"], ["/12d", "/2dx"]),
+        ("/arm_", ["/arm_left", "/ARM_LEFT"], ["/arm", "/armLeft"]),
+        ("/a.b", ["/a.b"], ["/a/b", "/axb"]),
+    ])
+    def test_a_pattern_of_your_own_matches_whole_words(self, pattern, yes, no):
+        assert {t: get_topic_group(t, {"Mine": [pattern]}) == "Mine" for t in yes + no} == {
+            **dict.fromkeys(yes, True), **dict.fromkeys(no, False)}
