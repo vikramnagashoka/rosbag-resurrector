@@ -6,7 +6,7 @@ Each release has a **What's New** one-liner summary followed by feature lists gr
 
 ---
 
-## [0.10.0] — 2027-01-01
+## [0.10.0] — 2027-01-02
 
 ### What's new
 
@@ -516,9 +516,12 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   take `--ignore-topic`. Over many bags they say which one they are at.
   `qc` reports true overlaps and gaps when one bag lies inside another.
   Issues in `health --json` have `start_sec` and `end_sec`, errors first.
-- `explain` and `report` say when a topic starts, stops or goes silent, and
-  when a gap happened.
+- `report`, like Explain in the dashboard, says when a topic starts, stops or
+  goes silent, and when a gap happened.
 - Paths and commands to copy print on one line.
+- Topic groups match whole words, in small letters or capitals: `/hand` and
+  `/HANDS` are Control, `/handheld_cam` and `/HANDHELD_CAM` are Other. Thanks
+  to muhammadrauf786 for the report and the fix (#64).
 - `info` and `quicklook` take `--decoders`. `diff` lists the topics that
   changed. `demo -o` takes a folder too.
 - `demo -o`, `bridge --record` and MCAP trims ask for a name that ends in
@@ -606,10 +609,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 
 ### Test counts
 
-- Python 3.14 on macOS ran 11,612 passing tests with 179 skips. Python 3.12
+- Python 3.14 on macOS ran 11,737 passing tests with 179 skips. Python 3.12
   with the LeRobot, RLDS and Zarr extras covered 148 of those skips and the
   71 memory checks.
-- The dashboard passed 550 unit tests and 253 browser tests. One browser
+- The dashboard passed 551 unit tests and 254 browser tests. One browser
   screenshot check was skipped.
 
 ## [0.9.0] — 2026-11-25

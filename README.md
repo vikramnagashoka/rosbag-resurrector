@@ -117,7 +117,7 @@ Resurrector gives a coding agent (Claude Code, Codex, Cursor, VS Code Copilot) t
 
 ### Add one workflow to an existing project
 
-From the project folder, with this checkout installed in an active virtual environment (`python -m pip install /path/to/checkout`), try the following. During development the published wheel, plugin and default branch can have different commands. Use the local install to test this checkout.
+With Resurrector [installed](#install), run these in your project folder. The line with `--print` only shows what the next one writes:
 
 ```bash
 resurrector agent skills

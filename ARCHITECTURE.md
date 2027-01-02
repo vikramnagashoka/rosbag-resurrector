@@ -2,7 +2,7 @@
 
 *How RosBag Resurrector is built, and why it's built that way. A five-minute
 read covering the system shape, the decisions that carry load, and what I'd do
-differently. Last updated for v0.10.0 (December 2026).*
+differently. Last updated for v0.10.0 (January 2027).*
 
 ## The problem and its constraints
 
