@@ -29,13 +29,18 @@ export const FETCH_FAILED_LINE = 'Installed the desktop app? Use the full path t
 
 const SKILLS_ONLY = `npx skills add ${REPO}`
 
+// Downloads what the plugin's server needs, so its first start fits in Claude
+// Code's 30 seconds. @latest is the release the plugin pins; without it uvx
+// reuses an older `uv tool install` copy and downloads nothing.
+export const PLUGIN_DOWNLOAD = 'uvx --from rosbag-resurrector@latest resurrector --version'
+
 function C({ children }: { children: React.ReactNode }) {
   return <code className="nb-doc-code">{children}</code>
 }
 
 interface HostText {
   note?: React.ReactNode
-  alternatives: { label: React.ReactNode, cmds: string[] }[]
+  alternatives: { label: React.ReactNode, cmds: string[], after?: React.ReactNode }[]
   reload: string
 }
 
@@ -48,8 +53,13 @@ const HOST_TEXT: Record<AgentHost, HostText> = {
   claude: {
     alternatives: [
       {
-        label: <>Or the Claude Code plugin, typed into Claude Code (it starts the server with <C>uvx</C>, so it needs uv):</>,
+        label: <>Or the Claude Code plugin, which needs uv. First download its packages in a terminal (150 to 210 MB the first time), because Claude Code gives a server 30 seconds to start:</>,
+        cmds: [PLUGIN_DOWNLOAD],
+      },
+      {
+        label: <>Then type these into Claude Code:</>,
         cmds: [`/plugin marketplace add ${REPO}`, '/plugin install resurrector@rosbag-resurrector'],
+        after: <>If <C>/mcp</C> shows ✘ next to resurrector, run the download again, then pick the server in <C>/mcp</C> and choose Reconnect.</>,
       },
       SKILLS_ALTERNATIVE,
     ],
@@ -113,6 +123,7 @@ export default function AgentCard() {
           <div className="nb-agent-alt" key={i}>
             <div className="nb-agent-label">{alt.label}</div>
             {alt.cmds.map(cmd => <CopyCommand key={cmd} cmd={cmd} />)}
+            {alt.after && <p className="nb-doc-muted nb-agent-note">{alt.after}</p>}
           </div>
         ))}
         <div className="nb-agent-then">

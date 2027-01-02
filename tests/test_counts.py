@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import math
 import tempfile
+from collections.abc import Iterator
 
 import numpy as np
 import pytest
@@ -17,13 +18,17 @@ from resurrector.core.concatenated import ConcatenatedBagFrame
 from resurrector.core.cross_bag import align_bags_by_offset, difference_of_bags, series_of_bags
 from resurrector.core.downsample import downsample_dataframe, lttb
 from resurrector.core.export import Exporter
+from resurrector.core.scene import decode_pointcloud2_xyz, parse_pointcloud2_meta
 from resurrector.core.streaming import series_of_view, stream_bucketed_minmax
 from resurrector.core.sync import iter_synchronize
 from resurrector.core.units import whole_number
 from resurrector.core.vision import FrameSearchEngine
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from resurrector.demo.scene_bag import encode_pointcloud2
 from resurrector.ingest.density import compute_density
 from resurrector.ingest.indexer import BagIndex
+from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.scanner import scan_path
 
 IMU = "/imu/data"
 
@@ -32,9 +37,31 @@ def _views(bf):
     return {t: bf[t] for t in (IMU, "/joint_states")}
 
 
-def _index(call):
+def _index(call, *bags):
     with contextlib.closing(BagIndex(":memory:")) as index:
+        for bag in bags:
+            index.upsert_bag(scan_path(bag)[0], parse_bag(bag).get_metadata())
         return call(index)
+
+
+class _Embedder:
+    """In place of CLIP, which the package only loads when a search needs it."""
+
+    def embed_images_batch(self, images, batch_size=32):
+        assert len(images) <= batch_size
+        return np.ones((len(images), 512), np.float32)
+
+    def embed_text(self, text):
+        return np.ones(512, np.float32)
+
+
+def _frames(bf, call):
+    return _index(lambda i: call(FrameSearchEngine(i, _Embedder())), bf.path)
+
+
+def _cloud(max_points):
+    raw = encode_pointcloud2(np.ones((9, 3), np.float32), "map", 0, 0)
+    return decode_pointcloud2_xyz(raw, parse_pointcloud2_meta(raw), max_points)
 
 
 # The setting, its lowest value, whether None is a value of its own, and a call with it.
@@ -46,7 +73,8 @@ SITES = {
     "eager sync": ("chunk_size", 1, False, lambda bf, x: iter_synchronize(_views(bf), engine="eager", chunk_size=x)),
     "streaming sync": (
         "chunk_size", 1, False, lambda bf, x: iter_synchronize(_views(bf), engine="streaming", chunk_size=x)),
-    "sync buffer": ("max_buffer_messages", 1, False, lambda bf, x: iter_synchronize(_views(bf), max_buffer_messages=x)),
+    "sync buffer": ("max_buffer_messages", 1, False, lambda bf, x: iter_synchronize(
+        _views(bf), engine="streaming", out_of_order="reorder", max_buffer_messages=x)),
     "align_bags_by_offset": (
         "max_points_per_bag", 1, False, lambda bf, x: align_bags_by_offset([bf.path], IMU, max_points_per_bag=x)),
     "series_of_bags": ("max_points_per_bag", 1, False, lambda bf, x: series_of_bags([bf.path], IMU, max_points_per_bag=x)),
@@ -64,10 +92,11 @@ SITES = {
     "export_frames, most": ("max_frames", 1, True, lambda bf, x: Exporter().export_frames(
         bf["/camera/rgb"], tempfile.mkdtemp(), max_frames=x)),
     "FrameSearchEngine.index_bag": (
-        "batch_size", 1, False, lambda bf, x: FrameSearchEngine(None).index_bag(1, bf.path, batch_size=x)),
-    "FrameSearchEngine.search": ("top_k", 1, False, lambda bf, x: FrameSearchEngine(None).search("red", top_k=x)),
+        "batch_size", 1, False, lambda bf, x: _frames(bf, lambda e: e.index_bag(1, bf.path, batch_size=x))),
+    "FrameSearchEngine.search": ("top_k", 1, False, lambda bf, x: _frames(bf, lambda e: e.search("red", top_k=x))),
     "FrameSearchEngine.search_temporal": (
-        "top_k", 1, False, lambda bf, x: FrameSearchEngine(None).search_temporal("red", top_k=x)),
+        "top_k", 1, False, lambda bf, x: _frames(bf, lambda e: e.search_temporal("red", top_k=x))),
+    "decode_pointcloud2_xyz": ("max_points", 1, True, lambda bf, x: _cloud(x)),
     "BagIndex.list_bags": ("limit", 0, True, lambda bf, x: _index(lambda i: i.list_bags(limit=x))),
     "BagIndex.list_bags, from": ("offset", 0, False, lambda bf, x: _index(lambda i: i.list_bags(offset=x))),
     "BagIndex.search": ("limit", 0, True, lambda bf, x: _index(lambda i: i.search("a", limit=x))),
@@ -93,6 +122,23 @@ def test_what_is_no_count_is_refused(bf, temp_files, site):
             call(bf, value)
         assert str(e.value) == f"{name} must be a whole number, {least} or more, got {value!r}"
     assert not list(temp_files.glob("*.arrow"))
+
+
+@pytest.mark.parametrize("site", SITES)
+def test_the_lowest_count_is_taken(bf, site):
+    """downsample_dataframe asked for 1 or more, then for 3 or more (#63)."""
+    _, least, _, call = SITES[site]
+    result = call(bf, least)
+    if isinstance(result, Iterator):
+        assert sum(c.height for c in result)
+
+
+def test_one_is_one_and_a_limit_of_zero_is_none(bf):
+    assert [c.height for c in bf[IMU].iter_chunks(1)] == [1] * 100
+    assert len(_cloud(1)) == 1 and len(_cloud(None)) == 9
+    for n in (0, 1):
+        assert len(_index(lambda i: i.list_bags(limit=n), bf.path)) == n
+        assert len(_index(lambda i: i.search("topic:" + IMU, limit=n), bf.path)) == n
 
 
 @pytest.mark.parametrize("value", [5, 5.0, np.int64(5), np.float32(5)])

@@ -7,7 +7,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { resetCliPrefixForTests } from '../lib/cliCommand'
 import CopyCommand, { MANUAL_MS } from './CopyCommand'
 import { memoryStorage } from '../test-setup'
-import AgentCard, { AGENT_HOST_KEY, FETCH_FAILED_LINE } from './pages/AgentCard'
+import AgentCard, { AGENT_HOST_KEY, FETCH_FAILED_LINE, PLUGIN_DOWNLOAD } from './pages/AgentCard'
 
 const APP_BIN = "'/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector'"
 
@@ -124,6 +124,21 @@ describe('AgentCard', () => {
     expect(screen.getByRole('tab', { name: 'Cursor' })).toHaveAttribute('aria-selected', 'true')
   })
 
+  // Would catch: the plugin commands without the download, which fails the
+  // plugin's first start when it takes longer than Claude Code's 30 seconds.
+  it('the plugin commands come after the download, and say what to do when the server failed', () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})))
+    const { container } = render(<AgentCard />)
+    const cmds = [...container.querySelectorAll('.nb-cmd-row code')].map(c => c.textContent)
+    const at = cmds.indexOf(PLUGIN_DOWNLOAD)
+    expect(cmds.slice(at, at + 3)).toEqual([
+      'uvx --from rosbag-resurrector@latest resurrector --version',
+      '/plugin marketplace add vikramnagashoka/rosbag-resurrector',
+      '/plugin install resurrector@rosbag-resurrector',
+    ])
+    expect(container.textContent).toContain('pick the server in /mcp and choose Reconnect')
+  })
+
   it('each host tab has its reload step and the plugin only on Claude Code', () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})))
     render(<AgentCard />)
@@ -138,6 +153,7 @@ describe('AgentCard', () => {
       fireEvent.click(screen.getByRole('tab', { name: tab }))
       expect(screen.getByText(reload)).toBeInTheDocument()
       expect(screen.queryByText('/plugin install resurrector@rosbag-resurrector')).toBeNull()
+      expect(screen.queryByText(PLUGIN_DOWNLOAD)).toBeNull()
       expect(screen.getByText('npx skills add vikramnagashoka/rosbag-resurrector')).toBeInTheDocument()
     }
   })
