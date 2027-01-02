@@ -55,11 +55,11 @@ def downsample_dataframe(
     df: pl.DataFrame, max_points: int, time_col: str = "timestamp_ns",
 ) -> pl.DataFrame:
     """At most ``max_points`` whole rows of ``df``, the ones LTTB picks for
-    its first numeric column, so the columns still share their times. LTTB
-    keeps both ends: 2 is the first and the last row, 1 the first.
+    its first numeric column, so the columns still share their times.
 
-    Without a numeric column, evenly spaced rows. If the frame has <=
-    max_points rows it is returned unchanged.
+    Without a numeric column, evenly spaced rows. Both keep the first row and,
+    from 2 up, the last. If the frame has <= max_points rows it is returned
+    unchanged.
     """
     max_points = whole_number("max_points", max_points)
     if df.height <= max_points:
@@ -69,11 +69,8 @@ def downsample_dataframe(
         raise ValueError(f"time column '{time_col}' not found in frame")
 
     numeric = [col for col in df.columns if col != time_col and df.schema[col].is_numeric()]
-    if not numeric:
-        stride = max(1, df.height // max_points)
-        return df[::stride].head(max_points)
-    if max_points < 3:  # LTTB picks from the rows between the ends, so it needs a third
-        return df[[0, df.height - 1][:max_points]]
+    if not numeric or max_points < 3:  # LTTB picks between the ends, so it needs a third
+        return df[np.arange(max_points) * (df.height - 1) // max(1, max_points - 1)]
     return df[_lttb_indices(df[time_col].to_numpy(), df[numeric[0]].to_numpy().astype(np.float64), max_points)]
 
 

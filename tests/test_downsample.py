@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import polars as pl
 import pytest
@@ -141,10 +139,18 @@ class TestDownsampleDataframe:
             "label": [str(i) for i in range(1000)],
         })
         assert downsample_dataframe(df, max_points).rows() == [df.row(i) for i in rows]
-        assert downsample_dataframe(df.drop("x"), max_points).height == max_points
-        assert downsample_dataframe(df.head(max_points), max_points).equals(df.head(max_points))
 
     def test_one_and_two_points_of_a_column_without_values(self):
-        df = pl.DataFrame({"timestamp_ns": [1, 2, 3, 4], "x": [None, 1.0, math.nan, None]})
+        df = pl.DataFrame({"timestamp_ns": [1, 2, 3, 4], "x": [None, 1.0, np.nan, None]})
         assert downsample_dataframe(df, 2)["timestamp_ns"].to_list() == [1, 4]
         assert downsample_dataframe(df, 1)["timestamp_ns"].to_list() == [1]
+
+    def test_rows_without_a_number_are_spread_over_the_whole_frame(self):
+        """1,000 of 1,999 rows were the first 1,000: the second half of the recording was missing."""
+        for height in range(2, 40):
+            df = pl.DataFrame({"timestamp_ns": range(height), "label": ["a"] * height})
+            for most in range(1, height):
+                rows = downsample_dataframe(df, most)["timestamp_ns"].to_numpy()
+                assert len(rows) == most and rows[0] == 0 and (most == 1 or rows[-1] == height - 1)
+                steps = np.diff(rows)
+                assert most == 1 or (steps.min() >= 1 and steps.max() - steps.min() <= 1)

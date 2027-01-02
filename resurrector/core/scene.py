@@ -27,6 +27,8 @@ from typing import Any
 
 import numpy as np
 
+from resurrector.core.units import whole_number
+
 
 # ---------------------------------------------------------------------------
 # TF tree
@@ -616,8 +618,10 @@ def decode_pointcloud2_xyz(
     v0.6+ when we have real data to test on), or without one whole point.
 
     ``max_points`` is the most points returned, taken evenly over the cloud:
-    useful for the API layer to enforce wire-size budgets.
+    useful for the API layer to enforce wire-size budgets. None: all of them.
     """
+    if max_points is not None:
+        max_points = whole_number("max_points", max_points)
     fields = {f["name"]: f for f in meta.fields}
     offsets = [fields[axis]["offset"] for axis in "xyz" if axis in fields and fields[axis]["datatype"] == 7]
     if len(offsets) < 3 or max(offsets) + 4 > meta.point_step:
