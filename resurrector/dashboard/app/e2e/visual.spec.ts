@@ -138,12 +138,13 @@ test.describe('Visual baselines', () => {
     })
     // Tall enough for the whole page: the notebook shell scrolls inside
     // its main column, so fullPage alone would stop at the viewport.
-    await page.setViewportSize({ width: 1280, height: 3400 })
+    await page.setViewportSize({ width: 1280, height: 3600 })
     await page.goto('/n/help')
     await expect(page.locator('section#agent code', { hasText: 'agent install' }))
       .toHaveText('/opt/venv/bin/resurrector agent install --for claude')
     await page.evaluate(() => (document as any).fonts?.ready)
     await page.waitForTimeout(300)
+    expect(await page.locator('.nb-page-main').evaluate(el => el.scrollHeight - el.clientHeight), 'page taller than the snapshot').toBe(0)
     await expect(page).toHaveScreenshot('notebook-help.png', { fullPage: true })
   })
 
