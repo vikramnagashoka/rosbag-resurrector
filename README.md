@@ -154,7 +154,13 @@ The MCP server and five skills, for the hosts this folder shows signs of (or nam
 resurrector agent install
 ```
 
-The Claude Code plugin, typed into Claude Code (MCP server and skills; needs uv):
+The Claude Code plugin (MCP server and skills; needs uv). It starts the server with `uvx`, and Claude Code gives a server 30 seconds to start, so download the packages first (150 to 210 MB the first time). In a terminal:
+
+```bash
+uvx --from rosbag-resurrector@latest resurrector --version
+```
+
+Then type these into Claude Code:
 
 ```text
 /plugin marketplace add vikramnagashoka/rosbag-resurrector
@@ -214,7 +220,7 @@ Host notes:
   [mcp_servers.resurrector.tools.export]
   approval_mode = "prompt"
   ```
-- **Claude Code**: the startup timeout is `MCP_TIMEOUT` (ms, default 30000) and the tool timeout `MCP_TOOL_TIMEOUT`. The plugin starts the server with `uvx --from rosbag-resurrector==<version>`, so `uv` must be on the PATH Claude Code sees.
+- **Claude Code**: the startup timeout is `MCP_TIMEOUT` (ms, default 30000) and the tool timeout `MCP_TOOL_TIMEOUT`. The plugin starts the server with `uvx --from rosbag-resurrector==<version>`, so `uv` must be on the PATH Claude Code sees. If `/mcp` shows `resurrector` as failed, the download probably ran past the startup timeout: run `uvx --from rosbag-resurrector@latest resurrector --version` in a terminal, then pick the server in `/mcp` and choose Reconnect. A restart alone isn't enough: Claude Code skips a server that failed to start for 15 minutes. The same goes for an entry from the MCP Registry, which also runs `uvx`.
 - **VS Code Copilot** reads the server from `.mcp.json` at the workspace root (checked in VS Code 1.148). If it doesn't appear, update VS Code.
 - **Cursor** documents no MCP timeout settings.
 - `npx skills add` installs the skills only. They fall back to `resurrector tool NAME`, which prints the same JSON as the MCP tool, so `rosbag-resurrector` must be installed and on PATH.

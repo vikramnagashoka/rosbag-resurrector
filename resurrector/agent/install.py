@@ -219,32 +219,49 @@ def parse_hosts(values: list[str] | None) -> list[str]:
     return [h for h in HOSTS if h in names]
 
 
-def detect_hosts(workspace: Path, scope: str) -> list[str]:
-    """Hosts this workspace (or home, for --user) shows signs of, plus hosts we already installed.
-
-    Project: Claude Code ``.claude/`` or ``CLAUDE.md``; Codex ``.codex/`` or
-    ``AGENTS.md``; Cursor ``.cursor/``; VS Code ``.vscode/`` or
-    ``.github/copilot-instructions.md``. User: ``~/.claude``, ``~/.codex``,
-    ``~/.cursor``, ``~/.copilot``. A host with our entry or skills already
-    counts too, so ``agent install --tool-timeout N`` (the hint a tool
-    error gives) reaches every host the first install did.
-    """
+def host_signs(workspace: Path, scope: str) -> dict[str, list[Path]]:
+    """What shows that a host is used here: its folder, its instructions file, and its MCP config outside that folder."""
     if scope == "project":
-        signs = {
-            "claude": [".claude", "CLAUDE.md"],
+        names = {
+            "claude": [".claude", "CLAUDE.md", ".mcp.json"],
             "codex": [".codex", "AGENTS.md"],
             "cursor": [".cursor"],
             "vscode": [".vscode", ".github/copilot-instructions.md"],
         }
-        found = {h for h, names in signs.items() if any((workspace / n).exists() for n in names)}
-    else:
-        home = _home()
-        found = {h for h, p in {
-            "claude": claude_config_dir(), "codex": _env_dir("CODEX_HOME", home / ".codex"),
-            "cursor": home / ".cursor", "vscode": _env_dir("COPILOT_HOME", home / ".copilot"),
-        }.items() if p.exists()}
-    found |= set(installed_hosts(workspace, scope))
+        return {h: [workspace / n for n in names[h]] for h in HOSTS}
+    home = _home()
+    return {
+        "claude": [claude_config_dir(), claude_user_file()],
+        "codex": [_env_dir("CODEX_HOME", home / ".codex")],
+        "cursor": [home / ".cursor"],
+        "vscode": [_env_dir("COPILOT_HOME", home / ".copilot")],
+    }
+
+
+def detect_hosts(workspace: Path, scope: str) -> list[str]:
+    """Hosts this workspace (or home, for --user) shows signs of (:func:`host_signs`), plus hosts we already installed.
+
+    A host with our entry or skills already counts too, so ``agent install
+    --tool-timeout N`` (the hint a tool error gives) reaches every host the
+    first install did. VS Code reads ``.mcp.json`` too: one that holds only
+    the entry we wrote for VS Code is no sign of Claude Code.
+    """
+    installed = set(installed_hosts(workspace, scope))
+    signs = host_signs(workspace, scope)
+    claude = target("claude", scope, workspace)
+    if "vscode" in installed and "vscode" in _sharers(claude, workspace, "config") and _only_our_entry(claude):
+        signs["claude"].remove(claude.config)
+    found = installed | {h for h, paths in signs.items() if any(p.exists() for p in paths)}
     return [h for h in HOSTS if h in found]
+
+
+def _only_our_entry(t: Target) -> bool:
+    """Does ``t``'s JSON config hold the entry this installer wrote and nothing else?"""
+    try:
+        data = read_json(t.config)
+    except ConfigError:
+        return False
+    return our_entry(t) is not None and list(data) == ["mcpServers"] and list(data["mcpServers"]) == [SERVER_NAME]
 
 
 def present_hosts(workspace: Path, scope: str) -> list[str]:

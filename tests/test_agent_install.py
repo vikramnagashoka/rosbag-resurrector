@@ -666,9 +666,64 @@ class TestDetection:
         install(env, ["vscode"])  # writes .mcp.json and .github/skills, no .vscode/
         assert inst.detect_hosts(env["ws"], "project") == ["vscode"]
 
-    def test_nothing_found_without_a_tty_exits_naming_for(self, env):
+    @pytest.mark.parametrize("text", [
+        '{"mcpServers": {"github": {"command": "gh-mcp"}}}', "{}", "",
+        '{"mcpServers": {"resurrector": {"command": "node", "args": ["mine.js"]}}}',
+    ], ids=["another server", "no servers", "blank", "a hand-written resurrector entry"])
+    def test_mcp_json_alone_is_claude_code(self, env, text):
+        """A project whose only trace of Claude Code was its .mcp.json got "No agent host found here"."""
+        (env["ws"] / ".mcp.json").write_text(text)
+        assert inst.detect_hosts(env["ws"], "project") == ["claude"]
+
+    def test_install_finds_claude_code_by_its_mcp_json_and_keeps_the_other_server(self, env):
+        cfg = env["ws"] / ".mcp.json"
+        before = '{\n  "mcpServers": {\n    "github": {"command": "gh-mcp"}\n  }\n}\n'
+        cfg.write_text(before)
         r = run_cli("agent", "install")
+        assert r.exit_code == 0, r.output
+        assert set(json.loads(cfg.read_text())["mcpServers"]) == {"github", "resurrector"}
+        assert (env["ws"] / ".claude" / "skills" / "resurrector-triage" / "SKILL.md").is_file()
+        r = run_cli("agent", "uninstall")
+        assert r.exit_code == 0 and cfg.read_text() == before
+        assert inst.detect_hosts(env["ws"], "project") == ["claude"]  # found again next time
+
+    def test_mcp_json_with_only_the_vs_code_entry_is_not_claude_code(self, env):
+        """VS Code reads .mcp.json too: a second plain install must not add Claude Code's skills."""
+        install(env, ["vscode"])
+        r = run_cli("agent", "install", "--tool-timeout", "600")
+        assert r.exit_code == 0, r.output
+        assert not (env["ws"] / ".claude").exists()
+        cfg = env["ws"] / ".mcp.json"
+        data = json.loads(cfg.read_text())
+        data["mcpServers"]["github"] = {"command": "gh-mcp"}
+        cfg.write_text(json.dumps(data))
+        assert inst.detect_hosts(env["ws"], "project") == ["claude", "vscode"]
+
+    def test_mcp_json_with_our_entry_and_no_host_is_claude_code(self, env):
+        """A checkout with a teammate's .mcp.json and none of the skills."""
+        install(env, ["claude"])
+        shutil.rmtree(env["ws"] / ".claude")
+        shutil.rmtree(env["home"] / ".resurrector", ignore_errors=True)
+        assert inst.detect_hosts(env["ws"], "project") == ["claude"]
+
+    @pytest.mark.parametrize("sign,host", [
+        (".claude/", "claude"), (".claude.json", "claude"), (".codex/", "codex"), (".cursor/", "cursor"),
+        (".copilot/", "vscode"),
+    ])
+    def test_user_signs(self, env, sign, host):
+        p = env["home"] / sign
+        p.mkdir() if sign.endswith("/") else p.write_text("{}")
+        assert inst.detect_hosts(env["ws"], "user") == [host]
+
+    @pytest.mark.parametrize("scope", ["project", "user"])
+    def test_nothing_found_names_every_sign_and_for(self, env, scope):
+        """The message left out .mcp.json and copilot-instructions.md, and named project files for --user."""
+        r = run_cli("agent", "install", *(["--user"] if scope == "user" else []))
+        base = env["ws"] if scope == "project" else env["home"]
         assert r.exit_code == 1 and "--for claude,codex,cursor,vscode" in r.output
+        assert f"No agent host found in {base} " in r.output
+        listed = re.search(r"looked for ([^)]*)\)", r.output).group(1).split(", ")
+        assert listed == [p.relative_to(base).as_posix() for ps in inst.host_signs(base, scope).values() for p in ps]
 
     def test_unknown_host(self, env):
         r = run_cli("agent", "install", "--for", "claude,emacs")
@@ -1163,6 +1218,17 @@ class TestManifests:
         server = plugin["mcpServers"]["resurrector"]
         assert server["command"] == "uvx"
         assert server["args"][:4] == ["--from", f"rosbag-resurrector=={v}", "resurrector", "mcp"]
+
+    def test_readme_and_help_page_download_what_the_plugin_runs(self):
+        """The plugin's first start ran past Claude Code's 30 s limit while it downloaded. The command
+        names no version: an older Help page, or PyPI's copy of the README, would name one the plugin doesn't use."""
+        plugin = json.loads((REPO / ".claude-plugin" / "plugin.json").read_text())
+        package = plugin["mcpServers"]["resurrector"]["args"][1].split("==")[0]
+        command = f"uvx --from {package}@latest resurrector --version"
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        assert readme.index(f"```bash\n{command}\n```") < readme.index("/plugin marketplace add")
+        card = REPO / "resurrector/dashboard/app/src/notebook/pages/AgentCard.tsx"
+        assert f"PLUGIN_DOWNLOAD = '{command}'" in card.read_text(encoding="utf-8")
 
     def test_plugin_skills_path_holds_the_skills(self):
         plugin = json.loads((REPO / ".claude-plugin" / "plugin.json").read_text())

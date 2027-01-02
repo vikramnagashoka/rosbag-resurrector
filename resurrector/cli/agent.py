@@ -55,8 +55,9 @@ def skills_cmd(
         raise typer.Exit(1)
 
 
-def _hosts(values: list[str] | None, detected: list[str], verb: str) -> list[str]:
-    from resurrector.agent.install import HOSTS, InstallError, parse_hosts
+def _hosts(values: list[str] | None, ws: Path, scope: str) -> list[str]:
+    """The hosts ``--for`` names, else the ones found, else the answer to a question."""
+    from resurrector.agent.install import HOSTS, InstallError, detect_hosts, host_signs, parse_hosts
 
     try:
         hosts = parse_hosts(values)
@@ -65,10 +66,11 @@ def _hosts(values: list[str] | None, detected: list[str], verb: str) -> list[str
         raise typer.Exit(1)
     if hosts:
         return hosts
+    detected = detect_hosts(ws, scope)
     if detected:
         return detected
     if sys.stdin.isatty() and sys.stdout.isatty():
-        answer = typer.prompt(f"Which agent hosts should Resurrector {verb}? ({', '.join(HOSTS)})", default="claude")
+        answer = typer.prompt(f"Which agent hosts should Resurrector install into? ({', '.join(HOSTS)})", default="claude")
         try:
             hosts = parse_hosts([answer])
         except InstallError as e:
@@ -76,8 +78,11 @@ def _hosts(values: list[str] | None, detected: list[str], verb: str) -> list[str
             raise typer.Exit(1)
         if hosts:
             return hosts
-    err.print(f"No agent host found here (.claude/, .codex/, .cursor/, .vscode/, CLAUDE.md, AGENTS.md). "
-              f"Name one with --for {','.join(HOSTS)}.")
+    base = ws if scope == "project" else Path.home()
+    looked = [p.relative_to(base).as_posix() if p.is_relative_to(base) else str(p)
+              for paths in host_signs(ws, scope).values() for p in paths]
+    err.print(escape(f"No agent host found in {base} (looked for {', '.join(looked)}). "
+                     f"Name one with --for {','.join(HOSTS)}."))
     raise typer.Exit(1)
 
 
@@ -135,7 +140,7 @@ def install_cmd(
       resurrector agent install --for claude,codex --allow /data/bags
       resurrector agent install --print
     """
-    from resurrector.agent.install import InstallOptions, detect_hosts, install_lock
+    from resurrector.agent.install import InstallOptions, install_lock
 
     if user and workspace is not None:
         err.print("--workspace names a project's folder and --user installs for every project. Pass one of them.")
@@ -147,7 +152,7 @@ def install_cmd(
                   "(or pass --workspace DIR), or add --user to install for every project.")
         raise typer.Exit(1)
     scope = "user" if user else "project"
-    hosts = _hosts(for_, detect_hosts(ws, scope), "install into")
+    hosts = _hosts(for_, ws, scope)
     opts = InstallOptions(workspace=ws, hosts=hosts, user=user, command=command, allow=list(allow or []),
                           decoders=list(decoders or []), out=output, tool_timeout=tool_timeout, bags=list(bags or []),
                           agents_md=agents_md, force=force, skills=skill, skills_only=skills_only)
