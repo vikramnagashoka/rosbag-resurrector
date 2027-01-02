@@ -111,6 +111,16 @@ class TestGetTopicGroup:
     def test_patterns_match_whole_words(self, topic, group):
         assert get_topic_group(topic) == group
 
+    @pytest.mark.parametrize("topic, group", [
+        # Would have caught: an all-uppercase longer word read as a whole-word
+        # match, because only a lowercase continuation was refused (#62).
+        ("/HANDHELD_CAM", "Other"), ("/TFSTATIC", "Other"), ("/CLOCKWISE", "Other"),
+        ("/IMUDATA", "Other"), ("/HANDS", "Control"), ("/IMUData", "State"),
+        ("/cameraFront/x", "Perception"),
+    ])
+    def test_an_all_uppercase_word_is_one_word(self, topic, group):
+        assert get_topic_group(topic) == group
+
     def test_a_pattern_without_a_slash_matches_a_word_anywhere(self):
         assert get_topic_group("/front_wrist/x", {"Arm": ["wrist"]}) == "Arm"
         assert get_topic_group("/wristwatch", {"Arm": ["wrist"]}) == "Other"
