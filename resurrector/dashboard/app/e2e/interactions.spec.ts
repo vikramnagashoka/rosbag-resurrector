@@ -2035,6 +2035,23 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page)).not.toContainText(FETCH_FAILED)
   })
 
+  test('the plugin: download first, then the two commands, then what to do when it failed', async ({ page }) => {
+    // Would catch: the plugin commands alone. Its first start downloads
+    // 150 to 210 MB, and Claude Code stops waiting after 30 seconds and then
+    // skips the server for 15 minutes.
+    await page.goto('/n/help')
+    const plugin = card(page).locator('.nb-agent-alt', { hasText: /plugin|Claude Code:/ })
+    await expect(plugin.locator('code', { hasText: /^(uvx --from|\/plugin)/ })).toHaveText([
+      'uvx --from rosbag-resurrector@latest resurrector --version',
+      '/plugin marketplace add vikramnagashoka/rosbag-resurrector',
+      '/plugin install resurrector@rosbag-resurrector',
+    ])
+    await expect(card(page)).toContainText('pick the server in /mcp and choose Reconnect')
+    await card(page).getByRole('tab', { name: 'Codex' }).click()
+    await expect(card(page)).not.toContainText('uvx --from')
+    await expect(card(page)).not.toContainText('Reconnect')
+  })
+
   test('keyboard: arrows, Home and End move between hosts; Tab leaves the strip', async ({ page }) => {
     // Would catch: tabs only reachable by mouse, every tab a separate Tab
     // stop, or arrow keys that move focus without switching the command.
@@ -2187,7 +2204,8 @@ test.describe('Help: use with your coding agent', () => {
       const buttons = card(page).getByRole('button', { name: /^Copy: / })
       expect(await buttons.count()).toBeGreaterThanOrEqual(3)
       for (const b of await buttons.all()) {
-        await b.scrollIntoViewIfNeeded()
+        // To the middle: at the edge, a button on a fraction of a pixel is 99.7% in view.
+        await b.evaluate(el => el.scrollIntoView({ block: 'center' }))
         await expect(b).toBeInViewport({ ratio: 1 })
       }
     }
