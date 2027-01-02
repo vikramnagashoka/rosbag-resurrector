@@ -53,18 +53,17 @@ class TopicGroup:
 @lru_cache(maxsize=1024)
 def _pattern_regex(pattern: str) -> re.Pattern:
     """``pattern`` as whole words of a topic name, in any case: "/hand" is in
-    /hand, /left/hand_state, /hand2, /HANDS and /handLeft, not in /handheld_cam
-    or /HANDHELD_CAM.
-
-    Letters and digits are words apart. A capital starts a word after a small
-    letter (/cameraFront) or with one behind it (/IMUData)."""
+    /hand, /left/hand_state, /hand2 and /hands, not in /handheld_cam or
+    /HANDHELD_CAM. An uppercase letter starts a new word after a lowercase one
+    (/cameraFront, /cameraRGB), or with a lowercase one behind it (/IMUData).
+    Letters and digits are words apart: "/uav1" is in /uav1_imu, not in /uav10."""
     before = after = ""
     if pattern[:1].isalpha():
         before = "(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z]))"
     elif pattern[:1].isdigit():
         before = "(?<![0-9])"
     if pattern[-1:].isalpha():
-        after = "(?i:s)?(?![a-z]|(?<=[A-Z])[A-Z](?![a-z]))"
+        after = "[sS]?(?![a-z]|(?<=[A-Z])[A-Z](?![a-z]))"
     elif pattern[-1:].isdigit():
         after = "(?![0-9])"
     return re.compile(f"{before}(?i:{re.escape(pattern)}){after}")

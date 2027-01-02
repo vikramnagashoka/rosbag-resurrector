@@ -552,6 +552,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   parameter an operation doesn't take and a seek outside the bag are a
   `ValueError` too.
   `time_slice(-5)` says that it's the whole bag: times count from its start.
+- `downsample_dataframe` takes `max_points` 1 and 2 for a frame with numbers
+  too, and spreads the rows of one without over the whole frame.
 - The overlay of several bags keeps a field called `bag_label` or
   `relative_t_sec`, as `@bag_label` and `@relative_t_sec`.
 - `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset
