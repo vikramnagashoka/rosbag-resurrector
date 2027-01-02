@@ -530,6 +530,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - `~` works in every path. A slice is a full `BagFrame` with its own
   counts, health report and exports.
 - `topic in bf`, `for topic in bf` and `len(bf)`.
+- Topic groups match whole words, in small letters or capitals: `/hand` and
+  `/HANDS` are Control, `/handheld_cam` and `/HANDHELD_CAM` are Other. Your
+  own pattern `/uav1` leaves out `/uav10`.
 - The low-pass and integral transforms go on after a missing value.
 - `iter_synchronize(late_columns="add")` adds a field that starts late to
   the later chunks. The default leaves it out with a warning.

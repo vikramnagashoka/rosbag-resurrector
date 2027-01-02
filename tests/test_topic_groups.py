@@ -133,3 +133,18 @@ class TestGetTopicGroup:
     def test_a_pattern_without_a_slash_matches_a_word_anywhere(self):
         assert get_topic_group("/front_wrist/x", {"Arm": ["wrist"]}) == "Arm"
         assert get_topic_group("/wristwatch", {"Arm": ["wrist"]}) == "Other"
+
+    @pytest.mark.parametrize("pattern, yes, no", [
+        ("wrist", ["/wrist", "/front_wrist/x", "/FRONT_WRIST", "/frontWrist", "/FrontWrist", "/IMUWrist", "/wristFront",
+                   "/cam2wrist", "/wrists"],
+         ["/wristwatch", "/WRISTWATCH", "/mywrist", "/MYWRIST", "/MYWRISTs"]),
+        ("imu", ["/leftIMU", "/left_imu", "/px4imu"], ["/LEFTIMU", "/leftimu", "/simulator", "/SIMULATOR"]),
+        # Would have caught: every topic of drone 10 in the group of drone 1.
+        ("/uav1", ["/uav1", "/uav1/imu", "/UAV1/IMU", "/uav1_imu", "/uav1a", "/uav1s"], ["/uav10/imu", "/uav12", "/UAV10"]),
+        ("2d", ["/2d", "/scan_2d", "/scan2d", "/SCAN2D", "/scan2D/x"], ["/12d", "/2dx"]),
+        ("/arm_", ["/arm_left", "/ARM_LEFT"], ["/arm", "/armLeft"]),
+        ("/a.b", ["/a.b"], ["/a/b", "/axb"]),
+    ])
+    def test_a_pattern_of_your_own_matches_whole_words(self, pattern, yes, no):
+        assert {t: get_topic_group(t, {"Mine": [pattern]}) == "Mine" for t in yes + no} == {
+            **dict.fromkeys(yes, True), **dict.fromkeys(no, False)}
