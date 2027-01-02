@@ -687,43 +687,94 @@ class TestDetection:
         assert r.exit_code == 0 and cfg.read_text() == before
         assert inst.detect_hosts(env["ws"], "project") == ["claude"]  # found again next time
 
-    def test_mcp_json_with_only_the_vs_code_entry_is_not_claude_code(self, env):
-        """VS Code reads .mcp.json too: a second plain install must not add Claude Code's skills."""
-        install(env, ["vscode"])
-        r = run_cli("agent", "install", "--tool-timeout", "600")
-        assert r.exit_code == 0, r.output
-        assert not (env["ws"] / ".claude").exists()
-        cfg = env["ws"] / ".mcp.json"
-        data = json.loads(cfg.read_text())
-        data["mcpServers"]["github"] = {"command": "gh-mcp"}
-        cfg.write_text(json.dumps(data))
-        assert inst.detect_hosts(env["ws"], "project") == ["claude", "vscode"]
+    @pytest.mark.parametrize("sign,host", [
+        ("AGENTS.md", "codex"), (".cursor/", "cursor"), (".vscode/", "vscode"), (".github/copilot-instructions.md", "vscode"),
+    ])
+    def test_mcp_json_adds_nothing_where_another_host_is_found(self, env, sign, host):
+        p = env["ws"] / sign
+        p.parent.mkdir(exist_ok=True)
+        p.mkdir() if sign.endswith("/") else p.write_text("x")
+        (env["ws"] / ".mcp.json").write_text('{"mcpServers": {"github": {"command": "gh-mcp"}}}')
+        assert inst.detect_hosts(env["ws"], "project") == [host]
 
-    def test_mcp_json_with_our_entry_and_no_host_is_claude_code(self, env):
-        """A checkout with a teammate's .mcp.json and none of the skills."""
+    @pytest.mark.parametrize("text", [
+        '{"mcpServers": {}} // mine\n', "{broken", '{"mcpServers": {"resurrector": {"command": "node"}}}',
+    ], ids=["comments", "broken", "a hand-written resurrector entry"])
+    @pytest.mark.parametrize("sign,config", [("AGENTS.md", ".codex/config.toml"), (".cursor/", ".cursor/mcp.json")])
+    def test_a_mcp_json_we_cannot_edit_does_not_stop_codex_or_cursor(self, env, sign, config, text):
+        """PF-01: the install, and the `--tool-timeout` a tool error suggests, were refused for a file neither host reads."""
+        p = env["ws"] / sign
+        p.mkdir() if sign.endswith("/") else p.write_text("x")
+        mcp = env["ws"] / ".mcp.json"
+        mcp.write_text(text)
+        for args in ([], ["--tool-timeout", "1800"]):
+            r = run_cli("agent", "install", *args)
+            assert r.exit_code == 0, r.output
+        assert "1800" in (env["ws"] / config).read_text()
+        assert mcp.read_text() == text and not (env["ws"] / ".claude").exists()
+
+    def test_hosts_chosen_with_for_stay_chosen(self, env):
+        """PF-03: another server in .mcp.json must not undo `--for vscode`, or `uninstall --for claude`."""
+        cfg = env["ws"] / ".mcp.json"
+        cfg.write_text('{"mcpServers": {"github": {"command": "gh-mcp"}}}')
+        install(env, ["vscode"])
+        assert run_cli("agent", "install", "--tool-timeout", "600").exit_code == 0
+        assert inst.installed_hosts(env["ws"], "project") == ["vscode"] and not (env["ws"] / ".claude").exists()
+        uninstall(env, ["vscode"])
+        install(env, ["claude", "codex"])
+        uninstall(env, ["claude"])
+        assert run_cli("agent", "install", "--tool-timeout", "600").exit_code == 0
+        assert inst.installed_hosts(env["ws"], "project") == ["codex"]
+        assert list(json.loads(cfg.read_text())["mcpServers"]) == ["github"]
+
+    def test_mcp_json_from_a_teammate_is_claude_code(self, env):
+        """A checkout with our entry in .mcp.json, none of the skills and no record of the install."""
         install(env, ["claude"])
         shutil.rmtree(env["ws"] / ".claude")
         shutil.rmtree(env["home"] / ".resurrector", ignore_errors=True)
         assert inst.detect_hosts(env["ws"], "project") == ["claude"]
 
-    @pytest.mark.parametrize("sign,host", [
-        (".claude/", "claude"), (".claude.json", "claude"), (".codex/", "codex"), (".cursor/", "cursor"),
-        (".copilot/", "vscode"),
+    @pytest.mark.parametrize("var,sign,host", [
+        ("CLAUDE_CONFIG_DIR", ".claude", "claude"), ("CODEX_HOME", ".codex", "codex"), (None, ".cursor", "cursor"),
+        ("COPILOT_HOME", ".copilot", "vscode"),
     ])
-    def test_user_signs(self, env, sign, host):
-        p = env["home"] / sign
-        p.mkdir() if sign.endswith("/") else p.write_text("{}")
+    def test_user_signs(self, env, monkeypatch, var, sign, host):
+        (env["ws"] / ".mcp.json").write_text("{}")  # the project's, so no sign here
+        assert inst.detect_hosts(env["ws"], "user") == []
+        (env["home"] / sign).mkdir()
         assert inst.detect_hosts(env["ws"], "user") == [host]
+        if var:
+            moved = env["root"] / "moved"
+            monkeypatch.setenv(var, str(moved))
+            assert inst.detect_hosts(env["ws"], "user") == []
+            moved.mkdir()
+            assert inst.detect_hosts(env["ws"], "user") == [host]
 
-    @pytest.mark.parametrize("scope", ["project", "user"])
-    def test_nothing_found_names_every_sign_and_for(self, env, scope):
-        """The message left out .mcp.json and copilot-instructions.md, and named project files for --user."""
-        r = run_cli("agent", "install", *(["--user"] if scope == "user" else []))
-        base = env["ws"] if scope == "project" else env["home"]
+    def test_nothing_found_names_every_sign_and_for(self, env):
+        """The message left out .mcp.json and copilot-instructions.md."""
+        ws = env["root"] / "my [bold]project"
+        ws.mkdir()
+        r = run_cli("agent", "install", "--workspace", str(ws))
         assert r.exit_code == 1 and "--for claude,codex,cursor,vscode" in r.output
-        assert f"No agent host found in {base} " in r.output
-        listed = re.search(r"looked for ([^)]*)\)", r.output).group(1).split(", ")
-        assert listed == [p.relative_to(base).as_posix() for ps in inst.host_signs(base, scope).values() for p in ps]
+        assert (f"No agent host found in {ws.resolve()} (looked for .claude, CLAUDE.md, .codex, AGENTS.md, .cursor, .vscode, "
+                ".github/copilot-instructions.md, .mcp.json).") in r.output
+
+    def test_readme_names_every_sign(self, env):
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        line = next(x for x in readme.splitlines() if x.startswith("- Without `--for`, it looks for"))
+        for host, paths in inst.host_signs(env["ws"], "project").items():
+            names = [p.relative_to(env["ws"]).as_posix() for p in paths]
+            names = [n if "." in n[1:] else n + "/" for n in names]
+            assert f"{' or '.join(f'`{n}`' for n in names)} ({inst.HOST_NAMES[host]})" in line
+        assert f"A `{inst.LAST_SIGN}` means Claude Code when none of those is there." in line
+
+    def test_nothing_found_for_the_user_names_the_folders_it_checked(self, env, monkeypatch):
+        """With --user the message named the project's files."""
+        monkeypatch.setenv("CODEX_HOME", str(env["root"] / "codex-home"))
+        r = run_cli("agent", "install", "--user")
+        assert r.exit_code == 1
+        assert (f"No agent host found in {env['home']} (looked for .claude, {env['root'] / 'codex-home'}, .cursor, "
+                ".copilot).") in r.output
 
     def test_unknown_host(self, env):
         r = run_cli("agent", "install", "--for", "claude,emacs")

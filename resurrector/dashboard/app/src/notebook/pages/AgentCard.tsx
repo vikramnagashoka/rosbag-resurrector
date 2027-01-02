@@ -59,7 +59,7 @@ const HOST_TEXT: Record<AgentHost, HostText> = {
       {
         label: <>Then type these into Claude Code:</>,
         cmds: [`/plugin marketplace add ${REPO}`, '/plugin install resurrector@rosbag-resurrector'],
-        after: <>If <C>/mcp</C> shows resurrector as failed, run the download, then pick the server in <C>/mcp</C> and choose Reconnect.</>,
+        after: <>If <C>/mcp</C> shows ✘ next to resurrector, run the download again, then pick the server in <C>/mcp</C> and choose Reconnect.</>,
       },
       SKILLS_ALTERNATIVE,
     ],

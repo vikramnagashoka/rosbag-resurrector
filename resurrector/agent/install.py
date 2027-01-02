@@ -220,10 +220,10 @@ def parse_hosts(values: list[str] | None) -> list[str]:
 
 
 def host_signs(workspace: Path, scope: str) -> dict[str, list[Path]]:
-    """What shows that a host is used here: its folder, its instructions file, and its MCP config outside that folder."""
+    """The files and folders that show a host is used in this workspace (or home, for --user)."""
     if scope == "project":
         names = {
-            "claude": [".claude", "CLAUDE.md", ".mcp.json"],
+            "claude": [".claude", "CLAUDE.md"],
             "codex": [".codex", "AGENTS.md"],
             "cursor": [".cursor"],
             "vscode": [".vscode", ".github/copilot-instructions.md"],
@@ -231,37 +231,31 @@ def host_signs(workspace: Path, scope: str) -> dict[str, list[Path]]:
         return {h: [workspace / n for n in names[h]] for h in HOSTS}
     home = _home()
     return {
-        "claude": [claude_config_dir(), claude_user_file()],
+        "claude": [claude_config_dir()],
         "codex": [_env_dir("CODEX_HOME", home / ".codex")],
         "cursor": [home / ".cursor"],
         "vscode": [_env_dir("COPILOT_HOME", home / ".copilot")],
     }
 
 
+# Claude Code's project servers. VS Code reads the file too, and one the installer can't edit
+# stops the whole install, so it says "Claude Code" only where nothing else shows a host.
+LAST_SIGN = ".mcp.json"
+
+
 def detect_hosts(workspace: Path, scope: str) -> list[str]:
     """Hosts this workspace (or home, for --user) shows signs of (:func:`host_signs`), plus hosts we already installed.
 
-    A host with our entry or skills already counts too, so ``agent install
+    With none of them in a project, a ``.mcp.json`` means Claude Code. A host
+    with our entry or skills already counts too, so ``agent install
     --tool-timeout N`` (the hint a tool error gives) reaches every host the
-    first install did. VS Code reads ``.mcp.json`` too: one that holds only
-    the entry we wrote for VS Code is no sign of Claude Code.
+    first install did.
     """
-    installed = set(installed_hosts(workspace, scope))
-    signs = host_signs(workspace, scope)
-    claude = target("claude", scope, workspace)
-    if "vscode" in installed and "vscode" in _sharers(claude, workspace, "config") and _only_our_entry(claude):
-        signs["claude"].remove(claude.config)
-    found = installed | {h for h, paths in signs.items() if any(p.exists() for p in paths)}
+    found = {h for h, paths in host_signs(workspace, scope).items() if any(p.exists() for p in paths)}
+    found |= set(installed_hosts(workspace, scope))
+    if not found and scope == "project" and (workspace / LAST_SIGN).exists():
+        found = {"claude"}
     return [h for h in HOSTS if h in found]
-
-
-def _only_our_entry(t: Target) -> bool:
-    """Does ``t``'s JSON config hold the entry this installer wrote and nothing else?"""
-    try:
-        data = read_json(t.config)
-    except ConfigError:
-        return False
-    return our_entry(t) is not None and list(data) == ["mcpServers"] and list(data["mcpServers"]) == [SERVER_NAME]
 
 
 def present_hosts(workspace: Path, scope: str) -> list[str]:

@@ -29,7 +29,7 @@ agent_app = App(
 out = Console(soft_wrap=True, highlight=False)
 err = Console(stderr=True, soft_wrap=True, highlight=False)
 
-FOR_HELP = "Hosts: claude, codex, cursor, vscode (comma-separated or repeated). Default: the hosts this folder shows signs of."
+FOR_HELP = "Hosts: claude, codex, cursor, vscode (comma-separated or repeated). Default: each host whose files are here (.claude/, AGENTS.md, .cursor/, .vscode/ and others)."
 SKILL_HELP = "Choose skills by short or full name. Repeat or comma-separate. See `agent skills`."
 
 
@@ -57,7 +57,7 @@ def skills_cmd(
 
 def _hosts(values: list[str] | None, ws: Path, scope: str) -> list[str]:
     """The hosts ``--for`` names, else the ones found, else the answer to a question."""
-    from resurrector.agent.install import HOSTS, InstallError, detect_hosts, host_signs, parse_hosts
+    from resurrector.agent.install import HOSTS, LAST_SIGN, InstallError, detect_hosts, host_signs, parse_hosts
 
     try:
         hosts = parse_hosts(values)
@@ -81,6 +81,7 @@ def _hosts(values: list[str] | None, ws: Path, scope: str) -> list[str]:
     base = ws if scope == "project" else Path.home()
     looked = [p.relative_to(base).as_posix() if p.is_relative_to(base) else str(p)
               for paths in host_signs(ws, scope).values() for p in paths]
+    looked += [LAST_SIGN] if scope == "project" else []
     err.print(escape(f"No agent host found in {base} (looked for {', '.join(looked)}). "
                      f"Name one with --for {','.join(HOSTS)}."))
     raise typer.Exit(1)
