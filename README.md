@@ -502,7 +502,7 @@ What happened between 12 s and 18 s? In the dashboard, drag across a plot and pr
 
 ```bash
 resurrector report run.mcap --start 12 --end 18 -o incident.html
-resurrector report run.mcap --start 12 --end 18 --baseline good_run.mcap -o incident.html
+resurrector report run.mcap --start 12 --end 18 --baseline good_run.mcap -o incident-comparison.html
 ```
 
 The answer states only facts read from the bag: how many messages each topic sent in the window against its usual rate, which topics went silent, and the health issues that overlap it. The base install builds it from a template, on your machine.
@@ -796,7 +796,7 @@ Without `-o`, `resurrector export` writes to `./export`. When that holds another
 
 `--split train=0.8 --split val=0.2` (or `split={"train": 0.8, "val": 0.2}`) writes one folder per split. The default `--split-strategy time` gives each split a contiguous time window, which `split_manifest.json` holds in seconds from the start of the recording; `random` sends each row (each synced row with `--sync`) to a split at random, the same way every run, reading the bag once per split. Both stream and honor the format, sync and downsample settings; `random` can't write LeRobot or RLDS, whose episodes are contiguous.
 
-Memory bounds vary by format — see [Performance contract](#performance-contract) for the precise rule. Exports to Parquet, HDF5, CSV, Zarr, and RLDS are chunk-streamed (memory bounded by a fixed chunk size, independent of topic size), with or without `--sync`: the synced table (also used by the `rlds` / `training-tabular` / `multimodal` presets) is written a chunk at a time. As in `bf.sync()`, topics under 1 M messages go through the eager sync engine, which loads them first; bigger ones stream. NumPy `.npz` accumulates per-topic and is hard-capped at 1 M rows; for very large topics, prefer Parquet. LeRobot streams its input but holds one episode's frame grid (duration × fps × numeric fields) in memory, because LeRobot's own writer buffers an episode before saving it; camera frames are spilled to disk.
+Parquet, HDF5, CSV, Zarr and RLDS exports write the output a chunk at a time. With `--sync` or a synced preset (`rlds`, `training-tabular`, `multimodal`), the sync engine streams the inputs if any selected topic exceeds 1 million messages. Otherwise it loads the inputs into memory first. NumPy `.npz` accumulates one topic at a time and has a limit of 1 million rows. For larger topics, prefer Parquet. LeRobot holds one episode's frame grid (duration × fps × numeric fields) in memory and writes camera frames to disk. See the [performance contract](#performance-contract) for details.
 
 | Format | Best For | Streaming |
 |--------|----------|-----------|
@@ -1124,11 +1124,11 @@ resurrector/
 
 ## Performance contract
 
-> **Memory is bounded by the configured chunk size, not by bag size, topic size, or export size.**
+> **For a large sync, stream both the inputs and the result.** Use `iter_synchronize(..., engine="streaming")` and process each chunk before requesting the next one.
 
-That rule applies to: dashboard plotting, sync, health checks, density, cross-bag overlay, `iter_chunks()`, `materialize_ipc_cache()`, and exports to the chunk-streaming formats (Parquet, HDF5, CSV, Zarr, RLDS), synced or not. LeRobot export streams its input but holds one episode's frame grid, because LeRobot's writer buffers an episode before saving it.
+Dashboard plotting, health checks, density, cross-bag overlay, `iter_chunks()` and `materialize_ipc_cache()` process data in chunks. Parquet, HDF5, CSV, Zarr and RLDS exports write chunks of output. For synced exports, the automatic engine loads the selected inputs into memory when each has at most 1 million messages. It streams the inputs when any selected topic exceeds that limit. Calling `bf.sync()` returns the full result as one DataFrame with either engine.
 
-Two formats are explicit exceptions: **NumPy `.npz`** is bounded by total converted-array size and hard-capped at 1 M rows (use Parquet for larger topics — clear `LargeTopicError` is raised). The eager **`bf["/topic"].to_polars()`** path materializes the full topic and refuses topics > 1 M messages unless the user passes `force=True`.
+**LeRobot** buffers one episode's frame grid. **NumPy `.npz`** holds the converted arrays and raises `LargeTopicError` above 1 million rows. Use Parquet for larger topics. The eager **`bf["/topic"].to_polars()`** path materializes the full topic and refuses topics over 1 million messages unless you pass `force=True`.
 
 The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds synthetic bags of 32,500 to 960,000 messages and checks each workflow's peak RSS against a fixed budget. Run it locally with `pytest -m slow`; CI runs it on every push in the `memory-regression` job.
 
@@ -1144,7 +1144,7 @@ Every knob below has a sensible default. Override per-call when you need to — 
 | `tolerance_ms=` | `None`: 50 ms for `nearest`, no limit for the others | `bf.sync()`, every method: the largest time difference that counts as a match, in milliseconds or `"no limit"`. Memory doesn't depend on it | Raise it for slow topics under `nearest`; set it under `sample_and_hold` or `interpolate` to get NaN instead of stale or bridged values |
 | `boundary=` | `"null"` | `bf.sync(method="interpolate")`: rows before a topic's first sample or after its last | `"drop"` leaves those rows out, `"hold"` takes the nearest sample, `"error"` raises `SyncBoundaryError` |
 | `out_of_order=`, `max_lateness_ms=`, `max_buffer_messages=` | `"error"`, `0.0`, `100_000` | `bf.sync()`, streaming engine: a topic whose timestamps go backwards. `"reorder"` holds up to that many messages back to sort them | Never needed for a bag: messages are read in log-time order, whatever order they were written in. They cover views of your own passed to `resurrector.core.sync.synchronize` |
-| `engine=` | `"auto"` | `bf.sync()` engine selector | `"auto"` picks eager when every topic is < 1 M messages, streaming otherwise. Force one explicitly to override |
+| `engine=` | `"auto"` | `bf.sync()` engine selector | `"auto"` picks eager when each topic has at most 1 million messages. A larger topic triggers streaming. Force one explicitly to override |
 | `force=True` | `False` | `to_polars()`, `to_pandas()`, `to_numpy()` on a topic > 1 M messages | Escape hatch to materialize a large topic eagerly — you accept the RSS cost |
 
 ### Hard limits (not configurable)

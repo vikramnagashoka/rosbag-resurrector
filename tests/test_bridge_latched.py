@@ -20,7 +20,7 @@ from resurrector.bridge.server import create_bridge_app
 from resurrector.core.trim import trim_to_mcap
 from tests.test_bridge_live import Durability, QoS, _wait, recorded, ros  # noqa: F401  (fixtures)
 from tests.test_bridge_plotjuggler import _command, _next, _read_frame
-from tests.test_bridge_server import everything_sent
+from tests.test_bridge_server import _sent_so_far
 from tests.test_trim import T0, TF_ROS1, _robot_bag, _trimmed
 
 
@@ -63,9 +63,9 @@ def _until_stopped(client):
 
 def _got_so_far(ws) -> list[dict]:
     """The data messages sent to this client up to now."""
-    got = everything_sent(ws)
-    assert not [m for m in got if m.get("type") == "error"]
-    return [m for m in got if "type" not in m]
+    messages = _sent_so_far(ws)
+    assert not [m for m in messages if m.get("type") == "error"]
+    return [m for m in messages if "type" not in m]
 
 
 def _latched(messages) -> list:
@@ -133,19 +133,12 @@ class TestLateClient:
 
     @pytest.fixture
     def client(self, tmp_path):
-        """A bridge that played to 3.0 s of the bag and paused, just before its next map."""
-        app = create_bridge_app(bag_path=_robot_bag(tmp_path / "robot.mcap"), topics=["/map", "/tf_static", "/count"])
+        """Stop with map 10 latched. At 20x a pause just 75 ms late could reach map 30."""
+        bag = trim_to_mcap(_robot_bag(tmp_path / "robot.mcap"), tmp_path / "early.mcap", 0, 2)
+        app = create_bridge_app(bag_path=bag, speed=20, topics=["/map", "/tf_static", "/count"])
         with TestClient(app) as client:
-            def position():
-                return client.get("/api/status").json()["position_sec"]
-
-            client.post("/api/playback/speed?v=20")
-            while not 1.5 <= position() < 3:  # a busy machine can play past that map before the pause: again
-                client.post("/api/playback/seek?t=0")
-                client.post("/api/playback/play")
-                while position() < 1.5:
-                    time.sleep(0.005)
-                client.post("/api/playback/pause")
+            client.post("/api/playback/play")
+            _until_stopped(client)
             yield client
 
     def test_gets_the_latest_of_each_once(self, client):
