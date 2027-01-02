@@ -675,6 +675,14 @@ class TestDetection:
         (env["ws"] / ".mcp.json").write_text(text)
         assert inst.detect_hosts(env["ws"], "project") == ["claude"]
 
+    def test_a_folder_named_mcp_json_is_no_sign(self, env):
+        """It got "Can't read .mcp.json: Is a directory", not how to choose a host."""
+        (env["ws"] / ".mcp.json").mkdir()
+        assert inst.detect_hosts(env["ws"], "project") == []
+        r = run_cli("agent", "install")
+        assert r.exit_code == 1 and "No agent host found" in r.output and "--for" in r.output, r.output
+        assert [f.name for f in env["ws"].rglob("*")] == [".mcp.json"]
+
     def test_install_finds_claude_code_by_its_mcp_json_and_keeps_the_other_server(self, env):
         cfg = env["ws"] / ".mcp.json"
         before = '{\n  "mcpServers": {\n    "github": {"command": "gh-mcp"}\n  }\n}\n'

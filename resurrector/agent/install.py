@@ -253,7 +253,7 @@ def detect_hosts(workspace: Path, scope: str) -> list[str]:
     """
     found = {h for h, paths in host_signs(workspace, scope).items() if any(p.exists() for p in paths)}
     found |= set(installed_hosts(workspace, scope))
-    if not found and scope == "project" and (workspace / LAST_SIGN).exists():
+    if not found and scope == "project" and (workspace / LAST_SIGN).is_file():
         found = {"claude"}
     return [h for h in HOSTS if h in found]
 
