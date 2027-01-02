@@ -2,7 +2,7 @@
 
 import pytest
 
-from resurrector.core.topic_groups import classify_topics, get_topic_group, TopicGroup
+from resurrector.core.topic_groups import DEFAULT_GROUP_PATTERNS, classify_topics, get_topic_group, TopicGroup
 
 
 class TestClassifyTopics:
@@ -111,6 +111,26 @@ class TestGetTopicGroup:
     def test_patterns_match_whole_words(self, topic, group):
         assert get_topic_group(topic) == group
 
+    @pytest.mark.parametrize("topic, group", [
+        # Would have caught: /HAND found inside /HANDHELD_CAM, /TF inside /TFSTATIC (#62).
+        ("/HANDHELD_CAM", "Other"), ("/TFSTATIC", "Other"), ("/CLOCKWISE", "Other"), ("/HANDSFREE", "Other"),
+        ("/HANDS", "Control"), ("/HANDS_LEFT", "Control"), ("/HAND2", "Control"), ("/TF_STATIC", "Transforms"),
+        ("/IMU", "State"), ("/IMUs", "State"), ("/IMUData", "State"), ("/HANDStatus", "Control"),
+        ("/cameraRGB", "Perception"), ("/cameraA", "Perception"), ("/handsFree", "Control"),
+    ])
+    def test_capitals_end_a_word_or_go_on_with_it(self, topic, group):
+        assert get_topic_group(topic) == group
+
+    @pytest.mark.parametrize("pattern", [p for patterns in DEFAULT_GROUP_PATTERNS.values() for p in patterns])
+    def test_a_name_in_capitals_has_the_group_of_the_same_name_in_small_letters(self, pattern):
+        for end in ("", "s", "x", "ss", "held", "sup", "2", "2x", "_x", "s_x", "/x"):
+            assert get_topic_group((pattern + end).upper()) == get_topic_group(pattern + end), pattern + end
+        for end in ("Front", "Status", "F"):
+            assert get_topic_group(pattern + end) == get_topic_group(pattern), pattern + end
+        assert get_topic_group(pattern.upper() + "Front") == get_topic_group(pattern)
+
     def test_a_pattern_without_a_slash_matches_a_word_anywhere(self):
         assert get_topic_group("/front_wrist/x", {"Arm": ["wrist"]}) == "Arm"
         assert get_topic_group("/wristwatch", {"Arm": ["wrist"]}) == "Other"
+        assert get_topic_group("/FRONT_WRIST/x", {"Arm": ["wrist"]}) == "Arm"
+        assert get_topic_group("/WRISTWATCH", {"Arm": ["wrist"]}) == "Other"
