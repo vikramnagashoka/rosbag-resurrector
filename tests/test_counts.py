@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import math
 import tempfile
+from collections.abc import Iterator
 
 import numpy as np
 import pytest
@@ -93,6 +94,15 @@ def test_what_is_no_count_is_refused(bf, temp_files, site):
             call(bf, value)
         assert str(e.value) == f"{name} must be a whole number, {least} or more, got {value!r}"
     assert not list(temp_files.glob("*.arrow"))
+
+
+@pytest.mark.parametrize("site", [s for s in SITES if not s.startswith("FrameSearchEngine")])  # those load a model
+def test_the_lowest_count_is_taken(bf, site):
+    """downsample_dataframe asked for 1 or more, then for 3 or more (#63)."""
+    _, least, _, call = SITES[site]
+    result = call(bf, least)
+    if isinstance(result, Iterator):
+        assert sum(c.height for c in result)
 
 
 @pytest.mark.parametrize("value", [5, 5.0, np.int64(5), np.float32(5)])

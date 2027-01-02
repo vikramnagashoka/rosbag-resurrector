@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import polars as pl
 import pytest
@@ -129,3 +131,20 @@ class TestDownsampleDataframe:
         })
         out = downsample_dataframe(df, max_points=100)
         assert out.height <= 100
+
+    @pytest.mark.parametrize("max_points, rows", [(1, [0]), (2, [0, 999]), (3, [0, 500, 999])])
+    def test_one_and_two_points_are_the_ends(self, max_points, rows):
+        """1 and 2 were refused for a frame with a number in it, and taken for one without (#63)."""
+        df = pl.DataFrame({
+            "timestamp_ns": np.arange(1000, dtype=np.int64),
+            "x": np.where(np.arange(1000) == 500, 100.0, 0.0),
+            "label": [str(i) for i in range(1000)],
+        })
+        assert downsample_dataframe(df, max_points).rows() == [df.row(i) for i in rows]
+        assert downsample_dataframe(df.drop("x"), max_points).height == max_points
+        assert downsample_dataframe(df.head(max_points), max_points).equals(df.head(max_points))
+
+    def test_one_and_two_points_of_a_column_without_values(self):
+        df = pl.DataFrame({"timestamp_ns": [1, 2, 3, 4], "x": [None, 1.0, math.nan, None]})
+        assert downsample_dataframe(df, 2)["timestamp_ns"].to_list() == [1, 4]
+        assert downsample_dataframe(df, 1)["timestamp_ns"].to_list() == [1]
