@@ -6,8 +6,9 @@ import { test, expect } from './fixtures'
 
 test('get the command that adds the bag tools to your coding agent', async ({ page, context, request, caption }) => {
   // Would catch: the card missing from Help, a tab showing another host's
-  // command, a copy that writes something else than what is shown, or a copy
-  // button that does nothing when the clipboard is blocked.
+  // command, a copy that writes something else than what is shown, a copy
+  // button that does nothing when the clipboard is blocked, or the plugin
+  // commands without the download its first start needs.
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   const cli = (await (await request.get('/api/system/paths')).json()).cli_command as string
   expect(cli).not.toBe('resurrector')
@@ -24,6 +25,16 @@ test('get the command that adds the bag tools to your coding agent', async ({ pa
   await install.getByRole('button').click()
   await expect(install.getByRole('button')).toHaveText('copied ✓')
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`${cli} agent install --for claude`)
+
+  const download = card.locator('.nb-cmd-row', { hasText: 'uvx --from' })
+  await download.scrollIntoViewIfNeeded()
+  await caption('Or use the plugin: copy the download, run it in a terminal, then type the two commands into Claude Code')
+  await download.getByRole('button').click()
+  expect(await page.evaluate(() => navigator.clipboard.readText()))
+    .toBe('uvx --from rosbag-resurrector@latest resurrector --version')
+  await expect(card.getByText('/plugin install resurrector@rosbag-resurrector')).toBeVisible()
+  await caption('If the server failed to start, the card says how to start it again: Reconnect in /mcp')
+  await expect(card.getByText(/choose Reconnect/)).toBeVisible()
 
   await caption('Pick Codex: its own command, and a note about trusted projects')
   await card.getByRole('tab', { name: 'Codex' }).click()

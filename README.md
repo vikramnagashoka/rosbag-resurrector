@@ -148,13 +148,19 @@ In a shell, `--contract null` names a file called `null`. Use normal shell quoti
 
 Pick one in your project folder.
 
-The MCP server and five skills, for the hosts this folder shows signs of (or name them: `--for claude,codex,cursor,vscode`):
+The MCP server and five skills, for each host whose files are in the folder (or name them: `--for claude,codex,cursor,vscode`):
 
 ```bash
 resurrector agent install
 ```
 
-The Claude Code plugin, typed into Claude Code (MCP server and skills; needs uv):
+The Claude Code plugin (MCP server and skills; needs uv). It starts the server with `uvx`, and Claude Code gives a server 30 seconds to start, so download the packages first (150 to 210 MB the first time). In a terminal:
+
+```bash
+uvx --from rosbag-resurrector@latest resurrector --version
+```
+
+Then type these into Claude Code:
 
 ```text
 /plugin marketplace add vikramnagashoka/rosbag-resurrector
@@ -198,6 +204,7 @@ The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages
 | Cursor | `.cursor/mcp.json` | `.agents/skills/` |
 | VS Code Copilot | `.mcp.json` (shared with Claude Code) | `.github/skills/` |
 
+- Without `--for`, it looks for `.claude/` or `CLAUDE.md` (Claude Code), `.codex/` or `AGENTS.md` (Codex), `.cursor/` (Cursor), and `.vscode/` or `.github/copilot-instructions.md` (VS Code Copilot). A `.mcp.json` means Claude Code when none of those is there. Hosts you installed for earlier count too.
 - The server entry runs this install's `resurrector mcp` by full path, because hosts started from the Dock or an editor often lack your shell's PATH. `--command uvx` writes a version-pinned `uvx` command instead.
 - The tools read bags under your home folder, the temp folder and the project folder. Add others with `resurrector agent install --allow /path/to/bags` (with `--user` if you installed with it). `load_definitions` also reads `.msg` files under `/opt/ros`.
 - Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out`. `--out` moves the folder in each of them (`resurrector agent install --out DIR`, `resurrector mcp --out DIR`, `resurrector tool NAME --out DIR`); `RESURRECTOR_OUT` is used when `--out` isn't given, so it does nothing for an entry `agent install` wrote.
@@ -214,7 +221,7 @@ Host notes:
   [mcp_servers.resurrector.tools.export]
   approval_mode = "prompt"
   ```
-- **Claude Code**: the startup timeout is `MCP_TIMEOUT` (ms, default 30000) and the tool timeout `MCP_TOOL_TIMEOUT`. The plugin starts the server with `uvx --from rosbag-resurrector==<version>`, so `uv` must be on the PATH Claude Code sees.
+- **Claude Code**: the startup timeout is `MCP_TIMEOUT` (ms, default 30000) and the tool timeout `MCP_TOOL_TIMEOUT`. The plugin starts the server with `uvx --from rosbag-resurrector==<version>`, so `uv` must be on the PATH Claude Code sees. If `/mcp` shows ✘ next to the plugin's server, a download probably ran past the startup timeout. Run `uvx --from rosbag-resurrector@latest resurrector --version` in a terminal, then pick the server in `/mcp` and choose Reconnect; a restart within 15 minutes skips it. It can happen again after an update, because uvx also fetches new versions of the packages it depends on. For `claude -p`, which has no `/mcp`, run the download first or raise the limit (`MCP_TIMEOUT=300000 claude -p ...`). An entry from the MCP Registry runs `uvx` too, so run the download before its first start.
 - **VS Code Copilot** reads the server from `.mcp.json` at the workspace root (checked in VS Code 1.148). If it doesn't appear, update VS Code.
 - **Cursor** documents no MCP timeout settings.
 - `npx skills add` installs the skills only. They fall back to `resurrector tool NAME`, which prints the same JSON as the MCP tool, so `rosbag-resurrector` must be installed and on PATH.

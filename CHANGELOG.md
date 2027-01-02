@@ -81,7 +81,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - `tool NAME --describe` includes a JSON input schema. Use `offset` to
   page through `find_events` when several intervals share a timestamp.
 - Also as a Claude Code plugin (`/plugin marketplace add
-  vikramnagashoka/rosbag-resurrector`), skills only with `npx skills add
+  vikramnagashoka/rosbag-resurrector`; the README has the download to run
+  first), skills only with `npx skills add
   vikramnagashoka/rosbag-resurrector`, and in the MCP Registry as
   `io.github.vikramnagashoka/rosbag-resurrector`.
 - Thirteen tools: `find_bags`, `bag_summary`, `health_check`,
