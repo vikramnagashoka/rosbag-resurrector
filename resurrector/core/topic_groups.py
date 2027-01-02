@@ -54,11 +54,10 @@ class TopicGroup:
 def _pattern_regex(pattern: str) -> re.Pattern:
     """``pattern`` as whole words of a topic name, in any case: "/hand" is in
     /hand, /left/hand_state, /hand2 and /hands, not in /handheld_cam or
-    /HANDHELD_CAM. An uppercase letter followed by a lowercase one starts a
-    new word (/cameraFront), two uppercase letters are the rest of the same
-    all-uppercase word."""
+    /HANDHELD_CAM. An uppercase letter starts a new word after a lowercase one
+    (/cameraFront, /cameraRGB), or with a lowercase one behind it (/IMUData)."""
     before = "(?<![A-Za-z0-9])" if pattern[:1].isalnum() else ""
-    after = "[sS]?(?![a-z])(?![A-Z][A-Z])" if pattern[-1:].isalpha() else ""
+    after = "[sS]?(?![a-z]|(?<=[A-Z])[A-Z](?![a-z]))" if pattern[-1:].isalpha() else ""
     return re.compile(f"{before}(?i:{re.escape(pattern)}){after}")
 
 

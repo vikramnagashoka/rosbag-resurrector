@@ -2,7 +2,7 @@
 
 import pytest
 
-from resurrector.core.topic_groups import classify_topics, get_topic_group, TopicGroup
+from resurrector.core.topic_groups import DEFAULT_GROUP_PATTERNS, classify_topics, get_topic_group, TopicGroup
 
 
 class TestClassifyTopics:
@@ -116,10 +116,19 @@ class TestGetTopicGroup:
         # match, because only a lowercase continuation was refused (#62).
         ("/HANDHELD_CAM", "Other"), ("/TFSTATIC", "Other"), ("/CLOCKWISE", "Other"),
         ("/IMUDATA", "Other"), ("/HANDS", "Control"), ("/IMUData", "State"),
-        ("/cameraFront/x", "Perception"),
+        ("/cameraFront/x", "Perception"), ("/cameraRGB", "Perception"), ("/ScanFRONT", "Perception"),
+        ("/HANDX", "Other"), ("/IMUX_1", "Other"), ("/HANDStatus", "Control"), ("/handss", "Other"),
     ])
     def test_an_all_uppercase_word_is_one_word(self, topic, group):
         assert get_topic_group(topic) == group
+
+    @pytest.mark.parametrize("pattern", [p for patterns in DEFAULT_GROUP_PATTERNS.values() for p in patterns])
+    def test_a_name_in_capitals_has_the_group_of_the_same_name_in_small_letters(self, pattern):
+        for end in ("", "s", "x", "ss", "held", "sup", "2", "2x", "x2", "_x", "s_x", "x_1", "/x"):
+            assert get_topic_group((pattern + end).upper()) == get_topic_group(pattern + end), pattern + end
+        for end in ("Front", "FRONT", "F"):
+            assert get_topic_group(pattern + end) == get_topic_group(pattern), pattern + end
+        assert get_topic_group(pattern.upper() + "Front") == get_topic_group(pattern)
 
     def test_a_pattern_without_a_slash_matches_a_word_anywhere(self):
         assert get_topic_group("/front_wrist/x", {"Arm": ["wrist"]}) == "Arm"
